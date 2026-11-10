@@ -1,0 +1,22 @@
+[project]
+name = "moeprefetch"
+version = "0.1.0"
+description = "Predictive expert prefetching for running Mixture-of-Experts LLMs larger than GPU memory"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "transformers>=5.0",
+    "safetensors",
+    "accelerate",
+    "huggingface_hub",
+    "numpy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["moeprefetch", "moeprefetch.predictors"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

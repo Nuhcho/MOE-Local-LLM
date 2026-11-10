@@ -1,0 +1,74 @@
+"""moeprefetch command line.
+
+  python main.py convert ibm-granite/granite-3.1-1b-a400m-instruct --out store/granite
+  python main.py generate --store store/granite -p "Write a quicksort in Python" --predictor combined
+  python main.py bench --store store/granite
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+
+def cmd_convert(args) -> None:
+    from moeprefetch.convert import convert
+
+    print(f"converting {args.source} -> {args.out}")
+    convert(args.source, args.out, dtype=args.dtype)
+
+
+def cmd_generate(args) -> None:
+    from moeprefetch.device import describe
+    from moeprefetch.generate import Engine
+
+    engine = Engine(args.store, device=args.device, predictor=args.predictor,
+                    gpu_expert_gb=args.gpu_expert_gb, host_expert_gb=args.host_expert_gb,
+                    workers=args.workers)
+    cache = engine.cache
+    print(f"[{describe(engine.device)}] expert slots: device={cache.device_slots} "
+          f"host={cache.host_slots} of {len(cache.layout.moe_layers) * cache.layout.num_experts}, "
+          f"predictor={args.predictor}", file=sys.stderr)
+    engine.generate(args.prompt, args.max_new_tokens, args.temperature, chat=not args.no_chat, stream=True)
+    if args.stats:
+        print(json.dumps(engine.metrics.summary(), indent=2), file=sys.stderr)
+    engine.close()
+
+
+def main(argv=None) -> None:
+    from moeprefetch.predictors import PREDICTORS
+
+    p = argparse.ArgumentParser(prog="moeprefetch")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("convert", help="pack a Hugging Face MoE checkpoint into an expert store")
+    c.add_argument("source", help="Hugging Face repo id or local checkpoint directory")
+    c.add_argument("--out", required=True)
+    c.add_argument("--dtype", choices=["bfloat16", "float16", "float32"])
+    c.set_defaults(fn=cmd_convert)
+
+    g = sub.add_parser("generate", help="generate text with offloaded experts")
+    g.add_argument("--store", required=True)
+    g.add_argument("-p", "--prompt", required=True)
+    g.add_argument("--predictor", default="combined", choices=sorted(PREDICTORS))
+    g.add_argument("--gpu-expert-gb", type=float, help="device memory for cached experts")
+    g.add_argument("--host-expert-gb", type=float, help="system RAM for cached experts")
+    g.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
+    g.add_argument("--workers", type=int, default=4, help="disk reader threads")
+    g.add_argument("--max-new-tokens", type=int, default=256)
+    g.add_argument("--temperature", type=float, default=0.0)
+    g.add_argument("--no-chat", action="store_true", help="don't apply the chat template")
+    g.add_argument("--stats", action="store_true", help="print cache statistics")
+    g.set_defaults(fn=cmd_generate)
+
+    b = sub.add_parser("bench", help="compare predictors and memory budgets")
+    b.add_argument("rest", nargs=argparse.REMAINDER)
+    b.set_defaults(fn=lambda a: __import__("bench.run_bench").run_bench.main(a.rest))
+
+    args = p.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

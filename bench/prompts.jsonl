@@ -1,0 +1,10 @@
+{"domain": "code", "prompt": "Write a Python function that merges two sorted linked lists and explain its time complexity."}
+{"domain": "code", "prompt": "Implement a thread-safe LRU cache in Java with get and put methods."}
+{"domain": "math", "prompt": "Solve step by step: a train leaves at 3pm going 60 km/h, another leaves at 4pm going 90 km/h on the same track. When does the second catch up?"}
+{"domain": "math", "prompt": "Prove that the square root of 2 is irrational."}
+{"domain": "chat", "prompt": "I'm planning a weekend camping trip in the mountains. What should I pack?"}
+{"domain": "chat", "prompt": "Write a short, friendly email to a coworker asking to reschedule our meeting to Thursday."}
+{"domain": "multilingual", "prompt": "Explica en español cómo funciona la fotosíntesis de manera sencilla."}
+{"domain": "multilingual", "prompt": "Décris en français les principales causes de la Révolution française."}
+{"domain": "longform", "prompt": "Write the opening paragraph of a science fiction story set on a generation ship."}
+{"domain": "longform", "prompt": "Summarize the history of the printing press and its impact on Europe."}

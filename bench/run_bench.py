@@ -1,0 +1,79 @@
+"""Compare predictors across expert-cache budgets.
+
+  python main.py bench --store store/granite --budgets 0.1 0.25 0.5 --max-new-tokens 64
+
+Budgets are fractions of the full expert set kept on the device. The OS page
+cache is bypassed so misses are real disk reads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import time
+from pathlib import Path
+
+HERE = Path(__file__).parent
+
+
+def load_prompts(path: Path, limit: int | None) -> list[dict]:
+    prompts = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return prompts[:limit] if limit else prompts
+
+
+def run_config(store, predictor, fraction, prompts, args) -> dict:
+    from moeprefetch.generate import Engine
+    from moeprefetch.store import StoreLayout
+
+    layout = StoreLayout.load(Path(store) / "index.json")
+    total = len(layout.moe_layers) * layout.num_experts
+    slots = max(layout.num_experts // 4, int(total * fraction))
+    engine = Engine(store, device=args.device, predictor=predictor, device_slots=slots,
+                    host_slots=0, workers=args.workers, bypass_page_cache=not args.page_cache)
+    for item in prompts:
+        engine.generate_ids(engine.encode(item["prompt"]), args.max_new_tokens, stop_at_eos=False)
+    row = {"predictor": predictor, "budget": fraction, "device_slots": slots,
+           "budget_gb": round(slots * layout.payload_bytes / 2**30, 2), **engine.metrics.summary()}
+    engine.close()
+    return row
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(prog="bench")
+    p.add_argument("--store", required=True)
+    p.add_argument("--predictors", nargs="+", default=["none", "frequency", "prompt_profile",
+                                                       "lookahead", "combined"])
+    p.add_argument("--budgets", nargs="+", type=float, default=[0.15, 0.3, 0.5])
+    p.add_argument("--prompts", default=str(HERE / "prompts.jsonl"))
+    p.add_argument("--limit", type=int, help="use only the first N prompts")
+    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (not a fair test)")
+    p.add_argument("--out", default=str(HERE / "results" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.csv"))
+    args = p.parse_args(argv)
+
+    prompts = load_prompts(Path(args.prompts), args.limit)
+    rows = []
+    cols = ["budget", "budget_gb", "predictor", "decode_tok_s", "hit_rate", "pred_recall",
+            "prefetch_precision", "misses", "late_prefetch", "stall_s", "gb_read"]
+    print(" | ".join(f"{c:>18}" if i > 2 else f"{c:>10}" for i, c in enumerate(cols)))
+    for fraction in args.budgets:
+        for predictor in args.predictors:
+            row = run_config(args.store, predictor, fraction, prompts, args)
+            rows.append(row)
+            print(" | ".join(f"{row[c]!s:>18}" if i > 2 else f"{row[c]!s:>10}" for i, c in enumerate(cols)),
+                  flush=True)
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"\nwrote {out}")
+
+
+if __name__ == "__main__":
+    main()

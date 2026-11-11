@@ -12,12 +12,14 @@ from .prompt_profile import PromptProfilePredictor
 class CombinedPredictor(Predictor):
     name = "combined"
 
-    def __init__(self, extra: int = 2, depth: int = 2, profile_weight: float = 0.5):
+    def __init__(self, extra: int = 0, depth: int = 1, profile_weight: float = 0.5,
+                 min_prob: float = 0.0):
         self.lookahead = LookaheadGatePredictor(extra=extra, depth=depth)
         self.profile = PromptProfilePredictor(depth=depth)
         self.profile_weight = profile_weight
         self.extra = extra
         self.depth = depth
+        self.min_prob = min_prob  # skip candidates whose blended score is below this
 
     def bind(self, ctx) -> None:
         super().bind(ctx)
@@ -35,14 +37,17 @@ class CombinedPredictor(Predictor):
         if not decoding or residual is None:
             return []
         keys = []
-        for ahead in range(1, self.depth + 1):
-            nxt = self.ctx.next_layer(layer, ahead)
-            if nxt is None:
-                break
-            gate = self.ctx.router_scores(nxt, residual[-1]).cpu()
+        nxts = self.ctx.next_layers(layer, self.depth)
+        if not nxts:
+            return []
+        gates = torch.stack([self.ctx.router_scores(l, residual[-1]) for l in nxts]).cpu()  # one sync
+        for i, nxt in enumerate(nxts):
+            ahead = i + 1
+            gate = gates[i]
             prof = self.profile.profile[nxt]
             prof = prof / prof.sum().clamp(min=1e-9)
             score = gate + self.profile_weight * prof
             n = self.ctx.top_k + (self.extra if ahead == 1 else 0)
-            keys += [(nxt, e) for e in torch.topk(score, n).indices.tolist()]
+            vals, idx = torch.topk(score, n)
+            keys += [(nxt, e) for e, v in zip(idx.tolist(), vals.tolist()) if v >= self.min_prob]
         return keys

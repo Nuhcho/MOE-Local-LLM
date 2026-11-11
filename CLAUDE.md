@@ -7,25 +7,28 @@ The README explains how it works and how to use it. Read it first.
 
 ## Where we left off
 - **Done:** the full code template (converter, disk store, two-tier cache, replacement MoE block, 5 predictors, CLI, benchmark).
-- **Tests pass:** `pytest` (26 tests) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
+- **Tests pass:** `pytest` (49 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
 - **Real model checked on the Mac (MPS):** `ibm-granite/granite-3.1-1b-a400m-instruct` matched the reference's top-5 logits and generated correct text.
-- **Not yet tested on CUDA or ROCm at all.** The copy stream, pinned memory and event code in `cache.py` / `device.py` has never run on a real GPU. Check this first.
+- **CUDA verified** (Windows 11, RTX 4070 SUPER 12 GB, 64 GB RAM, torch 2.11+cu128): all tests pass, including CUDA equivalence for every architecture/predictor and a copy-stream/event stress test (`test_cuda_copy_stream_under_churn`). Granite bf16 on CUDA is as close to the fp32 reference as HF's own bf16 model (KL 0.099 vs 0.094). ROCm still untested.
+- **Prefetch fixes 1–4 below are done** (2026-11): stale-only eviction for prefetches, lower-volume predictor defaults, one sync per layer in `run_experts`, one sync per layer in the lookahead predictors, `--host-gb` in bench.
 
-## The open problem: prefetching currently makes things slower
-Results on the Mac with Granite, 200 of 768 experts on the device, 60 tokens:
+## Current results (CUDA, Granite, 199 of 768 experts on GPU, page cache bypassed, store on a SATA SSD)
+`bench --budgets 0.26 --limit 2 --max-new-tokens 48`, decode tok/s (run-to-run noise is roughly ±5%):
 
-| predictor | hit rate | pred recall | GB read | tok/s |
-|---|---|---|---|---|
-| all resident | 0.96 | – | 2.4 | 7.0 |
-| none | 0.75 | – | 23.1 | 4.1 |
-| lookahead | 0.75 | 0.92 | 44.6 | 2.5 |
-| combined | 0.81 | 0.88 | 47.6 | 3.4 |
+| host RAM tier | none | lookahead | combined |
+|---|---|---|---|
+| 0 (disk only) | 1.50 | 1.58 | 1.51 |
+| 1.2 GB (half the experts) | 2.38 | 2.39 | 2.48 |
+| 3 GB (all experts) | 9.76 | 8.03 | 8.21 |
 
-The predictions are accurate (`pred_recall` around 0.9), but prefetching **pushes out useful experts** (reads roughly double) and **arrives late** (high `late_prefetch`). Ideas to try, roughly in priority order:
-1. **Prefetch less.** Cap prefetches per layer and in flight, use only top-k (no `extra`) for depth ≥ 2, and drop low-confidence predictions (a router-probability threshold).
-2. **Make eviction aware of prefetches.** Insert prefetched experts at the cold end of the LRU, or keep a separate small prefetch area, so a wrong guess can't evict an expert that was actually used. Never evict anything predicted for the next 1–2 layers. Logic is in `ExpertCache._dev_alloc` / `prefetch`.
-3. **Use the host-RAM tier** (`--host-expert-gb`). On a desktop most misses should become fast PCIe copies instead of SSD reads.
-4. **Reduce per-layer CPU↔GPU syncs** (`torch.unique(...).tolist()` in `Runtime.run_experts`).
+Before the fixes, prefetching made disk-only runs ~45% slower (lookahead 0.86 vs none 1.47 tok/s, reads 64 vs 35 GB). Now reads grow only 5–10% and prefetching is break-even to slightly faster when disk is involved. Note: the old metrics counted the current layer's own reads as "late prefetches" and RAM-tier copies as device hits; `hit_rate` is now the true device hit rate (none ≈ 0.43, predictors ≈ 0.70).
+
+## The open problem: prefetching barely pays off
+Why: Granite's compute per token is tiny, so there is almost nothing to hide I/O behind. Disk-bound runs are bandwidth-bound (only fewer reads help), and when everything is in RAM a miss is a ~0.2 ms PCIe copy, so predictor overhead (router scoring + a sync + Python bookkeeping per layer) costs ~18%. Next ideas, roughly in priority order:
+1. **Test on a bigger model** (OLMoE, Qwen1.5-MoE) where expert compute is larger, and on the NVMe (D:) instead of the SATA SSD. Prefetching should matter more there.
+2. **Cut predictor overhead:** fuse the lookahead routers (fold each RMSNorm weight into its router matrix, one matmul for all depths), or run prediction asynchronously and consume it one layer later; skip prediction when the RAM tier holds everything.
+3. **Stage depth ≥ 2 predictions into the host tier only** (disk→RAM, no device slot), and promote them when they become depth 1.
+4. `ExpertCache._dev_alloc` scans the whole LRU when nothing is stale (`_stale` is the hottest Python function); keep a stale queue instead.
 5. **Later:** offline trace record/replay to tune policies quickly, a learned predictor, and quantized experts (needed for Mixtral-size models).
 
 ## Commands
@@ -34,8 +37,9 @@ pip install -e ".[dev]"     # after installing the right torch build (CUDA/ROCm)
 pytest                      # always run after changing cache/moe_block/model code
 python main.py convert <hf-repo-or-dir> --out store/<name>
 python main.py generate --store store/<name> --predictor combined --gpu-expert-gb 3 --stats -p "..."
-python main.py bench --store store/<name> --budgets 0.15 0.3 0.5 --limit 4
+python main.py bench --store store/<name> --budgets 0.15 0.3 0.5 --limit 4 [--host-gb 1.2]
 ```
+On the Windows dev machine, use `.venv\Scripts\python` (CUDA torch is only in the venv). C: is nearly full, so put new big models/stores on D: (the 2 TB 990 PRO NVMe).
 Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/OLMoE-1B-7B-0924` (~14 GB), `Qwen/Qwen1.5-MoE-A2.7B` (~28 GB).
 
 ## Code map
@@ -43,7 +47,7 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 - `moeprefetch/convert.py` → `store.py`: `experts.bin` holds fixed-size, 4 KiB-aligned records laid out as `[gate_up (2I×H) | down (H×I)]`. `resident.safetensors` holds all non-expert weights.
 - `moeprefetch/cache.py`: `ExpertCache`. **All bookkeeping happens on the main thread.** Worker threads only read from disk into host slots reserved in advance. Events guard slot reuse.
 - `moeprefetch/moe_block.py`: `OffloadedMoEBlock` (routing) and `Runtime.run_experts`. Order of work for each layer:
-  1. protect and prefetch the current layer's experts
+  1. copy routing to the host (the one sync), `begin_layer`, urgent-prefetch the current layer's experts
   2. ask the predictor
   3. compute the experts already on the device first
   4. add up the results in expert order, which keeps them bitwise identical to HF
@@ -53,6 +57,8 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 
 ## Gotchas
 - Requires transformers 5.x. HF modules store experts as fused 3D params, but the converter reads checkpoints in both per-expert and fused formats.
-- Benchmarks bypass the OS page cache (`bypass_page_cache=True`), otherwise misses look free. Bypassing works on Linux and macOS but is **not implemented on Windows** (needs `FILE_FLAG_NO_BUFFERING` with aligned buffers). On Windows, use a model bigger than RAM or add that.
+- Benchmarks bypass the OS page cache (`bypass_page_cache=True`), otherwise misses look free. Linux: `POSIX_FADV_DONTNEED`; macOS: `F_NOCACHE`; Windows: `FILE_FLAG_NO_BUFFERING` via ctypes, one handle per thread, reading whole padded records into 4 KiB-aligned buffers (`aligned_empty`; other buffers go through a bounce buffer).
+- Predictors accept parameters on the CLI: `--predictor "lookahead:extra=0,depth=2,min_prob=0.05"` (also in `bench --predictors`).
+- Cache eviction: each resident expert has a `wanted` visit number; `begin_layer` advances the layer's visit counter. Speculative prefetches only evict *stale* experts (wanted visit already started without being routed). The runtime's prefetch of the current layer's experts is `urgent=True` and counts as a miss/host hit, not a prefetch.
 - The HF hub cache in this huggingface_hub version stores files under a shared `~/.cache/huggingface/hub/blobs/`. Deleting the `models--*` folder doesn't free the space.
 - Equivalence tests must stay exact. Any change that alters numerics in `run_experts` is a bug, not a tolerance issue.

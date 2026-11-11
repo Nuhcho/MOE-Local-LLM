@@ -19,15 +19,21 @@ def greedy(model, ids, steps, kv):
     return torch.stack(logits_seq)
 
 
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs a CUDA/ROCm GPU"))]
+
+
 @torch.inference_mode()
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("predictor", sorted(PREDICTORS))
-def test_offloaded_matches_reference(tiny, predictor):
+def test_offloaded_matches_reference(tiny, predictor, device):
     model_type, reference, store_dir = tiny
-    ids = torch.randint(3, 128, (1, 12), generator=torch.Generator().manual_seed(1))
+    reference.to(device)
+    ids = torch.randint(3, 128, (1, 12), generator=torch.Generator().manual_seed(1)).to(device)
     expected = greedy(reference, ids, 6, DynamicCache(config=reference.config))
 
     model, runtime, config = load_offloaded_model(
-        store_dir, device="cpu", predictor=predictor, device_slots=3, host_slots=0, workers=2)
+        store_dir, device=device, predictor=predictor, device_slots=3, host_slots=0, workers=2)
     runtime.begin_request()
     kv = DynamicCache(config=config)
     out = model(input_ids=ids, past_key_values=kv, use_cache=True)

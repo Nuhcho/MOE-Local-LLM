@@ -5,3 +5,4 @@ __pycache__/
 store/
 bench/results/
 .pytest_cache/
+*.egg-info/

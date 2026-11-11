@@ -29,6 +29,11 @@ class ModelContext:
         i = self.moe_layers.index(layer) + ahead
         return self.moe_layers[i] if i < len(self.moe_layers) else None
 
+    def next_layers(self, layer: int, depth: int) -> list[int]:
+        """Up to `depth` MoE layers following `layer`."""
+        i = self.moe_layers.index(layer) + 1
+        return self.moe_layers[i : i + depth]
+
     def router_scores(self, layer: int, residual: torch.Tensor) -> torch.Tensor:
         """Approximate router probabilities of `layer` from a residual-stream state [H]."""
         x = self.norms[layer](residual.unsqueeze(0))
@@ -47,7 +52,7 @@ class Predictor:
 
     def on_layer(self, layer: int, routing: torch.Tensor, residual: torch.Tensor | None,
                  decoding: bool) -> list[Key]:
-        """routing: [tokens, top_k] expert ids chosen at `layer`.
+        """routing: [tokens, top_k] expert ids chosen at `layer` (CPU tensor).
         residual: [tokens, H] residual stream entering this layer's MoE block (pre-norm)."""
         return []
 

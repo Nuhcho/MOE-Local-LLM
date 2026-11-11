@@ -29,8 +29,9 @@ def run_config(store, predictor, fraction, prompts, args) -> dict:
     layout = StoreLayout.load(Path(store) / "index.json")
     total = len(layout.moe_layers) * layout.num_experts
     slots = max(layout.num_experts // 4, int(total * fraction))
+    host_slots = int(args.host_gb * 2**30 // layout.payload_bytes)
     engine = Engine(store, device=args.device, predictor=predictor, device_slots=slots,
-                    host_slots=0, workers=args.workers, bypass_page_cache=not args.page_cache)
+                    host_slots=host_slots, workers=args.workers, bypass_page_cache=not args.page_cache)
     for item in prompts:
         engine.generate_ids(engine.encode(item["prompt"]), args.max_new_tokens, stop_at_eos=False)
     row = {"predictor": predictor, "budget": fraction, "device_slots": slots,
@@ -50,6 +51,7 @@ def main(argv=None) -> None:
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--device", default="auto")
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--host-gb", type=float, default=0.0, help="host RAM tier for experts (0 = staging only)")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (not a fair test)")
     p.add_argument("--out", default=str(HERE / "results" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.csv"))
     args = p.parse_args(argv)
@@ -57,7 +59,7 @@ def main(argv=None) -> None:
     prompts = load_prompts(Path(args.prompts), args.limit)
     rows = []
     cols = ["budget", "budget_gb", "predictor", "decode_tok_s", "hit_rate", "pred_recall",
-            "prefetch_precision", "misses", "late_prefetch", "stall_s", "gb_read"]
+            "prefetch_precision", "misses", "host_hits", "late_prefetch", "stall_s", "gb_read"]
     print(" | ".join(f"{c:>18}" if i > 2 else f"{c:>10}" for i, c in enumerate(cols)))
     for fraction in args.budgets:
         for predictor in args.predictors:

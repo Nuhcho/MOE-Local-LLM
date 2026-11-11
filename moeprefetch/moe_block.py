@@ -37,26 +37,36 @@ class Runtime:
     def run_experts(self, layer: int, h: torch.Tensor, topi: torch.Tensor, topw: torch.Tensor,
                     act) -> torch.Tensor:
         cache = self.cache
-        experts = torch.unique(topi).tolist()
+        # The one device->host sync per layer: everything below indexes with host-side routing,
+        # so queuing expert compute never waits for the GPU.
+        topi_cpu = topi.cpu()
+        experts = torch.unique(topi_cpu).tolist()
         keys = [(layer, e) for e in experts]
-        cache.protect(keys)
-        cache.prefetch(keys)  # this layer's experts are known now: most urgent
+        cache.begin_layer(layer, keys)
+        cache.prefetch(keys, urgent=True)  # this layer's experts are known now: most urgent
         if self.decoding:  # score the predictions made for this layer, independent of cache size
             m = cache.metrics
             m.pred_demand += len(experts)
             m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))
-        predicted = self.predictor.on_layer(layer, topi, self.residuals.get(layer), self.decoding)
+        predicted = self.predictor.on_layer(layer, topi_cpu, self.residuals.get(layer), self.decoding)
         for l, e in predicted:
             self.predicted.setdefault(l, set()).add(e)
         cache.prefetch(predicted)
 
         # Compute experts that are already resident first, giving the rest time to arrive.
+        single = h.shape[0] == 1  # decode: slicing replaces gathers, no index tensors needed
         outputs = {}
         for key in sorted(keys, key=lambda k: not cache.on_device(k)):
             gate_up, down = cache.get(key)
-            tok, pos = torch.where(topi == key[1])
-            gate, up = F.linear(h[tok], gate_up).chunk(2, dim=-1)
-            y = F.linear(act(gate) * up, down) * topw[tok, pos, None]
+            tok, pos = torch.where(topi_cpu == key[1])
+            if single:
+                p = int(pos[0])
+                x, w = h[:1], topw[:1, p : p + 1]
+            else:
+                tok, pos = tok.to(h.device), pos.to(h.device)
+                x, w = h[tok], topw[tok, pos, None]
+            gate, up = F.linear(x, gate_up).chunk(2, dim=-1)
+            y = F.linear(act(gate) * up, down) * w
             outputs[key[1]] = (tok, y)
             cache.release(key)
         cache.unprotect()
@@ -65,7 +75,10 @@ class Runtime:
         out = torch.zeros_like(h)
         for e in sorted(outputs):
             tok, y = outputs[e]
-            out.index_add_(0, tok, y.to(out.dtype))
+            if single:
+                out += y.to(out.dtype)  # same single add per element as index_add_
+            else:
+                out.index_add_(0, tok, y.to(out.dtype))
         return out
 
 

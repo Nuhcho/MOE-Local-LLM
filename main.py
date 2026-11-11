@@ -51,7 +51,8 @@ def main(argv=None) -> None:
     g = sub.add_parser("generate", help="generate text with offloaded experts")
     g.add_argument("--store", required=True)
     g.add_argument("-p", "--prompt", required=True)
-    g.add_argument("--predictor", default="combined", choices=sorted(PREDICTORS))
+    g.add_argument("--predictor", default="combined",
+                   help=f"one of {sorted(PREDICTORS)}, optionally with params: lookahead:extra=0,min_prob=0.05")
     g.add_argument("--gpu-expert-gb", type=float, help="device memory for cached experts")
     g.add_argument("--host-expert-gb", type=float, help="system RAM for cached experts")
     g.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
@@ -62,10 +63,13 @@ def main(argv=None) -> None:
     g.add_argument("--stats", action="store_true", help="print cache statistics")
     g.set_defaults(fn=cmd_generate)
 
-    b = sub.add_parser("bench", help="compare predictors and memory budgets")
-    b.add_argument("rest", nargs=argparse.REMAINDER)
-    b.set_defaults(fn=lambda a: __import__("bench.run_bench").run_bench.main(a.rest))
+    sub.add_parser("bench", help="compare predictors and memory budgets (see bench --help)")
 
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["bench"]:  # bench has its own parser; REMAINDER can't capture leading --flags
+        from bench.run_bench import main as bench_main
+
+        return bench_main(argv[1:])
     args = p.parse_args(argv)
     args.fn(args)
 

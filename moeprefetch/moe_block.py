@@ -1,4 +1,11 @@
-"""Drop-in replacement for a model's MoE block that pulls experts from the cache."""
+"""Drop-in replacement for a model's MoE block that pulls experts from the cache.
+
+The math of one MoE block, for a token x [H] with router W_r [E, H]:
+    routing weights   w_i  for the top-k experts i (see OffloadedMoEBlock.route)
+    expert output     f_i(x) = W_down_i @ ( act(W_gate_i @ x) * (W_up_i @ x) )
+    block output      y = sum_{i in topk} w_i * f_i(x)
+                          (+ sigmoid(w_sg . x) * shared_expert(x)   for Qwen2-MoE)
+"""
 
 from __future__ import annotations
 
@@ -14,6 +21,22 @@ from .predictors import ModelContext, Predictor
 class Runtime:
     """Shared state for all offloaded MoE blocks of one model."""
 
+    # Function: __init__
+    #
+    # Params:
+    #     cache (ExpertCache): the expert cache all blocks share.
+    #     predictor (Predictor): the prefetch predictor.
+    #     ctx (ModelContext): model info (layers, routers, norms).
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Holds the per-request state: prefill vs decode, the captured residuals, and which
+    #     experts were predicted for each layer (for pred_recall).
+    #
+    # Usage:
+    #     created by load_offloaded_model
     def __init__(self, cache: ExpertCache, predictor: Predictor, ctx: ModelContext):
         self.cache = cache
         self.predictor = predictor
@@ -22,11 +45,38 @@ class Runtime:
         self.residuals: dict[int, torch.Tensor] = {}  # layer -> residual entering its MoE block
         self.predicted: dict[int, set[int]] = {}  # layer -> experts predicted before it ran
 
+    # Function: begin_request
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Switches to prefill mode and resets per-request predictor state.
+    #
+    # Usage:
+    #     runtime.begin_request(); model(prompt_ids, ...)   # before every prompt
     def begin_request(self) -> None:
         self.decoding = False
         self.predicted.clear()
         self.predictor.begin_request()
 
+    # Function: end_prefill
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Switches to decode mode and prefetches the predictor's warm-up experts for the
+    #     first decode step.
+    #
+    # Usage:
+    #     model(prompt_ids, ...); runtime.end_prefill()   # then decode token by token
     def end_prefill(self) -> None:
         self.decoding = True
         predicted = self.predictor.on_prefill_end()
@@ -34,6 +84,30 @@ class Runtime:
             self.predicted.setdefault(l, set()).add(e)
         self.cache.prefetch(predicted)
 
+    # Function: run_experts
+    #
+    # Params:
+    #     layer (int): this MoE layer.
+    #     h (Tensor [T, H]): the normalized hidden states of T tokens.
+    #     topi (Tensor [T, k]): chosen expert ids per token.
+    #     topw (Tensor [T, k]): routing weights per token.
+    #     act (callable): the expert activation (e.g. SiLU).
+    #
+    # Returns:
+    #     Tensor [T, H]: y_t = sum_{i in topk(t)} w_{t,i} * f_i(h_t),
+    #         f_i(x) = W_down_i @ ( act(W_gate_i @ x) * (W_up_i @ x) )
+    #
+    # Description:
+    #     1. Copies the routing to the host (the one sync per layer), protects and urgently
+    #        loads this layer's experts.
+    #     2. While decoding, scores the earlier predictions for this layer (pred_recall) and
+    #        asks the predictor about later layers.
+    #     3. Computes experts already on the device first, so the rest have time to arrive.
+    #     4. Sums the results in ascending expert order, which keeps them bitwise identical to
+    #        the Hugging Face implementation.
+    #
+    # Usage:
+    #     out = self.runtime.run_experts(self.layer, h, topi, topw, self.act)   # from the block
     def run_experts(self, layer: int, h: torch.Tensor, topi: torch.Tensor, topw: torch.Tensor,
                     act) -> torch.Tensor:
         cache = self.cache
@@ -46,8 +120,8 @@ class Runtime:
         cache.prefetch(keys, urgent=True)  # this layer's experts are known now: most urgent
         if self.decoding:  # score the predictions made for this layer, independent of cache size
             m = cache.metrics
-            m.pred_demand += len(experts)
-            m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))
+            m.pred_demand += len(experts)  # |needed|
+            m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))  # |predicted ∩ needed|
         predicted = self.predictor.on_layer(layer, topi_cpu, self.residuals.get(layer), self.decoding)
         for l, e in predicted:
             self.predicted.setdefault(l, set()).add(e)
@@ -58,20 +132,23 @@ class Runtime:
         outputs = {}
         for key in sorted(keys, key=lambda k: not cache.on_device(k)):
             gate_up, down = cache.get(key)
-            tok, pos = torch.where(topi_cpu == key[1])
+            tok, pos = torch.where(topi_cpu == key[1])  # tokens routed to this expert, and their slot in top-k
             if single:
                 p = int(pos[0])
                 x, w = h[:1], topw[:1, p : p + 1]
             else:
                 tok, pos = tok.to(h.device), pos.to(h.device)
                 x, w = h[tok], topw[tok, pos, None]
+            # [gate; up] = W_gate_up @ x   (one matmul for both, then split)
             gate, up = F.linear(x, gate_up).chunk(2, dim=-1)
+            # y = w * W_down @ (act(gate) * up)
             y = F.linear(act(gate) * up, down) * w
             outputs[key[1]] = (tok, y)
             cache.release(key)
         cache.unprotect()
 
         # Accumulate in expert order so results match the reference implementation exactly.
+        # out_t = sum over experts e (ascending) of y_{e,t}
         out = torch.zeros_like(h)
         for e in sorted(outputs):
             tok, y = outputs[e]
@@ -83,12 +160,45 @@ class Runtime:
 
 
 class _Router(nn.Module):
+    """Holds just the router weight [E, H] so checkpoint names match (…gate.weight / …router.weight)."""
+
+    # Function: __init__
+    #
+    # Params:
+    #     num_experts (int): E.
+    #     hidden (int): H.
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Creates an uninitialized [E, H] parameter; real values come from resident.safetensors.
+    #
+    # Usage:
+    #     setattr(block, adapter.router_attr, _Router(E, H))
     def __init__(self, num_experts: int, hidden: int):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(num_experts, hidden))
 
 
 class _MLP(nn.Module):
+    """A dense SwiGLU MLP (used for Qwen2-MoE's always-on shared expert)."""
+
+    # Function: __init__
+    #
+    # Params:
+    #     hidden (int): H.
+    #     intermediate (int): the MLP width.
+    #     act (callable): activation (e.g. SiLU).
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Three bias-free linear layers named like the checkpoint (gate_proj, up_proj, down_proj).
+    #
+    # Usage:
+    #     self.shared_expert = _MLP(H, config.shared_expert_intermediate_size, act)
     def __init__(self, hidden: int, intermediate: int, act):
         super().__init__()
         self.gate_proj = nn.Linear(hidden, intermediate, bias=False)
@@ -96,11 +206,43 @@ class _MLP(nn.Module):
         self.down_proj = nn.Linear(intermediate, hidden, bias=False)
         self.act = act
 
+    # Function: forward
+    #
+    # Params:
+    #     x (Tensor [..., H]): input.
+    #
+    # Returns:
+    #     Tensor [..., H]: W_down @ ( act(W_gate @ x) * (W_up @ x) )
+    #
+    # Description:
+    #     SwiGLU MLP.
+    #
+    # Usage:
+    #     self.shared_expert(h)
     def forward(self, x):
-        return self.down_proj(self.act(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(self.act(self.gate_proj(x)) * self.up_proj(x))  # W_d(act(W_g x) * W_u x)
 
 
 class OffloadedMoEBlock(nn.Module):
+    """Replaces the model's MoE block: routes on the device, runs experts through the cache."""
+
+    # Function: __init__
+    #
+    # Params:
+    #     layer (int): this block's decoder layer index.
+    #     config: the HF model config.
+    #     adapter (Adapter): architecture rules (router name, routing order, shared expert).
+    #     runtime (Runtime): shared cache/predictor state.
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Creates only the resident parts (router, and the shared expert if the model has
+    #     one); experts come from the cache at run time.
+    #
+    # Usage:
+    #     setattr(layers[i], adapter.moe_attr, OffloadedMoEBlock(i, config, adapter, runtime))
     def __init__(self, layer: int, config, adapter, runtime: Runtime):
         super().__init__()
         self.layer = layer
@@ -117,23 +259,60 @@ class OffloadedMoEBlock(nn.Module):
             self.shared_expert = _MLP(hidden, config.shared_expert_intermediate_size, self.act)
             self.shared_expert_gate = nn.Linear(hidden, 1, bias=False)
 
+    # Function: route
+    #
+    # Params:
+    #     h (Tensor [T, H]): normalized hidden states.
+    #
+    # Returns:
+    #     (topi [T, k], topw [T, k]): chosen expert ids and their weights.
+    #
+    # Description:
+    #     logits z = W_r @ h   ([E] per token)
+    #     "softmax_topk" (OLMoE, Qwen2-MoE, Mixtral):
+    #         p = softmax(z) over all E;  keep the k largest p_i
+    #         if norm_topk_prob:  w_i = p_i / sum_{j in topk} p_j   else  w_i = p_i
+    #     "topk_softmax" (Granite):
+    #         keep the k largest z_i;  w = softmax over just those k logits
+    #     Softmax runs in float32, matching Hugging Face.
+    #
+    # Usage:
+    #     topi, topw = self.route(h)
     def route(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         weight = getattr(self, self.router_attr).weight
-        logits = F.linear(h, weight)
+        logits = F.linear(h, weight)  # z = h @ W_r^T
         if self.routing == "topk_softmax":
+            # w = softmax(top-k logits)
             top_logits, topi = logits.float().topk(self.top_k, dim=-1)
             return topi, torch.softmax(top_logits, dim=-1).type_as(h)
+        # p = softmax(z) over all experts, then keep the top k
         probs = torch.softmax(logits.float(), dim=-1)
         topw, topi = torch.topk(probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
-            topw = topw / topw.sum(dim=-1, keepdim=True)
+            topw = topw / topw.sum(dim=-1, keepdim=True)  # w_i = p_i / sum_{j in topk} p_j
         return topi, topw.to(logits.dtype)
 
+    # Function: forward
+    #
+    # Params:
+    #     hidden_states (Tensor [..., H]): input to the MoE block (already normalized).
+    #
+    # Returns:
+    #     Tensor [..., H]: y = sum_{i in topk} w_i * f_i(h)
+    #         (+ sigmoid(w_sg . h) * shared_expert(h) for models with a shared expert)
+    #
+    # Description:
+    #     Routes, runs the chosen experts through the runtime, and adds the gated shared
+    #     expert if there is one.
+    #
+    # Usage:
+    #     called by the HF decoder layer in place of its original MoE block
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         shape = hidden_states.shape
         h = hidden_states.reshape(-1, shape[-1])
         topi, topw = self.route(h)
         out = self.runtime.run_experts(self.layer, h, topi, topw, self.act)
         if self.has_shared:
+            # y += sigmoid(w_sg . h) * shared_expert(h)
             out = out + torch.sigmoid(self.shared_expert_gate(h)) * self.shared_expert(h)
         return out.reshape(shape)

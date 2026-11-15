@@ -1,0 +1,168 @@
+"""End-to-end smoke tests: the real entry points (Engine, bench, CLI) on tiny models.
+
+The equivalence tests prove outputs are exact; these check that the pieces around them run
+and that predictors actually predict (a predictor returning nothing still passes equivalence).
+"""
+
+import argparse
+
+import pytest
+import torch
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import DynamicCache, PreTrainedTokenizerFast
+
+from moeprefetch.model import load_offloaded_model
+from moeprefetch.predictors import PREDICTORS, make_predictor
+
+from .conftest import CONFIGS, make_tiny
+
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs a CUDA/ROCm GPU"))]
+# predictors that look at upcoming layers and must hit at least some of them
+LOOKING = sorted(set(PREDICTORS) - {"none"})
+
+
+def add_tokenizer(store_dir) -> None:
+    """A word-level tokenizer over the tiny vocab, built offline (ids 0-2 are pad/bos/eos)."""
+    vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
+    vocab.update({f"w{i}": i for i in range(4, 128)})
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", bos_token="<s>",
+                            eos_token="</s>", unk_token="<unk>").save_pretrained(store_dir)
+
+
+@pytest.fixture(scope="module")
+def stores(tmp_path_factory):
+    """One converted tiny store (with tokenizer) per architecture, shared by this module."""
+    out = {}
+    for name in sorted(CONFIGS):
+        _, store = make_tiny(name, tmp_path_factory.mktemp(name))
+        add_tokenizer(store)
+        out[name] = store
+    return out
+
+
+PROMPT = " ".join(f"w{i}" for i in range(10, 30))
+
+
+def decode_steps(store, predictor, device, steps=12, **kw):
+    model, runtime, config = load_offloaded_model(store, device=device, predictor=predictor,
+                                                  workers=2, **kw)
+    # count the predictions made while decoding, outside the prefill warm-up
+    pred = runtime.predictor
+    runtime.decode_predictions = 0
+    on_layer = pred.on_layer
+
+    def counting(layer, routing, residual, decoding):
+        keys = on_layer(layer, routing, residual, decoding)
+        if decoding:
+            runtime.decode_predictions += len(keys)
+        return keys
+
+    pred.on_layer = counting
+    ids = torch.randint(4, 128, (1, 16), generator=torch.Generator().manual_seed(3)).to(runtime.cache.device)
+    with torch.inference_mode():
+        runtime.begin_request()
+        kv = DynamicCache(config=config)
+        out = model(input_ids=ids, past_key_values=kv, use_cache=True)
+        runtime.end_prefill()
+        for _ in range(steps):
+            nxt = out.logits[:, -1].argmax(-1).view(1, 1)
+            out = model(input_ids=nxt, past_key_values=kv, use_cache=True)
+        runtime.cache.streams.synchronize()
+    return runtime
+
+
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+@pytest.mark.parametrize("predictor", LOOKING)
+def test_predictors_actually_predict(stores, arch, predictor):
+    runtime = decode_steps(stores[arch], predictor, "cpu", device_slots=3, host_slots=0)
+    m = runtime.cache.metrics
+    assert m.pred_demand > 0
+    assert m.pred_hits > 0, f"{predictor} never predicted an expert that was used"
+    assert runtime.decode_predictions > 0, f"{predictor} made no predictions while decoding"
+    runtime.cache.close()
+
+
+def test_none_predictor_predicts_nothing(stores):
+    runtime = decode_steps(stores["olmoe"], "none", "cpu", device_slots=3, host_slots=0)
+    assert runtime.cache.metrics.pred_hits == 0
+    assert runtime.cache.metrics.prefetch_issued == 0
+    runtime.cache.close()
+
+
+@pytest.mark.parametrize("spec", ["lookahead:depth=2", "lookahead:depth=2,extra=1,min_prob=0.0",
+                                  "combined:depth=2", "prompt_profile:depth=1"])
+def test_predictor_params_deeper_lookahead(stores, spec):
+    runtime = decode_steps(stores["qwen2_moe"], spec, "cpu", device_slots=4, host_slots=4)
+    assert runtime.cache.metrics.pred_hits > 0
+    runtime.cache.close()
+
+
+def test_make_predictor_parses_params():
+    p = make_predictor("combined:depth=2,extra=1,min_prob=0.05")
+    assert (p.depth, p.extra, p.min_prob) == (2, 1, 0.05)
+    with pytest.raises(ValueError):
+        make_predictor("nope")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_engine_generates(stores, arch, device):
+    from moeprefetch.generate import Engine
+
+    engine = Engine(stores[arch], device=device, predictor="combined", device_slots=3,
+                    host_slots=6, workers=2, bypass_page_cache=True)
+    ids = engine.encode(PROMPT, chat=False)
+    out = engine.generate_ids(ids, 8, stop_at_eos=False)
+    assert len(out) == 8 and all(0 <= t < 128 for t in out)
+    # sampling path, and decoding back to text
+    assert isinstance(engine.generate(PROMPT, 4, temperature=0.8, chat=False), str)
+    s = engine.metrics.summary()
+    assert s["tokens"] == 12 and s["lookups"] > 0 and s["decode_tok_s"] > 0
+    engine.close()
+    assert engine.cache.dev_buf is None and engine.cache.host_buf is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_bench_runs_configs_back_to_back(stores, device):
+    """Several configs in a row, each allocating (pinned) host tiers, like `main.py bench`."""
+    from bench.run_bench import run_config
+
+    args = argparse.Namespace(device=device, max_new_tokens=6, workers=2, page_cache=False,
+                              host_gb=0.0)
+    prompts = [{"prompt": PROMPT}, {"prompt": "w5 w6 w7"}]
+    for host_gb in (0.0, 0.001):
+        args.host_gb = host_gb
+        for predictor in ("none", "lookahead", "combined"):
+            for fraction in (0.15, 0.5):
+                row = run_config(str(stores["mixtral"]), predictor, fraction, prompts, args)
+                assert row["tokens"] == 12
+                assert row["predictor"] == predictor and row["budget"] == fraction
+                if predictor != "none":
+                    assert row["pred_recall"] > 0
+
+
+def test_bench_cli_writes_csv(stores, tmp_path, capsys):
+    from bench.run_bench import main as bench_main
+
+    prompts = tmp_path / "p.jsonl"
+    prompts.write_text('{"prompt": "w10 w11 w12"}\n')
+    out = tmp_path / "res.csv"
+    bench_main(["--store", str(stores["olmoe"]), "--predictors", "none", "combined",
+                "--budgets", "0.3", "--prompts", str(prompts), "--max-new-tokens", "4",
+                "--device", "cpu", "--workers", "2", "--out", str(out)])
+    lines = out.read_text().splitlines()
+    assert len(lines) == 3 and "pred_recall" in lines[0]
+    assert "combined" in capsys.readouterr().out
+
+
+def test_generate_cli(stores, capsys):
+    import main
+
+    main.main(["generate", "--store", str(stores["granitemoe"]), "-p", PROMPT, "--no-chat",
+               "--device", "cpu", "--predictor", "lookahead:depth=2", "--max-new-tokens", "5",
+               "--gpu-expert-gb", "0.0001", "--workers", "2", "--stats"])
+    err = capsys.readouterr().err
+    assert "predictor=lookahead:depth=2" in err and '"tokens": 5' in err

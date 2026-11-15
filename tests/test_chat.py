@@ -1,0 +1,204 @@
+"""Terminal chat: model discovery, store linking, streaming/stop logic, and a scripted session."""
+
+import json
+import shutil
+
+import pytest
+
+from moeprefetch import chat
+from moeprefetch.chat import (ChatSession, _Colors, _Stream, display_name, find_models,
+                              guess_mode, handle_command, repl)
+
+from .conftest import make_tiny
+from .test_smoke import add_tokenizer
+
+
+@pytest.fixture(scope="module")
+def tiny_store(tmp_path_factory):
+    """A tiny qwen2_moe checkpoint (root/hf) and its converted store with a tokenizer (root/store)."""
+    root = tmp_path_factory.mktemp("chat")
+    _, store = make_tiny("qwen2_moe", root)
+    add_tokenizer(store)
+    return root, store
+
+
+@pytest.fixture(scope="module")
+def engine(tiny_store):
+    from moeprefetch.generate import Engine
+
+    e = Engine(tiny_store[1], device="cpu", predictor="combined", device_slots=4, host_slots=4, workers=2)
+    yield e
+    e.close()
+
+
+# ---- discovery -------------------------------------------------------------------------------
+
+def test_find_models_kinds_and_linking(tiny_store, tmp_path):
+    root, store = tiny_store
+    drive = tmp_path / "drive"
+    shutil.copytree(store, drive / "stores" / "mymodel-chat")  # a ready store (has source.json)
+    shutil.copytree(root / "hf", drive / "models" / "converted")  # same config, different path
+    other = drive / "models" / "fresh"
+    shutil.copytree(root / "hf", other)
+    cfg = json.loads((other / "config.json").read_text())
+    cfg["hidden_size"] = 64  # different model: must not be linked to the store
+    (other / "config.json").write_text(json.dumps(cfg))
+    dense = drive / "models" / "dense"
+    dense.mkdir()
+    (dense / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (dense / "model.safetensors").write_bytes(b"")
+    odd = drive / "models" / "odd-moe"
+    odd.mkdir()
+    (odd / "config.json").write_text(json.dumps({"model_type": "deepseek_v9", "n_routed_experts": 64}))
+    (odd / "model.safetensors").write_bytes(b"")
+
+    models = find_models([(drive, 3)])
+    kinds = {f.path.name: f.kind for f in models}
+    assert kinds["mymodel-chat"] == "store"
+    assert kinds["fresh"] == "checkpoint"
+    assert kinds["odd-moe"] == "unsupported"
+    assert "dense" not in kinds  # dense models are ignored
+    # 'converted' is a copy of the store's source checkpoint, but source.json points elsewhere,
+    # so it stays a separate checkpoint; the store keeps its recorded source
+    assert kinds["converted"] == "checkpoint"
+    assert [f.kind for f in models] == sorted((f.kind for f in models),
+                                              key=["store", "checkpoint", "unsupported"].index)
+
+
+def test_old_store_linked_by_identical_config(tiny_store, tmp_path):
+    root, store = tiny_store
+    old = tmp_path / "store" / "s"
+    shutil.copytree(store, old)
+    (old / "source.json").unlink()  # stores converted before source.json existed
+    ckpt = tmp_path / "ckpt" / "Model-Instruct"
+    shutil.copytree(root / "hf", ckpt)
+    models = find_models([(tmp_path, 3)])
+    assert [f.kind for f in models] == ["store"]  # the checkpoint folds into the store
+    assert models[0].source == str(ckpt)
+
+
+def test_display_name_and_mode_guess(engine):
+    p = r"C:\Users\x\.cache\huggingface\hub\models--ibm-granite--granite-3.1-1b-a400m-instruct\snapshots\abc"
+    assert display_name(p) == "ibm-granite/granite-3.1-1b-a400m-instruct (HF cache)"
+
+    class Tok:
+        chat_template = "{{ messages }}"
+
+    assert guess_mode(["granite", p], Tok()) == "chat"
+    assert guess_mode(["qwen15moe", "D:/Qwen1.5-MoE-A2.7B"], Tok()) == "raw"  # base model
+    Tok.chat_template = None
+    assert guess_mode(["model-instruct"], Tok()) == "raw"  # no template to use
+
+
+# ---- streaming -------------------------------------------------------------------------------
+
+class FakeTok:
+    """decode() just concatenates pieces, so tests control exactly what text appears."""
+
+    def __init__(self, pieces):
+        self.pieces = pieces
+
+    def decode(self, ids, **_):
+        return "".join(self.pieces[i] for i in ids)
+
+
+def run_stream(pieces, stop_ids=(), stops=chat.RAW_STOPS):
+    printed = []
+    s = _Stream(FakeTok(pieces), printed.append, set(stop_ids), stops)
+    stopped_at = None
+    for i in range(len(pieces)):
+        if s.push(i):
+            stopped_at = i
+            break
+    s.flush()
+    return "".join(printed), s.text, stopped_at
+
+
+def test_stream_cuts_stop_string_and_never_prints_it():
+    out, text, at = run_stream([" Paris", " is", " nice.", "\n", "Us", "er:", " more"])
+    assert out == text == "Paris is nice."
+    assert at == 5  # stopped as soon as "\nUser:" was complete
+
+
+def test_stream_stops_at_any_speaker_label():
+    # base models often continue with "Human:/Assistant:" instead of "User:"
+    for label in ("Human", "Assistant", "HUMAN", "user"):
+        out, _, at = run_stream(["A KV cache", " stores keys.", "\n", f"{label}:", " next"])
+        assert out == "A KV cache stores keys." and at == 3, label
+
+
+def test_stream_holds_back_possible_stop_prefix_then_releases_it():
+    printed = []
+    s = _Stream(FakeTok(["Hi", "\n", "Us", "ually"]), printed.append, set(), chat.RAW_STOPS)
+    s.push(0)
+    s.push(1)
+    s.push(2)
+    assert "".join(printed) == "Hi"  # "\nUs" could still become "\nUser:"
+    s.push(3)
+    assert "".join(printed) == "Hi\nUsually"
+
+
+def test_stream_stop_token_and_partial_characters():
+    out, _, at = run_stream(["caf", "\ufffd", "é", "!", "<end>", "never"], stop_ids={4}, stops=())
+    assert at == 4 and out == "caf\ufffdé!"
+    printed = []
+    s = _Stream(FakeTok(["ab", "\ufffd"]), printed.append, set(), ())
+    s.push(0)
+    s.push(1)
+    assert "".join(printed) == "ab"  # half a character is not printed yet
+
+
+# ---- a real session on the tiny model -------------------------------------------------------
+
+def test_session_keeps_history_and_reports_stats(engine):
+    session = ChatSession(engine, "raw", max_new_tokens=6, temperature=0.0)
+    pieces = []
+    r1 = session.send("w10 w11 w12", pieces.append)
+    r2 = session.send("w13 w14", pieces.append)
+    assert isinstance(r1, str) and isinstance(r2, str)
+    assert [m["role"] for m in session.history] == ["user", "assistant", "user", "assistant"]
+    s = session.last_stats
+    assert 1 <= s["tokens"] <= 6 and s["prompt_tokens"] > 5 and 0 <= s["hit_rate"] <= 1
+    # the second prompt contains the first exchange
+    ids = session.build_ids()[0].tolist()
+    assert ids[: len(ids) // 2]  # non-empty
+    session.clear()
+    assert session.history == []
+
+
+def test_session_trims_old_turns_to_fit_context(engine):
+    session = ChatSession(engine, "raw", max_new_tokens=4, temperature=0.0)
+    session.max_context = 40
+    for _ in range(6):
+        session.send(" ".join(f"w{i}" for i in range(20, 30)), lambda _: None)
+    assert session.build_ids().shape[1] + 4 <= 40 or len(session.history) <= 1
+
+
+def test_repl_scripted(engine, monkeypatch, capsys):
+    session = ChatSession(engine, "raw", max_new_tokens=4, temperature=0.0)
+    lines = iter(["", "w5 w6 \\", "w7", "/temp 0.5", "/max 3", "/mode raw", "/system be brief",
+                  "/stats", "/nope", "w8", "/clear", "/exit", "never read"])
+    monkeypatch.setattr("builtins.input", lambda _="": next(lines))
+    repl(session, _Colors(False))
+    out = capsys.readouterr().out
+    assert session.temperature == 0.5 and session.max_new_tokens == 3
+    assert session.system == "be brief" and session.history == []
+    assert "unknown command" in out and '"lookups"' in out and "tok/s" in out
+    assert next(lines) == "never read"  # /exit stopped the loop
+
+
+def test_handle_command_rejects_bad_values(engine, capsys):
+    session = ChatSession(engine, "raw")
+    C = _Colors(False)
+    assert handle_command("/temp abc", session, C) and handle_command("/max -1", session, C)
+    assert handle_command("/mode chat", session, C)  # tiny tokenizer has no chat template
+    assert session.mode == "raw"
+    assert handle_command("/quit", session, C) is False
+    assert "usage" in capsys.readouterr().out
+
+
+def test_main_list(tiny_store, capsys):
+    root, _ = tiny_store
+    chat.main(["--list", "--root", str(root), "--depth", "2"])
+    out = capsys.readouterr().out
+    assert "store" in out and "ready" in out

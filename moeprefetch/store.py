@@ -28,6 +28,8 @@ DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.
 
 @dataclass
 class StoreLayout:
+    """Shape and placement of expert records in experts.bin (saved as index.json)."""
+
     model_type: str
     dtype: str
     hidden: int
@@ -36,53 +38,200 @@ class StoreLayout:
     moe_layers: list[int]
     record_bytes: int  # padded size of one expert record
 
+    # Function: torch_dtype
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     torch.dtype: the store's dtype as a torch dtype (e.g. torch.bfloat16).
+    #
+    # Description:
+    #     Converts the `dtype` string saved in index.json.
+    #
+    # Usage:
+    #     layout.torch_dtype
     @property
     def torch_dtype(self) -> torch.dtype:
         return DTYPES[self.dtype]
 
+    # Function: elem_size
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     int: bytes per element s (2 for bf16/fp16, 4 for fp32).
+    #
+    # Description:
+    #     Size of one weight value.
+    #
+    # Usage:
+    #     layout.elem_size
     @property
     def elem_size(self) -> int:
         return torch.empty((), dtype=self.torch_dtype).element_size()
 
+    # Function: gate_up_numel
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     int: elements in the fused gate/up matrix = 2 * I * H.
+    #
+    # Description:
+    #     Where the down projection starts inside a record (in elements).
+    #
+    # Usage:
+    #     flat[: layout.gate_up_numel]
     @property
     def gate_up_numel(self) -> int:
         return 2 * self.intermediate * self.hidden
 
+    # Function: numel
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     int: elements in one expert = 3 * I * H (gate I*H + up I*H + down H*I).
+    #
+    # Description:
+    #     Size of one expert's weights in elements, without padding.
+    #
+    # Usage:
+    #     torch.empty((slots, layout.numel), dtype=layout.torch_dtype)
     @property
     def numel(self) -> int:
         return 3 * self.intermediate * self.hidden
 
+    # Function: payload_bytes
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     int: bytes of real weight data per expert = 3 * I * H * s (no padding).
+    #
+    # Description:
+    #     Used for memory budgets: slots = budget_bytes // payload_bytes.
+    #
+    # Usage:
+    #     n_slots = int(gb * 2**30 // layout.payload_bytes)
     @property
     def payload_bytes(self) -> int:
         return self.numel * self.elem_size
 
+    # Function: offset
+    #
+    # Params:
+    #     layer (int): MoE layer index.
+    #     expert (int): expert index within the layer.
+    #
+    # Returns:
+    #     int: byte offset of that expert's record in experts.bin.
+    #
+    # Description:
+    #     Records are stored layer by layer, expert by expert:
+    #         offset = (position_of(layer in moe_layers) * E + expert) * record_bytes
+    #
+    # Usage:
+    #     f.seek(layout.offset(layer, expert))
     def offset(self, layer: int, expert: int) -> int:
         slot = self.moe_layers.index(layer) * self.num_experts + expert
-        return slot * self.record_bytes
+        return slot * self.record_bytes  # (layer_pos * E + expert) * record_bytes
 
+    # Function: total_bytes
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     int: size of experts.bin = num_moe_layers * E * record_bytes.
+    #
+    # Description:
+    #     Used to pre-size the file and for default budgets.
+    #
+    # Usage:
+    #     layout.total_bytes / 2**30   # GiB
     @property
     def total_bytes(self) -> int:
         return len(self.moe_layers) * self.num_experts * self.record_bytes
 
+    # Function: padded
+    #
+    # Params:
+    #     nbytes (int): a size in bytes.
+    #
+    # Returns:
+    #     int: nbytes rounded up to a multiple of ALIGN (4096):
+    #         padded = ceil(nbytes / 4096) * 4096 = (nbytes + 4095) // 4096 * 4096
+    #
+    # Description:
+    #     Keeps every record 4 KiB-aligned, which unbuffered (page-cache-bypassing) reads need.
+    #
+    # Usage:
+    #     StoreLayout.padded(3 * I * H * s)
     @staticmethod
     def padded(nbytes: int) -> int:
-        return (nbytes + ALIGN - 1) // ALIGN * ALIGN
+        return (nbytes + ALIGN - 1) // ALIGN * ALIGN  # ceil(nbytes / ALIGN) * ALIGN
 
+    # Function: save
+    #
+    # Params:
+    #     path (Path): where to write index.json.
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Writes the layout as pretty-printed JSON.
+    #
+    # Usage:
+    #     layout.save(out / "index.json")
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self), indent=2))
 
+    # Function: load
+    #
+    # Params:
+    #     path (Path): an index.json written by save().
+    #
+    # Returns:
+    #     StoreLayout: the layout.
+    #
+    # Description:
+    #     Reads the JSON back into a StoreLayout.
+    #
+    # Usage:
+    #     layout = StoreLayout.load(Path(store) / "index.json")
     @classmethod
     def load(cls, path: Path) -> "StoreLayout":
         return cls(**json.loads(path.read_text()))
 
 
+# Function: aligned_empty
+#
+# Params:
+#     rows (int): number of rows (expert slots).
+#     row_bytes (int): bytes needed per row; each row is padded to a multiple of ALIGN.
+#     pin (bool): allocate page-locked memory (needed for async copies to a CUDA GPU).
+#
+# Returns:
+#     Tensor uint8 [rows, padded(row_bytes)] whose rows all start on an ALIGN boundary.
+#
+# Description:
+#     Unbuffered reads on Windows need sector-aligned destination addresses.
+#     Over-allocates by ALIGN bytes and skips ahead to the first aligned address:
+#         skip = (-address) mod ALIGN
+#
+# Usage:
+#     host_buf = aligned_empty(host_slots, layout.record_bytes, pin=streams.pin())
 def aligned_empty(rows: int, row_bytes: int, pin: bool = False) -> torch.Tensor:
-    """uint8 [rows, row_bytes] whose rows all start on an ALIGN boundary.
-
-    Unbuffered reads on Windows need sector-aligned destination addresses."""
     stride = StoreLayout.padded(row_bytes)
     flat = torch.empty(rows * stride + ALIGN, dtype=torch.uint8, pin_memory=pin)
-    skip = -flat.data_ptr() % ALIGN
+    skip = -flat.data_ptr() % ALIGN  # bytes to the next multiple of ALIGN
     return flat[skip : skip + rows * stride].view(rows, stride)
 
 
@@ -92,6 +241,20 @@ class _WinUnbufferedFile:
     Offset, length and buffer address must all be sector-aligned. Use one per
     thread: Windows serializes I/O on a synchronous handle."""
 
+    # Function: __init__
+    #
+    # Params:
+    #     path (Path): file to open read-only.
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Opens the file through the Win32 API (ctypes) with FILE_FLAG_NO_BUFFERING so reads
+    #     bypass the Windows file cache. Raises OSError if the file can't be opened.
+    #
+    # Usage:
+    #     f = _WinUnbufferedFile(store_dir / "experts.bin")   # one per thread
     def __init__(self, path: Path):
         import ctypes
         from ctypes import wintypes
@@ -116,22 +279,65 @@ class _WinUnbufferedFile:
             raise ctypes.WinError(ctypes.get_last_error())
         self._ctypes, self._k32, self._ov_type, self._h = ctypes, k32, OVERLAPPED, h
 
+    # Function: pread
+    #
+    # Params:
+    #     addr (int): destination memory address (must be ALIGN-aligned).
+    #     n (int): bytes to read (must be a multiple of the sector size).
+    #     off (int): file offset (must be sector-aligned).
+    #
+    # Returns:
+    #     int: bytes actually read.
+    #
+    # Description:
+    #     Positional read via ReadFile + OVERLAPPED. The 64-bit offset is split into two
+    #     32-bit halves: Offset = off & 0xFFFFFFFF, OffsetHigh = off >> 32.
+    #
+    # Usage:
+    #     got = f.pread(buf.data_ptr(), layout.record_bytes, layout.offset(l, e))
     def pread(self, addr: int, n: int, off: int) -> int:
         ct = self._ctypes
-        ov = self._ov_type(Offset=off & 0xFFFFFFFF, OffsetHigh=off >> 32)
+        ov = self._ov_type(Offset=off & 0xFFFFFFFF, OffsetHigh=off >> 32)  # low / high 32 bits
         got = ct.c_ulong(0)
         if not self._k32.ReadFile(self._h, addr, n, ct.byref(got), ct.byref(ov)):
             raise ct.WinError(ct.get_last_error())
         return got.value
 
+    # Function: close
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Closes the Win32 handle; safe to call twice.
+    #
+    # Usage:
+    #     f.close()
     def close(self) -> None:
         if self._h is not None:
             self._k32.CloseHandle(self._h)
             self._h = None
 
 
+# Function: split_record
+#
+# Params:
+#     flat (Tensor [>= numel]): one expert record, already viewed in the model dtype.
+#     layout (StoreLayout): the store layout (gives I and H).
+#
+# Returns:
+#     (gate_up [2I, H], down [H, I]): views into `flat`, no copy.
+#
+# Description:
+#     View a flat expert record as (gate_up [2I, H], down [H, I]).
+#     Elements [0, 2IH) are gate_up (gate rows first), [2IH, 3IH) are down.
+#
+# Usage:
+#     gate_up, down = split_record(dev_buf[slot], layout)
 def split_record(flat: torch.Tensor, layout: StoreLayout) -> tuple[torch.Tensor, torch.Tensor]:
-    """View a flat expert record as (gate_up [2I, H], down [H, I])."""
     gu = flat[: layout.gate_up_numel].view(2 * layout.intermediate, layout.hidden)
     down = flat[layout.gate_up_numel : layout.numel].view(layout.hidden, layout.intermediate)
     return gu, down
@@ -149,6 +355,21 @@ class ExpertStore:
     path, anything else goes through a per-thread bounce buffer.
     """
 
+    # Function: __init__
+    #
+    # Params:
+    #     root (str | Path): store directory (contains index.json and experts.bin).
+    #     bypass_page_cache (bool): skip the OS file cache so misses are real disk reads
+    #         (benchmarks); leave False for normal use.
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Loads the layout. File handles are opened lazily, one per reading thread.
+    #
+    # Usage:
+    #     store = ExpertStore("D:/store/qwen15moe", bypass_page_cache=True)
     def __init__(self, root: str | Path, bypass_page_cache: bool = False):
         self.root = Path(root)
         self.layout = StoreLayout.load(self.root / "index.json")
@@ -158,6 +379,21 @@ class ExpertStore:
         self._handles: list = []
         self._lock = threading.Lock()
 
+    # Function: _handle
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     file object | _WinUnbufferedFile: this thread's handle to experts.bin.
+    #
+    # Description:
+    #     Opens it on first use: unbuffered Win32 handle on Windows with bypass, F_NOCACHE on
+    #     macOS with bypass, a plain unbuffered Python file otherwise. Tracks all handles so
+    #     close() can close them.
+    #
+    # Usage:
+    #     internal; f = self._handle()
     def _handle(self):
         f = getattr(self._local, "f", None)
         if f is None and self.bypass_page_cache and sys.platform == "win32":
@@ -175,8 +411,26 @@ class ExpertStore:
                 self._handles.append(f)
         return f
 
+    # Function: read_into
+    #
+    # Params:
+    #     layer (int): MoE layer.
+    #     expert (int): expert index.
+    #     out (Tensor uint8, CPU): destination with at least payload_bytes bytes
+    #         (record_bytes and ALIGN-aligned for the fast path on Windows).
+    #
+    # Returns:
+    #     int: bytes of payload read (payload_bytes).
+    #
+    # Description:
+    #     Read one record into a uint8 CPU tensor. Raises IOError on a short read.
+    #     Windows + bypass: reads the whole padded record, directly if `out` is aligned,
+    #     otherwise via a bounce buffer. Linux + bypass: drops the pages from the cache
+    #     afterwards (POSIX_FADV_DONTNEED).
+    #
+    # Usage:
+    #     store.read_into(layer, expert, host_buf[slot])
     def read_into(self, layer: int, expert: int, out: torch.Tensor) -> int:
-        """Read one record into a uint8 CPU tensor of at least payload_bytes. Returns bytes read."""
         n = self.layout.payload_bytes
         off = self.layout.offset(layer, expert)
         f = self._handle()
@@ -202,18 +456,58 @@ class ExpertStore:
             os.posix_fadvise(f.fileno(), off, n, os.POSIX_FADV_DONTNEED)
         return n
 
+    # Function: _bounce
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     Tensor uint8 [record_bytes]: this thread's aligned scratch buffer.
+    #
+    # Description:
+    #     Allocated on first use; used when the caller's buffer isn't aligned for an
+    #     unbuffered read.
+    #
+    # Usage:
+    #     internal; dst = self._bounce()
     def _bounce(self) -> torch.Tensor:
         b = getattr(self._local, "bounce", None)
         if b is None:
             b = self._local.bounce = aligned_empty(1, self.layout.record_bytes)[0]
         return b
 
+    # Function: read
+    #
+    # Params:
+    #     layer (int): MoE layer.
+    #     expert (int): expert index.
+    #
+    # Returns:
+    #     (gate_up [2I, H], down [H, I]) on CPU in the store dtype.
+    #
+    # Description:
+    #     Convenience (slow path, allocates a new buffer each call).
+    #
+    # Usage:
+    #     gate_up, down = store.read(0, 3)   # tests, debugging
     def read(self, layer: int, expert: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Convenience (slow path, allocates): returns (gate_up, down) on CPU."""
         buf = torch.empty(self.layout.payload_bytes, dtype=torch.uint8)
         self.read_into(layer, expert, buf)
         return split_record(buf.view(self.layout.torch_dtype), self.layout)
 
+    # Function: close
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Closes every thread's file handle. Reads after close() reopen handles lazily.
+    #
+    # Usage:
+    #     store.close()
     def close(self) -> None:
         with self._lock:
             for f in self._handles:

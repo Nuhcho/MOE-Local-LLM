@@ -17,19 +17,54 @@ from pathlib import Path
 HERE = Path(__file__).parent
 
 
+# Function: load_prompts
+#
+# Params:
+#     path (Path): a JSONL file, one {"prompt": ..., ...} object per line.
+#     limit (int | None): keep only the first `limit` prompts (None/0 = all).
+#
+# Returns:
+#     list[dict]: the parsed prompt objects (blank lines skipped).
+#
+# Description:
+#     Loads the benchmark prompts.
+#
+# Usage:
+#     prompts = load_prompts(HERE / "prompts.jsonl", 4)
 def load_prompts(path: Path, limit: int | None) -> list[dict]:
     prompts = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     return prompts[:limit] if limit else prompts
 
 
+# Function: run_config
+#
+# Params:
+#     store (str): store directory.
+#     predictor (str): predictor spec, e.g. "lookahead" or "combined:depth=2".
+#     fraction (float): device budget as a fraction of all experts.
+#     prompts (list[dict]): prompts to generate from (each needs a "prompt" key).
+#     args (argparse.Namespace): needs device, workers, host_gb, page_cache, max_new_tokens.
+#
+# Returns:
+#     dict: predictor, budget, device_slots, budget_gb and every Metrics.summary() field.
+#
+# Description:
+#     Builds a fresh engine for one (predictor, budget) pair, generates max_new_tokens for
+#     each prompt (never stopping early at EOS), then frees everything. Slot counts:
+#         device_slots = max(E / 4, floor(total_experts * fraction))
+#         host_slots   = floor(host_gb * 2^30 / payload_bytes)
+#         budget_gb    = device_slots * payload_bytes / 2^30
+#
+# Usage:
+#     row = run_config("store/granite", "combined", 0.25, prompts, args)
 def run_config(store, predictor, fraction, prompts, args) -> dict:
     from moeprefetch.generate import Engine
     from moeprefetch.store import StoreLayout
 
     layout = StoreLayout.load(Path(store) / "index.json")
     total = len(layout.moe_layers) * layout.num_experts
-    slots = max(layout.num_experts // 4, int(total * fraction))
-    host_slots = int(args.host_gb * 2**30 // layout.payload_bytes)
+    slots = max(layout.num_experts // 4, int(total * fraction))  # max(E/4, total * fraction)
+    host_slots = int(args.host_gb * 2**30 // layout.payload_bytes)  # host_gb * 2^30 / expert bytes
     engine = Engine(store, device=args.device, predictor=predictor, device_slots=slots,
                     host_slots=host_slots, workers=args.workers, bypass_page_cache=not args.page_cache)
     for item in prompts:
@@ -37,9 +72,53 @@ def run_config(store, predictor, fraction, prompts, args) -> dict:
     row = {"predictor": predictor, "budget": fraction, "device_slots": slots,
            "budget_gb": round(slots * layout.payload_bytes / 2**30, 2), **engine.metrics.summary()}
     engine.close()
+    del engine
+    _free_memory()
     return row
 
 
+# Function: _free_memory
+#
+# Params:
+#     none
+#
+# Returns:
+#     None
+#
+# Description:
+#     Release the previous config's buffers before the next one allocates its own.
+#     PyTorch caches freed pinned host blocks, and two multi-GB host tiers don't fit at once.
+#     Runs the garbage collector (the model, runtime and cache reference each other), then
+#     empties PyTorch's device and pinned-host caches.
+#
+# Usage:
+#     engine.close(); del engine; _free_memory()
+def _free_memory() -> None:
+    import gc
+
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch._C._host_emptyCache()
+
+
+# Function: main
+#
+# Params:
+#     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
+#
+# Returns:
+#     None
+#
+# Description:
+#     Runs every (budget, predictor) combination, prints a table row after each one, and
+#     writes all rows to a CSV (default bench/results/bench-<time>.csv).
+#
+# Usage:
+#     python main.py bench --store store/granite --predictors none combined --budgets 0.15 0.3 \
+#         --limit 4 --host-gb 1.2 --out results.csv
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="bench")
     p.add_argument("--store", required=True)

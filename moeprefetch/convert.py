@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -18,6 +19,20 @@ _COPY_FILES = ("config.json", "generation_config.json", "tokenizer.json", "token
                "chat_template.jinja", "added_tokens.json")
 
 
+# Function: resolve_source
+#
+# Params:
+#     source (str): a local checkpoint directory or a Hugging Face repo id.
+#
+# Returns:
+#     Path: a local directory containing the checkpoint.
+#
+# Description:
+#     Uses the directory if it exists; otherwise downloads the repo's weights, configs and
+#     tokenizer files (safetensors/json/model/txt/jinja only) into the HF cache.
+#
+# Usage:
+#     src = resolve_source("allenai/OLMoE-1B-7B-0924")
 def resolve_source(source: str) -> Path:
     path = Path(source)
     if path.is_dir():
@@ -29,6 +44,32 @@ def resolve_source(source: str) -> Path:
     ))
 
 
+# Function: convert
+#
+# Params:
+#     source (str): local checkpoint directory or Hugging Face repo id.
+#     out (str | Path): store directory to create (or overwrite).
+#     dtype (str | None): "bfloat16" | "float16" | "float32"; None = the checkpoint's dtype
+#         (bfloat16 if unknown).
+#     log (callable): progress printer; pass `lambda *_: None` to silence.
+#
+# Returns:
+#     StoreLayout: the layout written to out/index.json.
+#
+# Description:
+#     Streams every checkpoint shard once:
+#       * expert tensors are written into experts.bin at
+#             offset(layer, expert) + part_offset
+#         where each record is [gate (I*H) | up (I*H) | down (H*I)] elements, i.e.
+#             part_offset(gate) = 0, part_offset(up) = I*H*s, part_offset(down) = 2*I*H*s
+#         (s = bytes per element), and record_bytes = round_up(3*I*H*s, 4096).
+#       * every other tensor goes to resident.safetensors (renamed per the adapter).
+#     Then checks that every expert got all three parts, copies config/tokenizer files, and
+#     writes source.json (where the store was converted from).
+#
+# Usage:
+#     python main.py convert D:/Qwen1.5-MoE-A2.7B --out D:/store/qwen15moe --dtype bfloat16
+#     convert("ibm-granite/granite-3.1-1b-a400m-instruct", "store/granite")
 def convert(source: str, out: str | Path, dtype: str | None = None, log=print) -> StoreLayout:
     src = resolve_source(source)
     out = Path(out)
@@ -42,7 +83,7 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print) -
         if dtype not in DTYPES:
             dtype = "bfloat16"
     tdtype = DTYPES[dtype]
-    es = torch.empty((), dtype=tdtype).element_size()
+    es = torch.empty((), dtype=tdtype).element_size()  # s = bytes per element
 
     H = config.hidden_size
     I = adapter.expert_intermediate(config)
@@ -50,8 +91,9 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print) -
     layout = StoreLayout(
         model_type=config.model_type, dtype=dtype, hidden=H, intermediate=I, num_experts=E,
         moe_layers=adapter.moe_layers(config),
-        record_bytes=StoreLayout.padded(3 * I * H * es),
+        record_bytes=StoreLayout.padded(3 * I * H * es),  # round_up(3*I*H*s, 4096)
     )
+    # byte offset / size of each part inside a record: [gate | up | down], each I*H elements
     part_offset = {"gate": 0, "up": I * H * es, "gate_up": 0, "down": 2 * I * H * es}
     part_bytes = {"gate": I * H * es, "up": I * H * es, "gate_up": 2 * I * H * es, "down": I * H * es}
 
@@ -93,6 +135,8 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print) -
 
     save_file(resident, str(out / "resident.safetensors"))
     layout.save(out / "index.json")
+    # remember where the store came from (chat.py uses it to link checkpoints to stores)
+    (out / "source.json").write_text(json.dumps({"source": source, "path": str(src.resolve())}, indent=2))
     for name in _COPY_FILES:
         if (src / name).exists():
             shutil.copy(src / name, out / name)

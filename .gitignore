@@ -6,3 +6,4 @@ store/
 bench/results/
 .pytest_cache/
 *.egg-info/
+sessions/

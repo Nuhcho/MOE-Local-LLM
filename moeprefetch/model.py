@@ -17,18 +17,65 @@ from .predictors import ModelContext, Predictor, make_predictor
 from .store import ExpertStore
 
 
+# Function: default_budgets
+#
+# Params:
+#     device (torch.device): the compute device.
+#     store (ExpertStore): the expert store (gives the total expert size).
+#
+# Returns:
+#     (float, float): (device GB, host GB) for expert caching when the user doesn't specify.
+#
+# Description:
+#     CUDA/ROCm: device = max(0.5, 0.8 * free_VRAM_GB - 1.5), leaving room for resident
+#     weights, KV cache and activations; host = 8 GB.
+#     MPS/CPU (memory shared with the host): device = 4 GB, host = 1 GB.
+#     Both are capped at the total expert size.
+#
+# Usage:
+#     dev_gb, host_gb = default_budgets(device, store)
 def default_budgets(device: torch.device, store: ExpertStore) -> tuple[float, float]:
-    """(device GB, host GB) for expert caching when the user doesn't specify."""
     total = store.layout.total_bytes / 2**30
     if device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(device)
         # leave room for resident weights, KV cache and activations
-        dev = max(0.5, free / 2**30 * 0.8 - 1.5)
+        dev = max(0.5, free / 2**30 * 0.8 - 1.5)  # max(0.5, 0.8 * free_GB - 1.5)
         return min(total, dev), min(total, 8.0)
     # Unified memory (MPS) or CPU: host and device share RAM, keep the host tier small.
     return min(total, 4.0), min(total, 1.0)
 
 
+# Function: load_offloaded_model
+#
+# Params:
+#     store_dir (str | Path): a store made by `convert`.
+#     device (torch.device | str | None): "auto"/None, "cuda", "mps", "cpu", ...
+#     predictor (Predictor | str): instance or spec string like "lookahead:depth=2".
+#     gpu_expert_gb (float | None): device memory for cached experts (None = default_budgets).
+#     host_expert_gb (float | None): system RAM tier for experts (None = default_budgets).
+#     device_slots (int | None): exact device slot count; overrides gpu_expert_gb.
+#     host_slots (int | None): exact host slot count; overrides host_expert_gb.
+#     workers (int): disk reader threads.
+#     bypass_page_cache (bool): skip the OS file cache (benchmarks).
+#
+# Returns:
+#     (model, runtime, config): the HF causal LM (experts offloaded), the shared Runtime
+#     (holds the cache and predictor), and the HF config.
+#
+# Description:
+#     1. Builds the HF model on the meta device (no memory) and replaces each MoE block
+#        with an OffloadedMoEBlock.
+#     2. Allocates the real non-expert weights on `device` and loads resident.safetensors,
+#        checking that no weight is missing or unexpected.
+#     3. Rebuilds RoPE buffers (not stored in the checkpoint).
+#     4. Gives the predictor each layer's router and norm, and hooks post_attention_layernorm
+#        to capture the residual stream for lookahead.
+#
+# Usage:
+#     model, runtime, config = load_offloaded_model("store/granite", predictor="combined",
+#                                                   gpu_expert_gb=3)
+#     runtime.begin_request(); model(ids, ...); runtime.end_prefill(); ...
+#     (or use generate.Engine, which does all of this)
 def load_offloaded_model(
     store_dir: str | Path,
     device: torch.device | str | None = None,
@@ -101,7 +148,37 @@ def load_offloaded_model(
     return model, runtime, config
 
 
+# Function: _residual_hook
+#
+# Params:
+#     runtime (Runtime): where to store the captured residual.
+#     layer (int): the MoE layer this hook belongs to.
+#
+# Returns:
+#     callable: a forward pre-hook for that layer's post_attention_layernorm.
+#
+# Description:
+#     The input to post_attention_layernorm is the residual stream entering the MoE block.
+#     The hook stores it, flattened to [tokens, H], in runtime.residuals[layer] for the
+#     lookahead predictors.
+#
+# Usage:
+#     norm.register_forward_pre_hook(_residual_hook(runtime, i))
 def _residual_hook(runtime: Runtime, layer: int):
+    # Function: hook
+    #
+    # Params:
+    #     module: the norm module (unused).
+    #     args (tuple): the norm's positional inputs; args[0] is the residual [..., H].
+    #
+    # Returns:
+    #     None (inputs are left unchanged).
+    #
+    # Description:
+    #     Saves the residual as [tokens, H].
+    #
+    # Usage:
+    #     called by PyTorch before the norm runs.
     def hook(module, args):
         runtime.residuals[layer] = args[0].reshape(-1, args[0].shape[-1])
     return hook

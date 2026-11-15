@@ -12,6 +12,24 @@ from .prompt_profile import PromptProfilePredictor
 class CombinedPredictor(Predictor):
     name = "combined"
 
+    # Function: __init__
+    #
+    # Params:
+    #     extra (int): prefetch top_k + extra experts for the very next layer.
+    #     depth (int): how many upcoming MoE layers to predict.
+    #     profile_weight (float): weight w of the request profile in the blended score.
+    #     min_prob (float): drop candidates whose blended score is below this.
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Combines lookahead router probabilities (what the hidden state says now) with
+    #     the request's routing profile (what this request has used so far).
+    #
+    # Usage:
+    #     make_predictor("combined:depth=2,profile_weight=0.3")
+    #     CLI: --predictor combined   (the default for `generate`)
     def __init__(self, extra: int = 0, depth: int = 1, profile_weight: float = 0.5,
                  min_prob: float = 0.0):
         self.lookahead = LookaheadGatePredictor(extra=extra, depth=depth)
@@ -21,17 +39,78 @@ class CombinedPredictor(Predictor):
         self.depth = depth
         self.min_prob = min_prob  # skip candidates whose blended score is below this
 
+    # Function: bind
+    #
+    # Params:
+    #     ctx (ModelContext): model info.
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Binds this predictor and both of its parts to the model.
+    #
+    # Usage:
+    #     Called by load_offloaded_model.
     def bind(self, ctx) -> None:
         super().bind(ctx)
         self.lookahead.bind(ctx)
         self.profile.bind(ctx)
 
+    # Function: begin_request
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Resets the request profile.
+    #
+    # Usage:
+    #     Called by Runtime.begin_request().
     def begin_request(self) -> None:
         self.profile.begin_request()
 
+    # Function: on_prefill_end
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     list[(layer, expert)]: the profile's warm-up for the first layers.
+    #
+    # Description:
+    #     Same as PromptProfilePredictor.on_prefill_end.
+    #
+    # Usage:
+    #     Called by Runtime.end_prefill().
     def on_prefill_end(self):
         return self.profile.on_prefill_end()
 
+    # Function: on_layer
+    #
+    # Params:
+    #     layer (int): current MoE layer.
+    #     routing (Tensor [tokens, top_k]): experts chosen at this layer (updates the profile).
+    #     residual (Tensor [tokens, H] | None): residual entering this layer's MoE block.
+    #     decoding (bool): predictions are only made while decoding.
+    #
+    # Returns:
+    #     list[(layer, expert)]: predicted experts for the next `depth` layers, nearest first.
+    #
+    # Description:
+    #     For each upcoming layer n:
+    #         g      = softmax(W_router(n) @ RMSNorm_n(r))      lookahead probabilities [E]
+    #         prof   = P[n] / sum(P[n])                          normalized request profile [E]
+    #         score  = g + w * prof                              (w = profile_weight)
+    #         keep the top k experts by score (k = top_k + extra for the next layer, else
+    #         top_k), dropping those with score < min_prob.
+    #     All depths' router scores come back to the host in one sync.
+    #
+    # Usage:
+    #     Called by Runtime.run_experts().
     def on_layer(self, layer, routing, residual, decoding):
         self.profile.on_layer(layer, routing, residual, decoding)
         if not decoding or residual is None:
@@ -45,8 +124,8 @@ class CombinedPredictor(Predictor):
             ahead = i + 1
             gate = gates[i]
             prof = self.profile.profile[nxt]
-            prof = prof / prof.sum().clamp(min=1e-9)
-            score = gate + self.profile_weight * prof
+            prof = prof / prof.sum().clamp(min=1e-9)  # prof = P / sum(P)
+            score = gate + self.profile_weight * prof  # score = g + w * prof
             n = self.ctx.top_k + (self.extra if ahead == 1 else 0)
             vals, idx = torch.topk(score, n)
             keys += [(nxt, e) for e, v in zip(idx.tolist(), vals.tolist()) if v >= self.min_prob]

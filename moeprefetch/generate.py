@@ -12,6 +12,23 @@ from .model import load_offloaded_model
 
 
 class Engine:
+    """Model + tokenizer + cache in one object: the easiest way to generate text."""
+
+    # Function: __init__
+    #
+    # Params:
+    #     store_dir (str | Path): a store made by `convert` (must include tokenizer files).
+    #     **kwargs: passed to load_offloaded_model (device, predictor, gpu_expert_gb,
+    #         host_expert_gb, device_slots, host_slots, workers, bypass_page_cache).
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Loads the offloaded model and the tokenizer, and exposes the cache and metrics.
+    #
+    # Usage:
+    #     engine = Engine("store/granite", predictor="combined", gpu_expert_gb=3)
     def __init__(self, store_dir: str | Path, **kwargs):
         self.model, self.runtime, self.config = load_offloaded_model(store_dir, **kwargs)
         self.cache = self.runtime.cache
@@ -19,6 +36,20 @@ class Engine:
         self.device = self.cache.device
         self.tokenizer = AutoTokenizer.from_pretrained(store_dir)
 
+    # Function: encode
+    #
+    # Params:
+    #     prompt (str): user text.
+    #     chat (bool): wrap it in the model's chat template if it has one.
+    #
+    # Returns:
+    #     Tensor [1, n]: token ids on the model's device.
+    #
+    # Description:
+    #     Tokenizes the prompt (as a single user message when chat=True).
+    #
+    # Usage:
+    #     ids = engine.encode("Write a haiku", chat=False)
     def encode(self, prompt: str, chat: bool = True) -> torch.Tensor:
         tok = self.tokenizer
         if chat and tok.chat_template:
@@ -28,6 +59,26 @@ class Engine:
             ids = tok(prompt).input_ids
         return torch.tensor([ids], device=self.device)
 
+    # Function: generate_ids
+    #
+    # Params:
+    #     input_ids (Tensor [1, n]): the prompt's token ids.
+    #     max_new_tokens (int): stop after this many generated tokens.
+    #     temperature (float): 0 = greedy (argmax); > 0 = sample from
+    #         p_i = exp(z_i / T) / sum_j exp(z_j / T)   (z = logits, T = temperature).
+    #     stop_at_eos (bool): stop at an end-of-sequence token.
+    #     on_token (callable | None): called with each new token id (for streaming); if it
+    #         returns True, generation stops after that token.
+    #
+    # Returns:
+    #     list[int]: the generated token ids (including the EOS token if one was produced).
+    #
+    # Description:
+    #     Runs prefill on the whole prompt, then decodes one token at a time with a KV cache.
+    #     Records prefill_s, decode_s and tokens in the metrics; decode_tok_s = tokens / decode_s.
+    #
+    # Usage:
+    #     out = engine.generate_ids(engine.encode(prompt), 64, stop_at_eos=False)
     @torch.inference_mode()
     def generate_ids(self, input_ids: torch.Tensor, max_new_tokens: int = 128,
                      temperature: float = 0.0, stop_at_eos: bool = True, on_token=None) -> list[int]:
@@ -48,14 +99,14 @@ class Engine:
         t0 = time.perf_counter()
         for _ in range(max_new_tokens):
             if temperature > 0:
+                # sample from p = softmax(logits / T)
                 nxt = torch.multinomial(torch.softmax(logits.float() / temperature, -1), 1)[0]
             else:
-                nxt = logits.argmax(-1)
+                nxt = logits.argmax(-1)  # greedy: argmax_i logits_i
             tok = int(nxt)
             out.append(tok)
-            if on_token:
-                on_token(tok)
-            if tok in eos or len(out) == max_new_tokens:
+            stop = bool(on_token(tok)) if on_token else False  # callback may ask to stop
+            if stop or tok in eos or len(out) == max_new_tokens:
                 break
             logits = self.model(input_ids=nxt.view(1, 1), past_key_values=kv,
                                 use_cache=True).logits[:, -1]
@@ -64,12 +115,43 @@ class Engine:
         m.tokens += len(out)
         return out
 
+    # Function: generate
+    #
+    # Params:
+    #     prompt (str): user text.
+    #     max_new_tokens (int): stop after this many tokens.
+    #     temperature (float): 0 = greedy, > 0 = sampling (see generate_ids).
+    #     chat (bool): apply the chat template.
+    #     stream (bool): print text as it is generated.
+    #
+    # Returns:
+    #     str: the generated text (special tokens removed).
+    #
+    # Description:
+    #     encode -> generate_ids -> decode. When streaming, re-decodes the whole output each
+    #     step and prints only the new part, so multi-token characters print correctly.
+    #
+    # Usage:
+    #     print(engine.generate("The capital of France is", 20, chat=False))
     def generate(self, prompt: str, max_new_tokens: int = 128, temperature: float = 0.0,
                  chat: bool = True, stream: bool = False) -> str:
         ids = self.encode(prompt, chat)
         printed = ""
         out: list[int] = []
 
+        # Function: on_token
+        #
+        # Params:
+        #     tok (int): the newly generated token id.
+        #
+        # Returns:
+        #     None
+        #
+        # Description:
+        #     Collects the token and, when streaming, prints the newly decoded text.
+        #
+        # Usage:
+        #     passed to generate_ids(on_token=on_token)
         def on_token(tok):
             nonlocal printed
             out.append(tok)
@@ -83,5 +165,18 @@ class Engine:
             print()
         return self.tokenizer.decode(out, skip_special_tokens=True)
 
+    # Function: close
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Stops the reader threads and frees the expert buffers (see ExpertCache.close).
+    #
+    # Usage:
+    #     engine.close()   # when done
     def close(self) -> None:
         self.cache.close()

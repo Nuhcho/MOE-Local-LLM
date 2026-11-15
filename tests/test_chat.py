@@ -77,6 +77,24 @@ def test_old_store_linked_by_identical_config(tiny_store, tmp_path):
     assert models[0].source == str(ckpt)
 
 
+def test_one_checkpoint_two_stores(tiny_store, tmp_path, capsys):
+    """A bf16 store (old, no source.json) and an nf4 store of one checkpoint: both linked, both listed."""
+    from moeprefetch.convert import convert
+
+    root, store = tiny_store
+    ckpt = tmp_path / "ckpt" / "Model"
+    shutil.copytree(root / "hf", ckpt)
+    old = tmp_path / "store" / "plain"
+    shutil.copytree(store, old)
+    (old / "source.json").unlink()
+    convert(str(ckpt), tmp_path / "store" / "q4", dtype="float32", quant="nf4", log=lambda *_: None)
+    models = find_models([(tmp_path, 3)])
+    assert [(f.path.name, f.kind, f.quant) for f in models] == [("plain", "store", None), ("q4", "store", "nf4")]
+    assert all(f.source == str(ckpt) for f in models)
+    chat.print_models(models, _Colors(False))
+    assert "qwen2_moe nf4" in capsys.readouterr().out
+
+
 def test_display_name_and_mode_guess(engine):
     p = r"C:\Users\x\.cache\huggingface\hub\models--ibm-granite--granite-3.1-1b-a400m-instruct\snapshots\abc"
     assert display_name(p) == "ibm-granite/granite-3.1-1b-a400m-instruct (HF cache)"

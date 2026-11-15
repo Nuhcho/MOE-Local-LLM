@@ -8,6 +8,9 @@ Layout of a store directory:
 
 Each record is [gate_up (2I x H) | down (H x I)] in the model dtype, padded to
 a 4 KiB boundary, so loading an expert is a single contiguous read.
+Quantized stores (quant="nf4") keep the same element order but store each record as
+[4-bit codes | float32 group scales] (see moeprefetch/quant.py); experts stay packed in
+every cache tier and are dequantized on the device just before compute.
 """
 
 from __future__ import annotations
@@ -37,6 +40,8 @@ class StoreLayout:
     num_experts: int
     moe_layers: list[int]
     record_bytes: int  # padded size of one expert record
+    quant: str | None = None  # None = plain `dtype` weights; "nf4" = 4-bit NormalFloat records
+    group_size: int = 64  # weights per scale (quantized stores only)
 
     # Function: torch_dtype
     #
@@ -112,16 +117,77 @@ class StoreLayout:
     #     none
     #
     # Returns:
-    #     int: bytes of real weight data per expert = 3 * I * H * s (no padding).
+    #     int: bytes of real data per expert (no padding):
+    #         plain store: 3 * I * H * s
+    #         NF4 store:   numel / 2 (codes) + 4 * numel / G (float32 scales)
     #
     # Description:
-    #     Used for memory budgets: slots = budget_bytes // payload_bytes.
+    #     Used for memory budgets: slots = budget_bytes // payload_bytes. Every cache tier
+    #     holds records in this form, so a quantized store fits ~3.5x more experts per GB.
     #
     # Usage:
     #     n_slots = int(gb * 2**30 // layout.payload_bytes)
     @property
     def payload_bytes(self) -> int:
+        if self.quant:
+            return self.numel // 2 + 4 * (self.numel // self.group_size)  # codes + scales
         return self.numel * self.elem_size
+
+    # Function: slot_dtype
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     torch.dtype: element type of a device cache slot (the model dtype, or uint8 for
+    #         quantized records).
+    #
+    # Description:
+    #     Device slots hold records exactly as stored.
+    #
+    # Usage:
+    #     torch.empty((slots, layout.slot_numel), dtype=layout.slot_dtype)
+    @property
+    def slot_dtype(self) -> torch.dtype:
+        return torch.uint8 if self.quant else self.torch_dtype
+
+    # Function: slot_numel
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     int: elements of slot_dtype per device slot (numel, or payload_bytes if quantized).
+    #
+    # Description:
+    #     slot_numel * size(slot_dtype) == payload_bytes.
+    #
+    # Usage:
+    #     torch.empty((slots, layout.slot_numel), dtype=layout.slot_dtype)
+    @property
+    def slot_numel(self) -> int:
+        return self.payload_bytes if self.quant else self.numel
+
+    # Function: quant_part_offsets
+    #
+    # Params:
+    #     elem_offset (int): where a part starts inside the record, in weights
+    #         (gate 0, up I*H, gate_up 0, down 2*I*H).
+    #
+    # Returns:
+    #     (int, int): byte offsets of the part's codes and of its scales inside the record:
+    #         codes  = elem_offset / 2
+    #         scales = numel / 2 + 4 * elem_offset / G
+    #
+    # Description:
+    #     Parts start on group boundaries, so each can be quantized on its own.
+    #
+    # Usage:
+    #     c_off, s_off = layout.quant_part_offsets(I * H)   # the `up` part
+    def quant_part_offsets(self, elem_offset: int) -> tuple[int, int]:
+        if elem_offset % self.group_size:
+            raise ValueError(f"part offset {elem_offset} is not on a group boundary")
+        return elem_offset // 2, self.numel // 2 + 4 * (elem_offset // self.group_size)
 
     # Function: offset
     #
@@ -483,7 +549,7 @@ class ExpertStore:
     #     expert (int): expert index.
     #
     # Returns:
-    #     (gate_up [2I, H], down [H, I]) on CPU in the store dtype.
+    #     (gate_up [2I, H], down [H, I]) on CPU in the store dtype (dequantized for NF4 stores).
     #
     # Description:
     #     Convenience (slow path, allocates a new buffer each call).
@@ -491,9 +557,14 @@ class ExpertStore:
     # Usage:
     #     gate_up, down = store.read(0, 3)   # tests, debugging
     def read(self, layer: int, expert: int) -> tuple[torch.Tensor, torch.Tensor]:
-        buf = torch.empty(self.layout.payload_bytes, dtype=torch.uint8)
+        layout = self.layout
+        buf = torch.empty(layout.payload_bytes, dtype=torch.uint8)
         self.read_into(layer, expert, buf)
-        return split_record(buf.view(self.layout.torch_dtype), self.layout)
+        if layout.quant:
+            from .quant import dequantize
+
+            return split_record(dequantize(buf, layout.numel, layout.group_size, layout.torch_dtype), layout)
+        return split_record(buf.view(layout.torch_dtype), layout)
 
     # Function: close
     #

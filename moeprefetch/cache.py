@@ -29,6 +29,7 @@ import torch
 
 from .device import Streams
 from .metrics import Metrics
+from .quant import Dequantizer
 from .store import ExpertStore, aligned_empty, split_record
 
 Key = tuple[int, int]  # (layer, expert)
@@ -73,8 +74,10 @@ class ExpertCache:
     # Description:
     #     Allocates both tiers up front:
     #         device: [device_slots, 3*I*H] in the model dtype
+    #                 (NF4 stores: [device_slots, payload_bytes] uint8, still packed)
     #         host:   [host_slots, record_bytes] uint8, 4 KiB-aligned rows, pinned on CUDA
-    #     and starts the reader thread pool.
+    #     and starts the reader thread pool. NF4 stores also get one [3*I*H] scratch buffer
+    #     in the model dtype that get() dequantizes into.
     #
     # Usage:
     #     cache = ExpertCache(store, torch.device("cuda"), device_slots=200, host_slots=400)
@@ -101,7 +104,12 @@ class ExpertCache:
         # Host tier doubles as the staging area for disk reads, so it always
         # has room for the reads that can be in flight at once.
         host_slots = max(host_slots, self.max_inflight + workers)
-        self.dev_buf = torch.empty((device_slots, layout.numel), dtype=layout.torch_dtype, device=device)
+        self.dev_buf = torch.empty((device_slots, layout.slot_numel), dtype=layout.slot_dtype, device=device)
+        # Quantized stores: experts stay packed on the device and are expanded into one
+        # scratch buffer right before compute (see get()).
+        self.dequant = Dequantizer(layout.numel, layout.group_size, device) if layout.quant else None
+        self.scratch = (torch.empty(layout.numel, dtype=layout.torch_dtype, device=device)
+                        if layout.quant else None)
         # Record-sized, aligned rows: lets unbuffered reads land directly in the slot.
         self.host_buf = aligned_empty(host_slots, layout.record_bytes, pin=self.streams.pin())
         self.device_slots, self.host_slots = device_slots, host_slots
@@ -216,7 +224,8 @@ class ExpertCache:
     #     key ((layer, expert)): the expert compute needs now.
     #
     # Returns:
-    #     (gate_up [2I, H], down [H, I]): views into the device slot.
+    #     (gate_up [2I, H], down [H, I]): views into the device slot (NF4 stores: into the
+    #         scratch buffer, valid until the next get()).
     #
     # Description:
     #     Return device views for key, loading it if needed (blocking).
@@ -224,6 +233,9 @@ class ExpertCache:
     #     adds any waiting time to stall_s, and sets wanted = visits[layer] + 1 (likely reused
     #     at the layer's next visit). The expert stays pinned until release(key).
     #     On CUDA, compute is made to wait for the slot's copy to finish.
+    #     NF4 stores: the record is then dequantized, w' = a_g * NF4[code], into the scratch
+    #     buffer on the compute stream, so the next get() can't overwrite it before the
+    #     previous expert's matmuls have read it (same stream = in order).
     #
     # Usage:
     #     gate_up, down = cache.get(key); ...compute...; cache.release(key)
@@ -263,6 +275,8 @@ class ExpertCache:
         self.wanted[key] = self.visits[key[0]] + 1  # likely reused at this layer's next visit
         self.pinned.add(key)
         self.streams.compute_waits_for(self.dev_ready[slot])
+        if self.dequant is not None:
+            return split_record(self.dequant.dequantize_into(self.dev_buf[slot], self.scratch), self.layout)
         return split_record(self.dev_buf[slot], self.layout)
 
     # Function: release
@@ -372,7 +386,7 @@ class ExpertCache:
         self.store.close()
         # Drop the big buffers now instead of waiting for the GC to break reference cycles
         # (model <-> runtime <-> cache); pinned host memory is scarce.
-        self.dev_buf = self.host_buf = None
+        self.dev_buf = self.host_buf = self.scratch = None
 
     # ---- internals ----------------------------------------------------------
 
@@ -593,7 +607,7 @@ class ExpertCache:
         dslot = self._dev_alloc(demand)
         if dslot is None:
             return False
-        src = self.host_buf[hslot, : self.layout.payload_bytes].view(self.layout.torch_dtype)
+        src = self.host_buf[hslot, : self.layout.payload_bytes].view(self.layout.slot_dtype)
         with self.streams.copy_context():
             self.streams.copy_waits_for(self.dev_used[dslot])
             self.dev_buf[dslot].copy_(src, non_blocking=self.streams.cuda)

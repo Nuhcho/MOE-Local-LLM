@@ -1,8 +1,10 @@
 """moeprefetch command line.
 
   python main.py convert ibm-granite/granite-3.1-1b-a400m-instruct --out store/granite
+  python main.py convert D:/Qwen1.5-MoE-A2.7B --out D:/store/qwen15moe-nf4 --quant nf4
   python main.py generate --store store/granite -p "Write a quicksort in Python" --predictor combined
   python main.py bench --store store/granite
+  python main.py quality --store D:/store/qwen15moe --store-b D:/store/qwen15moe-nf4
 """
 
 from __future__ import annotations
@@ -15,21 +17,22 @@ import sys
 # Function: cmd_convert
 #
 # Params:
-#     args (argparse.Namespace): parsed `convert` options (source, out, dtype).
+#     args (argparse.Namespace): parsed `convert` options (source, out, dtype, quant, group_size).
 #
 # Returns:
 #     None
 #
 # Description:
-#     Packs a Hugging Face checkpoint into an expert store (see moeprefetch.convert.convert).
+#     Packs a Hugging Face checkpoint into an expert store (see moeprefetch.convert.convert),
+#     optionally with NF4-quantized experts.
 #
 # Usage:
-#     python main.py convert <hf-repo-or-dir> --out store/<name> [--dtype bfloat16]
+#     python main.py convert <hf-repo-or-dir> --out store/<name> [--dtype bfloat16] [--quant nf4]
 def cmd_convert(args) -> None:
     from moeprefetch.convert import convert
 
-    print(f"converting {args.source} -> {args.out}")
-    convert(args.source, args.out, dtype=args.dtype)
+    print(f"converting {args.source} -> {args.out}" + (f" ({args.quant})" if args.quant else ""))
+    convert(args.source, args.out, dtype=args.dtype, quant=args.quant, group_size=args.group_size)
 
 
 # Function: cmd_generate
@@ -73,12 +76,12 @@ def cmd_generate(args) -> None:
 #     None
 #
 # Description:
-#     Dispatches to the `convert`, `generate`, `bench`, `chat` or `compare` subcommand. The
-#     last three are handed to bench.run_bench.main / moeprefetch.chat.main /
-#     moeprefetch.compare.main, which have their own parsers.
+#     Dispatches to the `convert`, `generate`, `bench`, `chat`, `compare` or `quality`
+#     subcommand. The last four are handed to bench.run_bench.main / moeprefetch.chat.main /
+#     moeprefetch.compare.main / bench.quant_quality.main, which have their own parsers.
 #
 # Usage:
-#     python main.py <convert|generate|bench|chat|compare> --help
+#     python main.py <convert|generate|bench|chat|compare|quality> --help
 #     main(["generate", "--store", "store/granite", "-p", "hi"])   # from Python
 def main(argv=None) -> None:
     from moeprefetch.predictors import PREDICTORS
@@ -89,7 +92,10 @@ def main(argv=None) -> None:
     c = sub.add_parser("convert", help="pack a Hugging Face MoE checkpoint into an expert store")
     c.add_argument("source", help="Hugging Face repo id or local checkpoint directory")
     c.add_argument("--out", required=True)
-    c.add_argument("--dtype", choices=["bfloat16", "float16", "float32"])
+    c.add_argument("--dtype", choices=["bfloat16", "float16", "float32"],
+                   help="model/compute dtype (default: the checkpoint's)")
+    c.add_argument("--quant", choices=["nf4"], help="store experts 4-bit (NormalFloat), ~3.5x smaller")
+    c.add_argument("--group-size", type=int, default=64, help="weights per NF4 scale")
     c.set_defaults(fn=cmd_convert)
 
     g = sub.add_parser("generate", help="generate text with offloaded experts")
@@ -110,6 +116,7 @@ def main(argv=None) -> None:
     sub.add_parser("bench", help="compare predictors and memory budgets (see bench --help)")
     sub.add_parser("chat", help="chat in the terminal; finds MoE models on your drives (see chat --help)")
     sub.add_parser("compare", help="chat with one variant, replay the prompts on the other, compare")
+    sub.add_parser("quality", help="compare two stores' outputs (e.g. bf16 vs nf4): KL, top-1, perplexity")
 
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["bench"]:  # bench has its own parser; REMAINDER can't capture leading --flags
@@ -124,6 +131,10 @@ def main(argv=None) -> None:
         from moeprefetch.compare import main as compare_main
 
         return compare_main(argv[1:])
+    if argv[:1] == ["quality"]:  # and quality
+        from bench.quant_quality import main as quality_main
+
+        return quality_main(argv[1:])
     args = p.parse_args(argv)
     args.fn(args)
 

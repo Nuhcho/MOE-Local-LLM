@@ -19,6 +19,8 @@ pip install -e ".[dev]"
 ```bash
 # 1. Pack a Hugging Face checkpoint into an expert store (one-time)
 python main.py convert allenai/OLMoE-1B-7B-0924 --out store/olmoe
+#    ...or with 4-bit NF4 experts (~3.5x smaller than bf16, small quality loss)
+python main.py convert allenai/OLMoE-1B-7B-0924 --out store/olmoe-nf4 --quant nf4
 
 # 2. Generate
 python main.py generate --store store/olmoe --predictor combined --gpu-expert-gb 3 --stats \
@@ -26,6 +28,13 @@ python main.py generate --store store/olmoe --predictor combined --gpu-expert-gb
 
 # 3. Compare predictors across memory budgets (budgets = fraction of all experts on GPU)
 python main.py bench --store store/olmoe --budgets 0.15 0.3 0.5 --limit 4
+
+# 4. Chat in the terminal (finds MoE models on your drives), or A/B a predictor by replaying your prompts
+python chat.py
+python compare.py
+
+# 5. How much does NF4 change the outputs? (KL divergence, top-1 agreement, perplexity)
+python main.py quality --store store/olmoe --store-b store/olmoe-nf4
 
 # Tests (tiny random models, no downloads)
 pytest
@@ -61,7 +70,16 @@ Predictor → cache.prefetch([(layer, expert), ...])
 | `moeprefetch/model.py` | Builds the HF model on the meta device, swaps in offloaded blocks |
 | `moeprefetch/generate.py` | `Engine`: tokenize, prefill, decode loop, metrics |
 | `moeprefetch/predictors/` | `none`, `frequency`, `prompt_profile`, `lookahead`, `combined` |
+| `moeprefetch/quant.py` | NF4 quantize / dequantize of expert records |
+| `moeprefetch/chat.py`, `compare.py` | Terminal chat; record-and-replay A/B comparison |
 | `bench/run_bench.py` | Predictor × budget sweep → table + CSV |
+| `bench/quant_quality.py` | Output difference between two stores (bf16 vs NF4) |
+
+**NF4 stores** (`--quant nf4`): each expert is stored as 4-bit NormalFloat codes plus one
+float32 scale per 64 weights (4.5 bits/weight). Records stay packed in every tier (disk, RAM,
+VRAM), so each GB of budget holds ~3.5x more experts than bf16; `cache.get()` dequantizes
+`w = scale · NF4[code]` into a scratch buffer on the GPU just before the expert's matmuls.
+See `ARCHITECTURE.md` for the full design.
 
 Predictors:
 - **frequency**: preloads the next layer's experts that have been used most often overall.

@@ -49,6 +49,7 @@ class Found:
     size_gb: float
     experts: str  # e.g. "60 experts, top 4"
     source: str | None = None  # stores: the checkpoint it was converted from, if known
+    quant: str | None = None  # stores: "nf4" if the experts are quantized
 
 
 class _Colors:
@@ -247,7 +248,8 @@ def _dir_size_gb(d: Path, pattern: str) -> float:
 #     Found | None: what kind of model the directory holds, or None if it isn't an MoE model.
 #
 # Description:
-#     store       = index.json + experts.bin + config.json (made by `convert`, ready to chat)
+#     store       = index.json + experts.bin + config.json (made by `convert`, ready to chat;
+#                   `quant` is read from index.json)
 #     checkpoint  = config.json + *.safetensors of a supported MoE architecture
 #     unsupported = an MoE checkpoint whose architecture has no adapter yet
 #     Dense models (no experts in config.json) are ignored.
@@ -262,7 +264,8 @@ def classify(d: Path, names: set[str]) -> Found | None:
         n, k = _expert_info(cfg)
         size = _dir_size_gb(d, "experts.bin") + _dir_size_gb(d, "resident.safetensors")
         source = _read_json(d / "source.json").get("path") if "source.json" in names else None
-        return Found(d, "store", cfg.get("model_type", "?"), size, f"{n} experts, top {k}", source)
+        quant = _read_json(d / "index.json").get("quant")
+        return Found(d, "store", cfg.get("model_type", "?"), size, f"{n} experts, top {k}", source, quant)
     if not any(n.endswith(".safetensors") for n in names):
         return None
     cfg = _read_json(d / "config.json")
@@ -367,6 +370,7 @@ def _key(path) -> str:
 #     stores made before source.json existed) when both have an identical config.json.
 #     Such checkpoints are dropped from the list and remembered as the store's `source`,
 #     so they aren't converted twice and their original name can guide chat vs raw mode.
+#     One checkpoint can own several stores (e.g. a bf16 and an nf4 one); all get linked.
 #
 # Usage:
 #     models = link_stores(models)
@@ -376,12 +380,12 @@ def link_stores(models: list[Found]) -> list[Found]:
     keep = []
     for f in models:
         if f.kind == "checkpoint":
-            owner = next((s for s in stores if s.source and _key(s.source) == _key(f.path)), None)
-            if owner is None:
-                cfg = (f.path / "config.json").read_bytes()
-                owner = next((s for s in stores if not s.source and configs[id(s)] == cfg), None)
-            if owner is not None:
+            cfg = (f.path / "config.json").read_bytes()
+            owners = [s for s in stores if (_key(s.source) == _key(f.path) if s.source
+                                            else configs[id(s)] == cfg)]
+            for owner in owners:
                 owner.source = str(f.path)
+            if owners:
                 continue
         keep.append(f)
     return keep
@@ -465,7 +469,8 @@ def print_models(models: list[Found], C: _Colors) -> None:
             i += 1
             label = f"{i:>2})"
         src = C.dim(f"  from {display_name(f.source)}") if f.source else ""
-        print(f"  {label} {display_name(f.path):44s} {f.model_type:11s} {f.size_gb:5.1f} GB  "
+        mtype = f"{f.model_type} {f.quant}" if f.quant else f.model_type
+        print(f"  {label} {display_name(f.path):44s} {mtype:15s} {f.size_gb:5.1f} GB  "
               f"{f.experts:20s} {status[f.kind]}{src}")
 
 

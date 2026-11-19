@@ -42,6 +42,7 @@ python main.py convert <hf-repo-or-dir> --out store/<name>-nf4 --quant nf4   # 4
 python main.py quality --store store/<name> --store-b store/<name>-nf4       # KL / top-1 / ppl
 python chat.py            # terminal chat;  python compare.py  # record-and-replay A/B
 # any of generate/bench/chat/compare: --kv-gpu-gb N  caps KV VRAM, the rest streams from pinned RAM
+python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4   # all variants -> bench/results/suite-*/
 ```
 On the Windows dev machine, use `.venv\Scripts\python` (CUDA torch is only in the venv). C: is nearly full, so put new big models/stores on D: (the 2 TB 990 PRO NVMe).
 Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/OLMoE-1B-7B-0924` (~14 GB), `Qwen/Qwen1.5-MoE-A2.7B` (~28 GB).
@@ -61,6 +62,7 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 
 - `moeprefetch/quant.py`: NF4. Record = `[codes numel/2 bytes | float32 absmax numel/G]`, element order unchanged (gate | up | down), groups never cross parts. `StoreLayout.quant/group_size/slot_dtype/slot_numel`; the device tier holds packed uint8 records and `ExpertCache.get()` dequantizes into one scratch buffer on the compute stream.
 - `moeprefetch/kv.py`: `StreamingKVCache` (an HF `Cache` of `KVLayer`s). Preallocated `[B,Hkv,cap,D]` buffers with one shared `cap` (grows in `chunk`-token steps), so every view has the same strides. `plan_gpu_layers` keeps layers `[0,n_gpu)` on the device; the rest live in pinned RAM and are streamed into 2 staging buffers one layer ahead on the KV cache's own copy stream (prefetch of the first spilled layer starts at layer 0's update). `n_gpu` only decreases within a request. `Engine(kv_gpu_gb=None)` keeps HF's `DynamicCache`.
+- `bench/suite.py`: the prompt set (`bench/suite_prompts.jsonl`) through every variant (`--variant name:store=..|hf=..`; the first is the reference). Quality = teacher-forced KL / top-1 / ppl on the reference's text, plus token match and `expect` accuracy. Speed and memory per variant. Writes summary.csv, prompts.csv, outputs.md, report.txt.
 - Full design write-up: `ARCHITECTURE.md`.
 
 ## Gotchas

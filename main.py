@@ -5,6 +5,7 @@
   python main.py generate --store store/granite -p "Write a quicksort in Python" --predictor combined
   python main.py bench --store store/granite
   python main.py quality --store D:/store/qwen15moe --store-b D:/store/qwen15moe-nf4
+  python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4
 """
 
 from __future__ import annotations
@@ -78,12 +79,13 @@ def cmd_generate(args) -> None:
 #     None
 #
 # Description:
-#     Dispatches to the `convert`, `generate`, `bench`, `chat`, `compare` or `quality`
-#     subcommand. The last four are handed to bench.run_bench.main / moeprefetch.chat.main /
-#     moeprefetch.compare.main / bench.quant_quality.main, which have their own parsers.
+#     Dispatches to the `convert`, `generate`, `bench`, `chat`, `compare`, `quality` or `suite`
+#     subcommand. The last five are handed to bench.run_bench.main / moeprefetch.chat.main /
+#     moeprefetch.compare.main / bench.quant_quality.main / bench.suite.main, which have their
+#     own parsers.
 #
 # Usage:
-#     python main.py <convert|generate|bench|chat|compare|quality> --help
+#     python main.py <convert|generate|bench|chat|compare|quality|suite> --help
 #     main(["generate", "--store", "store/granite", "-p", "hi"])   # from Python
 def main(argv=None) -> None:
     from moeprefetch.predictors import PREDICTORS
@@ -121,6 +123,7 @@ def main(argv=None) -> None:
     sub.add_parser("chat", help="chat in the terminal; finds MoE models on your drives (see chat --help)")
     sub.add_parser("compare", help="chat with one variant, replay the prompts on the other, compare")
     sub.add_parser("quality", help="compare two stores' outputs (e.g. bf16 vs nf4): KL, top-1, perplexity")
+    sub.add_parser("suite", help="run a prompt set through every variant (bf16, nf4, KV streaming, plain transformers); speed + quality CSVs")
 
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["bench"]:  # bench has its own parser; REMAINDER can't capture leading --flags
@@ -139,6 +142,10 @@ def main(argv=None) -> None:
         from bench.quant_quality import main as quality_main
 
         return quality_main(argv[1:])
+    if argv[:1] == ["suite"]:  # and suite
+        from bench.suite import main as suite_main
+
+        return suite_main(argv[1:])
     args = p.parse_args(argv)
     args.fn(args)
 

@@ -60,7 +60,7 @@ run time:
 
 | Path | Responsibility |
 |---|---|
-| `main.py` | CLI: `convert`, `generate`, `bench`, `chat`, `compare`, `quality` |
+| `main.py` | CLI: `convert`, `generate`, `bench`, `chat`, `compare`, `quality`, `suite` |
 | `chat.py`, `compare.py` | Thin wrappers around `moeprefetch.chat.main` / `moeprefetch.compare.main` |
 | `moeprefetch/adapters.py` | Per-architecture names and rules (OLMoE, Qwen2-MoE, Mixtral, GraniteMoE) |
 | `moeprefetch/convert.py` | HF checkpoint → store (optionally NF4) |
@@ -78,6 +78,7 @@ run time:
 | `moeprefetch/compare.py` | Record prompts with one variant, replay on the other, compare stats |
 | `bench/run_bench.py` | Predictor × budget sweep → table + CSV |
 | `bench/quant_quality.py` | KL / top-1 / perplexity between two stores (bf16 vs NF4) |
+| `bench/suite.py`, `bench/suite_prompts.jsonl` | One prompt set through every variant (bf16, NF4, KV streaming, plain transformers): speed, memory and quality CSVs |
 | `tests/` | Tiny random models, no downloads (see §13) |
 
 ---
@@ -419,6 +420,39 @@ and writes a CSV.
    * top-1 agreement
    * each store's perplexity
 
+### 12.5 `bench/suite.py` (`main.py suite`)
+Runs one prompt set through several **variants** and writes everything to
+`bench/results/suite-<time>/`. The files are rewritten after every variant, so a crash keeps
+the earlier results.
+* **Variants**, given as `name:key=value,...`:
+  * `store=DIR` runs offloaded, with `predictor=`, `kv=` (KV VRAM GB), `gpu=` and `host=`.
+  * `hf=DIR` runs plain transformers with `device_map="auto"`. Layers that don't fit in VRAM
+    stay in RAM, and accelerate copies them to the GPU on every forward pass. This is the
+    "out of the box" baseline.
+  * The defaults come from `--store` (`bf16`, `bf16-noprefetch`), `--store-nf4` (`nf4`,
+    `nf4-kvstream`) and the stores' `source.json` (`hf-out-of-box`).
+  * The first variant is the **reference**.
+* **Prompts** (`suite_prompts.jsonl`): 1-shot Q/A prompts with `expect` answers (facts, math,
+  reasoning, multilingual), open-ended prompts that are only read, and two needle-in-a-haystack
+  prompts of 1K and 4K tokens that exercise the KV cache.
+  * The prompts are tokenized once, so every variant sees identical ids.
+  * Generation is greedy and never stops at EOS, so every variant produces the same number of
+    tokens.
+* **Quality:**
+  * `kl`, `top1` and `ppl` come from a teacher-forced pass over the *reference's* continuation
+    (as in 12.4).
+  * `match` = the share of the reference's tokens reproduced before the first difference.
+  * `accuracy` = an expected string appears in the first answer (cut at a blank line or the
+    next `Q:`).
+* **Speed and memory:**
+  * `decode_tok_s`, `prefill_tok_s`, `ttft_s`, `load_s`
+  * `peak_vram_gb` (`max_memory_allocated`), `ram_gb`
+  * offloaded variants only: hit rate, GB read, stall, KV layers spilled and GB streamed
+* **Files:** `summary.csv` (one row per variant), `prompts.csv` (one row per variant × prompt,
+  including the text), `outputs.md` (the outputs side by side), `report.txt`, `config.json`.
+* **Failures:** a variant that fails (e.g. out of memory) gets an `error` row and the rest
+  still run. If the reference fails, the suite stops.
+
 ---
 
 ## 13. Tests (`tests/`)
@@ -435,6 +469,7 @@ downloads are needed.
 | `test_chat.py` | Discovery, linking (including bf16 + nf4 stores of one checkpoint), streaming stops, scripted REPL |
 | `test_compare.py` | Record → replay for both orders, saved-session replay, menus, metric helpers |
 | `test_kv.py` | KV layers return exactly what was written (across growth, all budgets, CPU/CUDA), placement math, mid-request spill, **streamed KV == HF DynamicCache and bitwise equal across budgets** for every architecture, CUDA stress under expert churn, Engine/CLI/bench/chat/compare flags |
+| `test_suite.py` | Variant parsing, scoring, a full 5-variant run on the tiny model (KV streaming / no predictor give **KL exactly 0**, transformers ≈ 0, NF4 > 0), output files, failure isolation, `--only` / overrides, CLI, CUDA `device_map` path |
 | `test_quant.py` | NF4 levels, nibbles, error bounds, the parts-never-share-a-group property, CPU vs CUDA bitwise dequant, layout and back-compat, converter, cache packing, **NF4 model == HF model with dequantized experts** (all architectures × predictors × devices, including 2-slot churn), quality bound, CLI/bench/quality smoke |
 
 Rule: equivalence tests stay exact. A change to numerics in `run_experts` is a bug, not a
@@ -466,6 +501,74 @@ tolerance problem.
 
 ---
 
+## 14b. Measured results and where the time goes
+
+### Suite run (2026-11-19, Qwen1.5-MoE-A2.7B, RTX 4070 SUPER 12 GB, 64 GB RAM)
+`main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4 --gpu-gb 5 --host-gb 24`.
+There were 18 prompts and 936 generated tokens per variant. Quality is measured against `bf16`.
+
+| Variant | Decode tok/s | Prefill tok/s | Peak VRAM | Accuracy | KL vs bf16 | Top-1 | Match |
+|---|---|---|---|---|---|---|---|
+| bf16 (reference) | 14.2 | 417 | 10.0 GB | 12/13 | 0 | 100% | 100% |
+| bf16, no prefetch | 15.4 | 413 | 10.0 GB | 12/13 | 0 | 100% | 100% |
+| nf4 | 16.1 | 400 | 10.1 GB | 12/13 | 0.0095 | 97.1% | 62.5% |
+| nf4, KV all in RAM (`kv=0`) | 12.4 | 355 | 10.1 GB | 12/13 | 0.0095 | 97.1% | 62.5% |
+
+* **NF4 costs almost no quality:**
+  * Same answers right.
+  * Perplexity 1.347 vs 1.341, 97% top-1 agreement.
+  * Greedy text drifts after a while (62% of tokens match before the first difference), which
+    is normal for 4-bit.
+  * Every variant misses the same reasoning question, which is a limit of the base model.
+* **Budgets matter more than anything else.** The first run used the default budgets:
+  7.1 GB of experts in VRAM and an 8 GB RAM tier.
+  * Peak VRAM was 12.18 GB on a 12 GB card, so Windows silently spilled into shared system
+    memory.
+  * The bf16 experts (23 GB) didn't fit in RAM, so the run read 1,135 GB from the SSD.
+  * The result was **1.4 tok/s**.
+  * With `--gpu-gb 5 --host-gb 24`: 9.5 GB read (the initial load only), 10 GB peak VRAM,
+    **14.2 tok/s**.
+  * The defaults (`model.default_budgets`) need fixing:
+    * subtract the resident weights (~3.5 GB for Qwen) and the prefill working memory from
+      the VRAM budget;
+    * size the host tier from available RAM, as `chat.py` does.
+* **Once every expert is in RAM, prefetching hurts slightly** (14.2 vs 15.4 tok/s). A miss is
+  just a ~0.2 ms PCIe copy, so predictor overhead outweighs the saved stalls.
+* **NF4 is only ~13% faster than bf16** despite a much higher device hit rate (86% vs 60%).
+  Expert copies are no longer the bottleneck.
+* **Streaming every KV layer (`kv=0`) costs ~23%**, and ~50% at 4K tokens (7.1 vs 14.4
+  tok/s). That is the worst case. A real budget spills only the last few layers.
+
+### Why ~16 tok/s, and why NumPy wouldn't help
+* **The arithmetic already runs in compiled code.** All of it is PyTorch calls that run
+  C++/CUDA kernels; Python only decides which kernels to launch.
+* **NumPy would be slower.** It runs on the CPU only, so every tensor would leave the GPU and
+  come back.
+* **The gap:** 16 tok/s is ~62 ms per token. Reading the ~2.7B active parameters (~5 GB in bf16)
+  at the card's memory bandwidth takes ~11 ms, so the GPU mostly waits.
+* **Likely causes (to confirm by profiling):**
+  1. **One GPU→CPU sync per layer.** `run_experts` copies the routing to the host so Python can
+     look experts up in the cache. The CPU and GPU take turns instead of overlapping, 24
+     times per token.
+  2. **Many tiny kernels.** Each expert is several small ops, ~5 experts per layer (top-4 +
+     shared) × 24 layers. That is hundreds of launches per token at ~5–10 µs each.
+  3. **Python bookkeeping per expert.** Cache lookups, eviction, events and predictor scoring.
+     These are small dicts and lists, so NumPy can't speed them up either; only doing less
+     work, or moving it to C++, can.
+
+### Speed roadmap
+| Step | Effect | Effort |
+|---|---|---|
+| Profile one decode step (`torch.profiler`) | Shows which cause dominates before optimizing | small |
+| Skip the predictor when the host tier holds every expert | Removes overhead that doesn't pay off there | small |
+| Fix `default_budgets` (resident weights + RAM-based host tier) | The plain command gets ~10× without flags | small |
+| One routing read per layer, shared by cache, predictor and metrics | Fewer CPU/GPU bubbles | medium |
+| Batched / grouped expert matmul per layer | One launch per layer instead of many | medium |
+| CUDA graphs / `torch.compile` for the static parts (attention, norms) | Many kernels per launch; expert choice changes every token, so only parts of a step can be captured | medium–hard |
+| C++ extension for cache/routing bookkeeping | Python out of the per-expert loop; only if profiling says so | hard |
+
+---
+
 ## 15. Planned next steps
 
 * **Dynamic mixed precision:** keep both bf16 and NF4 copies. Misses load the small NF4 copy,
@@ -477,3 +580,4 @@ tolerance problem.
 * **Lower predictor overhead:** fused lookahead routers, asynchronous prediction, and a stale
   queue instead of the LRU scan in `_dev_alloc`.
 * **Fused int4 matmul** (e.g. PyTorch's tinygemm kernel) to skip the dequant scratch write.
+* **Speed:** see the roadmap in 14b (profile first, then fewer syncs and fewer launches).

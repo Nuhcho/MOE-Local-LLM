@@ -72,6 +72,7 @@ run time:
 | `moeprefetch/model.py` | Builds the offloaded HF model, default memory budgets |
 | `moeprefetch/predictors/` | `none`, `frequency`, `prompt_profile`, `lookahead`, `combined` |
 | `moeprefetch/metrics.py` | Hit/miss/prefetch counters, timings, derived rates |
+| `moeprefetch/kv.py` | `StreamingKVCache`: KV cache with a VRAM budget, spilled layers streamed from pinned RAM |
 | `moeprefetch/generate.py` | `Engine`: tokenizer + model + prefill/decode loop |
 | `moeprefetch/chat.py` | Model discovery on all drives, terminal chat REPL |
 | `moeprefetch/compare.py` | Record prompts with one variant, replay on the other, compare stats |
@@ -304,13 +305,66 @@ Parameters come from the CLI: `--predictor "lookahead:depth=2,min_prob=0.05,extr
 
 ---
 
+## 10b. The KV cache (`kv.py`)
+
+Attention needs every past key and value: `K_l, V_l ∈ [B, Hkv, n, D]` per layer. The cache costs
+`2 · L · Hkv · D · s` bytes per token, which is ~192 KB for Qwen1.5-MoE in bf16: 0.8 GB at 4K
+tokens and 6.4 GB at 32K. That VRAM competes with expert slots.
+
+* **Default (`kv_gpu_gb=None`):** HF's `DynamicCache`, entirely on the GPU. It `torch.cat`s
+  each layer's KV on every token.
+* **`StreamingKVCache(num_layers, device, budget_gb, chunk)`:** an HF `Cache` whose layers are
+  `KVLayer`s. HF attention calls `update(k, v)` as usual. How it works:
+  * **Preallocated buffers:** each layer's K and V live in `[B, Hkv, cap, D]` buffers. New tokens
+    are written at `[n, n+t)`, and the returned view is `[..., :n+t, :]`.
+    * `cap` is shared by all buffers and grows to `ceil(need / chunk) · chunk`.
+    * Every view therefore has identical strides, so a streamed layer and a resident layer run
+      the same kernels and give **bitwise-identical** results.
+  * **Placement**, recomputed whenever `cap` grows:
+    ```
+    per_layer = 2 · B · Hkv · cap · D · s
+    n_gpu = L                                              if L · per_layer ≤ budget
+          = clamp(⌊(budget − 2 · per_layer) / per_layer⌋, 0, L)   otherwise (2 staging buffers)
+    ```
+    * Layers `[0, n_gpu)` stay on the device, and layers `[n_gpu, L)` move to pinned RAM.
+    * `n_gpu` only goes down within a request, so a layer moves at most once.
+  * **Streaming:** two device staging buffers alternate between consecutive spilled layers.
+    1. `update(0)` (the start of each forward step) starts copying the first spilled layer's
+       `[..., :n, :]` into its staging buffer on the KV copy stream.
+    2. A spilled layer's `update` waits for that copy event, writes the new tokens into the
+       staging buffer, and queues the same tokens staging → host. The host copy therefore
+       always holds the complete history.
+    3. It then starts copying the *next* spilled layer into the other staging buffer. That copy
+       waits for a compute event, so the layer two back has finished reading the buffer.
+    4. The copy overlaps this layer's attention and expert compute.
+    * A staging buffer that already holds a layer in full is not copied again. With one or two
+      spilled layers, nothing is streamed after the first step.
+  * **Memory:** growth runs once per `chunk` tokens. It synchronizes, reallocates, and moves
+    newly spilled layers device → host.
+  * **Streams:** the cache has its own `device.Streams` copy stream, separate from the expert
+    cache's, so KV and expert copies can use both copy engines.
+  * **Metrics:**
+    * `kv_steps`
+    * `kv_spilled_layer_steps`, reported as `kv_spilled_layers` = the average number of layers
+      kept in RAM
+    * `kv_bytes_h2d` (`kv_gb_h2d`)
+    * `kv_bytes_d2h`
+* **Engine:**
+  * `Engine(..., kv_gpu_gb=N, kv_chunk=256)` uses `new_kv()` for every request, and `close_kv()`
+    frees the buffers.
+  * `--kv-gpu-gb` is accepted by `generate`, `bench` (which adds a CSV column), `chat.py` and
+    `compare.py`, where both variants get the same budget and the tables add KV rows.
+
+---
+
 ## 11. Generation (`generate.py`)
 
 `Engine(store, **load_kwargs)` holds the model, tokenizer, cache and metrics.
 
 * **`generate_ids`:**
   1. `runtime.begin_request()`
-  2. One prefill pass over the prompt with a fresh `DynamicCache`.
+  2. One prefill pass over the prompt with a fresh KV cache from `new_kv()`: a `DynamicCache`,
+     or a `StreamingKVCache` when `kv_gpu_gb` is set.
   3. `runtime.end_prefill()`, which switches to decode mode and prefetches the predictor's
      warm-up set.
   4. The token loop, greedy or sampled (`p ∝ exp(z/T)`). It stops on EOS, at
@@ -380,6 +434,7 @@ downloads are needed.
 | `test_smoke.py` | Predictors really predict; Engine, bench and generate CLI end to end |
 | `test_chat.py` | Discovery, linking (including bf16 + nf4 stores of one checkpoint), streaming stops, scripted REPL |
 | `test_compare.py` | Record → replay for both orders, saved-session replay, menus, metric helpers |
+| `test_kv.py` | KV layers return exactly what was written (across growth, all budgets, CPU/CUDA), placement math, mid-request spill, **streamed KV == HF DynamicCache and bitwise equal across budgets** for every architecture, CUDA stress under expert churn, Engine/CLI/bench/chat/compare flags |
 | `test_quant.py` | NF4 levels, nibbles, error bounds, the parts-never-share-a-group property, CPU vs CUDA bitwise dequant, layout and back-compat, converter, cache packing, **NF4 model == HF model with dequantized experts** (all architectures × predictors × devices, including 2-slot churn), quality bound, CLI/bench/quality smoke |
 
 Rule: equivalence tests stay exact. A change to numerics in `run_experts` is a bug, not a
@@ -390,8 +445,10 @@ tolerance problem.
 ## 14. Life of one decode token (Qwen, NF4, combined predictor)
 
 1. `Engine` calls `model(input_ids=[[tok]], past_key_values=kv)`.
-2. Layer ℓ attention runs with resident weights and the KV cache. The pre-hook saves the
-   residual `r_ℓ`.
+2. Layer ℓ attention runs with resident weights and the KV cache.
+   * With `--kv-gpu-gb`, a spilled layer's KV was streamed into a staging buffer while layer
+     ℓ−1 computed, and the next spilled layer's copy starts now.
+   * The pre-hook saves the residual `r_ℓ`.
 3. `OffloadedMoEBlock.route` produces the top-4 experts. `run_experts` syncs the routing to
    the host once.
 4. `begin_layer`, then an urgent `prefetch` of those 4 experts:
@@ -414,7 +471,9 @@ tolerance problem.
 * **Dynamic mixed precision:** keep both bf16 and NF4 copies. Misses load the small NF4 copy,
   and hot experts are upgraded to bf16 in the background.
 * **KV-cache reuse across chat turns:** today every turn re-prefills the whole conversation.
-  Adaptive KV offload/streaming to pinned RAM would follow for long contexts.
+  A persistent `StreamingKVCache` per chat session would remove that.
+* **Shared VRAM pool:** shrink expert slots and grow the KV budget dynamically, instead of two
+  fixed budgets.
 * **Lower predictor overhead:** fused lookahead routers, asynchronous prediction, and a stale
   queue instead of the LRU scan in `_dev_alloc`.
 * **Fused int4 matmul** (e.g. PyTorch's tinygemm kernel) to skip the dequant scratch write.

@@ -55,6 +55,8 @@ ROWS = [
     ("late prefetches", lambda m: m.late_prefetch, "{:d}", None, True),
     ("prefetch precision", lambda m: m.prefetch_precision, "{:.0%}", True, True),
     ("predictor recall", lambda m: m.pred_recall, "{:.0%}", True, True),
+    ("KV layers in RAM (avg)", lambda m: m.kv_spilled_layers, "{:.1f}", None, False),
+    ("KV GB streamed to VRAM", lambda m: m.kv_bytes_h2d / 1e9, "{:.2f}", False, False),
 ]
 
 
@@ -264,6 +266,7 @@ def run_prompt(session: ChatSession, event: dict, emit, cap: int | None = None) 
 #     gpu_gb (float): VRAM for experts.
 #     host_gb (float): RAM for experts.
 #     page_cache (bool): allow the OS page cache (unfair: off by default).
+#     kv_gpu_gb (float | None): VRAM budget for the KV cache (None = no limit).
 #
 # Returns:
 #     Engine: the loaded model.
@@ -274,11 +277,11 @@ def run_prompt(session: ChatSession, event: dict, emit, cap: int | None = None) 
 # Usage:
 #     engine = load_variant(store, "combined", "auto", 6.0, 10.0, False)
 def load_variant(store: Path, spec: str, device: str, gpu_gb: float, host_gb: float,
-                 page_cache: bool):
+                 page_cache: bool, kv_gpu_gb: float | None = None):
     from .generate import Engine
 
     return Engine(store, device=device, predictor=spec, gpu_expert_gb=gpu_gb,
-                  host_expert_gb=host_gb, bypass_page_cache=not page_cache)
+                  host_expert_gb=host_gb, bypass_page_cache=not page_cache, kv_gpu_gb=kv_gpu_gb)
 
 
 # Function: plan_budgets
@@ -625,6 +628,7 @@ def main(argv=None) -> None:
     p.add_argument("--replay", help="a saved session file: run it on both variants, no typing")
     p.add_argument("--gpu-gb", type=float, help="VRAM for experts (same for both variants)")
     p.add_argument("--host-gb", type=float, help="RAM for experts (same for both variants)")
+    p.add_argument("--kv-gpu-gb", type=float, help="VRAM for the KV cache (same for both; default: no limit)")
     p.add_argument("--device", default="auto")
     p.add_argument("--mode", choices=["auto", "chat", "raw"], default="auto")
     p.add_argument("--max-new-tokens", type=int, default=256)
@@ -650,7 +654,8 @@ def main(argv=None) -> None:
     names = [store.name, found.source or "", str(found.path)]
     spec1, label1 = variant_spec(first, args.predictor)
     spec2, label2 = variant_spec(second, args.predictor)
-    budget = (f"{gpu_gb:.1f} GB VRAM + {host_gb:.1f} GB RAM for experts, page cache "
+    budget = (f"{gpu_gb:.1f} GB VRAM + {host_gb:.1f} GB RAM for experts, "
+              + ("" if args.kv_gpu_gb is None else f"{args.kv_gpu_gb} GB VRAM for KV, ") + "page cache "
               + ("ON (unfair)" if args.page_cache else "bypassed"))
 
     # ---- phase 1
@@ -662,7 +667,7 @@ def main(argv=None) -> None:
     else:
         rec = Recorder(SESSIONS / f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
     print(C.dim(f"loading {store.name} as '{label1}' ({budget}) ..."))
-    engine = load_variant(store, spec1, str(device), gpu_gb, host_gb, args.page_cache)
+    engine = load_variant(store, spec1, str(device), gpu_gb, host_gb, args.page_cache, args.kv_gpu_gb)
     mode = guess_mode(names, engine.tokenizer) if args.mode == "auto" else args.mode
     session = ChatSession(engine, mode, args.max_new_tokens, 0.0, args.system)
     try:
@@ -688,7 +693,7 @@ def main(argv=None) -> None:
     # ---- phase 2
     print(C.bold(f"\nPhase 2: replaying {len(results1)} prompt(s) on '{label2}'")
           + C.dim(f" (same budgets: {budget}; Ctrl+C stops)"))
-    engine = load_variant(store, spec2, str(device), gpu_gb, host_gb, args.page_cache)
+    engine = load_variant(store, spec2, str(device), gpu_gb, host_gb, args.page_cache, args.kv_gpu_gb)
     session = ChatSession(engine, mode, args.max_new_tokens, 0.0, args.system)
     try:
         results2 = replay(session, rec, C, results1)

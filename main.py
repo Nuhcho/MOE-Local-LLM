@@ -50,17 +50,19 @@ def cmd_convert(args) -> None:
 # Usage:
 #     python main.py generate --store store/granite --predictor combined --gpu-expert-gb 3 \
 #         --stats -p "Write a quicksort in Python"
+#     python main.py generate --store D:/store/qwen15moe-nf4 --kv-gpu-gb 0.5 -p "..."   # stream KV
 def cmd_generate(args) -> None:
     from moeprefetch.device import describe
     from moeprefetch.generate import Engine
 
     engine = Engine(args.store, device=args.device, predictor=args.predictor,
                     gpu_expert_gb=args.gpu_expert_gb, host_expert_gb=args.host_expert_gb,
-                    workers=args.workers)
+                    workers=args.workers, kv_gpu_gb=args.kv_gpu_gb)
     cache = engine.cache
+    kv = "all on device" if args.kv_gpu_gb is None else f"{args.kv_gpu_gb} GB"
     print(f"[{describe(engine.device)}] expert slots: device={cache.device_slots} "
           f"host={cache.host_slots} of {len(cache.layout.moe_layers) * cache.layout.num_experts}, "
-          f"predictor={args.predictor}", file=sys.stderr)
+          f"predictor={args.predictor}, kv={kv}", file=sys.stderr)
     engine.generate(args.prompt, args.max_new_tokens, args.temperature, chat=not args.no_chat, stream=True)
     if args.stats:
         print(json.dumps(engine.metrics.summary(), indent=2), file=sys.stderr)
@@ -107,6 +109,8 @@ def main(argv=None) -> None:
     g.add_argument("--host-expert-gb", type=float, help="system RAM for cached experts")
     g.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
     g.add_argument("--workers", type=int, default=4, help="disk reader threads")
+    g.add_argument("--kv-gpu-gb", type=float,
+                   help="VRAM budget for the KV cache; layers beyond it are streamed from RAM (default: no limit)")
     g.add_argument("--max-new-tokens", type=int, default=256)
     g.add_argument("--temperature", type=float, default=0.0)
     g.add_argument("--no-chat", action="store_true", help="don't apply the chat template")

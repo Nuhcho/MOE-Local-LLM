@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer, DynamicCache
 
+from .kv import StreamingKVCache
 from .model import load_offloaded_model
 
 
@@ -18,6 +19,10 @@ class Engine:
     #
     # Params:
     #     store_dir (str | Path): a store made by `convert` (must include tokenizer files).
+    #     kv_gpu_gb (float | None): VRAM budget for the KV cache in GiB. None = HF's plain
+    #         DynamicCache, all on the device (default). A number = StreamingKVCache: layers
+    #         beyond the budget live in pinned RAM and are streamed back one layer ahead.
+    #     kv_chunk (int): StreamingKVCache capacity step in tokens.
     #     **kwargs: passed to load_offloaded_model (device, predictor, gpu_expert_gb,
     #         host_expert_gb, device_slots, host_slots, workers, bypass_page_cache).
     #
@@ -29,7 +34,11 @@ class Engine:
     #
     # Usage:
     #     engine = Engine("store/granite", predictor="combined", gpu_expert_gb=3)
-    def __init__(self, store_dir: str | Path, **kwargs):
+    #     engine = Engine("D:/store/qwen15moe-nf4", kv_gpu_gb=0.5)   # KV streamed past 0.5 GB
+    def __init__(self, store_dir: str | Path, kv_gpu_gb: float | None = None, kv_chunk: int = 256,
+                 **kwargs):
+        self.kv_gpu_gb, self.kv_chunk = kv_gpu_gb, kv_chunk
+        self.kv = None  # the current request's KV cache
         self.model, self.runtime, self.config = load_offloaded_model(store_dir, **kwargs)
         self.cache = self.runtime.cache
         self.metrics = self.cache.metrics
@@ -59,6 +68,47 @@ class Engine:
             ids = tok(prompt).input_ids
         return torch.tensor([ids], device=self.device)
 
+    # Function: new_kv
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     Cache: an empty KV cache for one request (DynamicCache, or StreamingKVCache when
+    #         kv_gpu_gb is set). The previous request's cache is freed first.
+    #
+    # Description:
+    #     One place that decides how the KV cache is stored.
+    #
+    # Usage:
+    #     kv = engine.new_kv(); engine.model(input_ids=ids, past_key_values=kv, use_cache=True)
+    def new_kv(self):
+        self.close_kv()
+        if self.kv_gpu_gb is None:
+            self.kv = DynamicCache(config=self.config)
+        else:
+            self.kv = StreamingKVCache(self.config.num_hidden_layers, self.device, self.kv_gpu_gb,
+                                       chunk=self.kv_chunk, metrics=self.metrics)
+        return self.kv
+
+    # Function: close_kv
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     None
+    #
+    # Description:
+    #     Frees the current KV cache (VRAM and pinned RAM) if there is one.
+    #
+    # Usage:
+    #     engine.close_kv()
+    def close_kv(self) -> None:
+        if isinstance(self.kv, StreamingKVCache):
+            self.kv.close()
+        self.kv = None
+
     # Function: generate_ids
     #
     # Params:
@@ -85,7 +135,7 @@ class Engine:
         m = self.metrics
         eos = self.config.eos_token_id
         eos = set(eos if isinstance(eos, list) else [eos]) if stop_at_eos and eos is not None else set()
-        kv = DynamicCache(config=self.config)
+        kv = self.new_kv()
         self.runtime.begin_request()
 
         t0 = time.perf_counter()
@@ -174,9 +224,10 @@ class Engine:
     #     None
     #
     # Description:
-    #     Stops the reader threads and frees the expert buffers (see ExpertCache.close).
+    #     Stops the reader threads and frees the expert and KV buffers (see ExpertCache.close).
     #
     # Usage:
     #     engine.close()   # when done
     def close(self) -> None:
+        self.close_kv()
         self.cache.close()

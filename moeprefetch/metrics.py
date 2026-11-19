@@ -26,6 +26,12 @@ class Metrics:
     pred_demand: int = 0
     pred_hits: int = 0
 
+    # KV cache streaming (StreamingKVCache; all zero with the plain DynamicCache)
+    kv_steps: int = 0  # forward steps (1 prefill + 1 per decoded token)
+    kv_spilled_layer_steps: int = 0  # sum over steps of layers kept in RAM instead of VRAM
+    kv_bytes_h2d: int = 0  # KV streamed RAM -> VRAM
+    kv_bytes_d2h: int = 0  # new KV tokens written back VRAM -> RAM
+
     bytes_read: int = 0
     disk_reads: int = 0
     tokens: int = 0
@@ -168,4 +174,24 @@ class Metrics:
             "tokens": self.tokens,
             "prefill_s": round(self.prefill_s, 3),
             "decode_tok_s": round(self.decode_tps, 2),
+            "kv_spilled_layers": round(self.kv_spilled_layers, 2),
+            "kv_gb_h2d": round(self.kv_bytes_h2d / 1e9, 3),
         }
+
+    # Function: kv_spilled_layers
+    #
+    # Params:
+    #     none
+    #
+    # Returns:
+    #     float: average layers whose KV lived in RAM per forward step
+    #         = kv_spilled_layer_steps / kv_steps   (0 if there were no steps).
+    #
+    # Description:
+    #     0 means the whole KV cache fit in its VRAM budget.
+    #
+    # Usage:
+    #     engine.metrics.kv_spilled_layers
+    @property
+    def kv_spilled_layers(self) -> float:
+        return self.kv_spilled_layer_steps / self.kv_steps if self.kv_steps else 0.0

@@ -41,6 +41,7 @@ python main.py bench --store store/<name> --budgets 0.15 0.3 0.5 --limit 4 [--ho
 python main.py convert <hf-repo-or-dir> --out store/<name>-nf4 --quant nf4   # 4-bit experts
 python main.py quality --store store/<name> --store-b store/<name>-nf4       # KL / top-1 / ppl
 python chat.py            # terminal chat;  python compare.py  # record-and-replay A/B
+# any of generate/bench/chat/compare: --kv-gpu-gb N  caps KV VRAM, the rest streams from pinned RAM
 ```
 On the Windows dev machine, use `.venv\Scripts\python` (CUDA torch is only in the venv). C: is nearly full, so put new big models/stores on D: (the 2 TB 990 PRO NVMe).
 Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/OLMoE-1B-7B-0924` (~14 GB), `Qwen/Qwen1.5-MoE-A2.7B` (~28 GB).
@@ -59,10 +60,12 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 - `moeprefetch/metrics.py`: `hit_rate`, `pred_recall` (predictor accuracy, independent of budget), `prefetch_precision`, `late_prefetch`, `stall_s`, `gb_read`, `decode_tok_s`.
 
 - `moeprefetch/quant.py`: NF4. Record = `[codes numel/2 bytes | float32 absmax numel/G]`, element order unchanged (gate | up | down), groups never cross parts. `StoreLayout.quant/group_size/slot_dtype/slot_numel`; the device tier holds packed uint8 records and `ExpertCache.get()` dequantizes into one scratch buffer on the compute stream.
+- `moeprefetch/kv.py`: `StreamingKVCache` (an HF `Cache` of `KVLayer`s). Preallocated `[B,Hkv,cap,D]` buffers with one shared `cap` (grows in `chunk`-token steps), so every view has the same strides. `plan_gpu_layers` keeps layers `[0,n_gpu)` on the device; the rest live in pinned RAM and are streamed into 2 staging buffers one layer ahead on the KV cache's own copy stream (prefetch of the first spilled layer starts at layer 0's update). `n_gpu` only decreases within a request. `Engine(kv_gpu_gb=None)` keeps HF's `DynamicCache`.
 - Full design write-up: `ARCHITECTURE.md`.
 
 ## Gotchas
 - NF4 stores change outputs vs bf16 by design. Their exactness test compares against the HF model with the *dequantized* expert weights (`tests/test_quant.py`), and that must stay exact like the other equivalence tests. Qwen1.5-MoE NF4 store: `D:/store/qwen15moe-nf4` (6.53 GiB experts vs ~23 GiB bf16).
+- KV streaming must stay bitwise exact: `tests/test_kv.py` checks logits with KV budgets 0 / mid-request spill / unlimited are `torch.equal`. Tiny test models have 3 layers, so "partial" placement (some layers resident) is only reachable in the 4-layer unit tests. Qwen KV is ~192 KB/token (bf16).
 - Requires transformers 5.x. HF modules store experts as fused 3D params, but the converter reads checkpoints in both per-expert and fused formats.
 - Benchmarks bypass the OS page cache (`bypass_page_cache=True`), otherwise misses look free. Linux: `POSIX_FADV_DONTNEED`; macOS: `F_NOCACHE`; Windows: `FILE_FLAG_NO_BUFFERING` via ctypes, one handle per thread, reading whole padded records into 4 KiB-aligned buffers (`aligned_empty`; other buffers go through a bounce buffer).
 - Predictors accept parameters on the CLI: `--predictor "lookahead:extra=0,depth=2,min_prob=0.05"` (also in `bench --predictors`).

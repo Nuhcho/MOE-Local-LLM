@@ -43,7 +43,8 @@ def load_prompts(path: Path, limit: int | None) -> list[dict]:
 #     predictor (str): predictor spec, e.g. "lookahead" or "combined:depth=2".
 #     fraction (float): device budget as a fraction of all experts.
 #     prompts (list[dict]): prompts to generate from (each needs a "prompt" key).
-#     args (argparse.Namespace): needs device, workers, host_gb, page_cache, max_new_tokens.
+#     args (argparse.Namespace): needs device, workers, host_gb, page_cache, max_new_tokens,
+#         kv_gpu_gb (None = KV all on the device).
 #
 # Returns:
 #     dict: predictor, budget, device_slots, budget_gb and every Metrics.summary() field.
@@ -66,11 +67,13 @@ def run_config(store, predictor, fraction, prompts, args) -> dict:
     slots = max(layout.num_experts // 4, int(total * fraction))  # max(E/4, total * fraction)
     host_slots = int(args.host_gb * 2**30 // layout.payload_bytes)  # host_gb * 2^30 / expert bytes
     engine = Engine(store, device=args.device, predictor=predictor, device_slots=slots,
-                    host_slots=host_slots, workers=args.workers, bypass_page_cache=not args.page_cache)
+                    host_slots=host_slots, workers=args.workers, bypass_page_cache=not args.page_cache,
+                    kv_gpu_gb=getattr(args, "kv_gpu_gb", None))
     for item in prompts:
         engine.generate_ids(engine.encode(item["prompt"]), args.max_new_tokens, stop_at_eos=False)
     row = {"predictor": predictor, "budget": fraction, "device_slots": slots,
-           "budget_gb": round(slots * layout.payload_bytes / 2**30, 2), **engine.metrics.summary()}
+           "budget_gb": round(slots * layout.payload_bytes / 2**30, 2),
+           "kv_gpu_gb": getattr(args, "kv_gpu_gb", None), **engine.metrics.summary()}
     engine.close()
     del engine
     _free_memory()
@@ -132,6 +135,7 @@ def main(argv=None) -> None:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--host-gb", type=float, default=0.0, help="host RAM tier for experts (0 = staging only)")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (not a fair test)")
+    p.add_argument("--kv-gpu-gb", type=float, help="VRAM budget for the KV cache (default: no limit)")
     p.add_argument("--out", default=str(HERE / "results" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.csv"))
     args = p.parse_args(argv)
 

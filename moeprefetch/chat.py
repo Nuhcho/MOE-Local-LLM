@@ -1061,6 +1061,8 @@ def main(argv=None) -> None:
     p.add_argument("--predictor", default="combined")
     p.add_argument("--gpu-gb", type=float, help="VRAM for experts (default: from free VRAM)")
     p.add_argument("--host-gb", type=float, help="RAM for experts (default: from free RAM)")
+    p.add_argument("--kv-gpu-gb", type=float,
+                   help="VRAM for the KV cache; layers beyond it are streamed from RAM (default: no limit)")
     p.add_argument("--device", default="auto")
     p.add_argument("--mode", choices=["auto", "chat", "raw"], default="auto")
     p.add_argument("--max-new-tokens", type=int, default=512)
@@ -1082,7 +1084,7 @@ def main(argv=None) -> None:
     print(C.dim(f"loading {store} ..."))
     t0 = time.perf_counter()
     engine = Engine(store, device=args.device, predictor=args.predictor,
-                    gpu_expert_gb=args.gpu_gb, host_expert_gb=host_gb)
+                    gpu_expert_gb=args.gpu_gb, host_expert_gb=host_gb, kv_gpu_gb=args.kv_gpu_gb)
     cache = engine.cache
     names = [store.name, found.source or "", str(found.path)]
     mode = guess_mode(names, engine.tokenizer) if args.mode == "auto" else args.mode

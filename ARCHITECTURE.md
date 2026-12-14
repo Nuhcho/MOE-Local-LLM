@@ -2,56 +2,109 @@
 
 This document explains how every part of the code works and how the parts fit together.
 For setup and commands see `README.md`; for the current status and open problems see `CLAUDE.md`.
+New to LLMs, MoE or quantization? Read `CONCEPTS.md` first: it explains the model side
+(embedding table, attention, experts, NF4) from scratch. Section 0 below explains the systems
+terms (streams, events, pinned memory, …) used here.
+
+Every formula is followed by a table explaining each symbol. Qwen1.5-MoE values are given as
+examples.
+
+---
+
+## 0. Terms used in this document
+
+| Term | Meaning |
+|---|---|
+| Expert | One small MLP of an MoE layer. Identified by a **key** = (layer, expert number). |
+| Resident weights | Everything that isn't a routed expert (attention, embeddings, norms, routers, shared experts). Always in VRAM. |
+| Tier | A level of the memory hierarchy holding experts: disk (SSD), host (RAM), device (VRAM). |
+| Slot | One fixed-size place for one expert in the host or device tier. |
+| Hit / miss | A **device hit**: the expert was already in VRAM. A **host hit**: it was in RAM and had to be copied. A **miss**: it had to be read from disk. |
+| Prefetch | Starting to load an expert *before* the router asks for it, so the load overlaps with compute. |
+| Stall | Time the computation spends waiting for an expert to arrive. |
+| LRU | Least Recently Used: when space is needed, evict the item that was used longest ago. |
+| Pinned memory | RAM that the OS may not move or swap out, so the GPU can copy from it directly and asynchronously. Normal ("pageable") RAM must be staged first. |
+| CUDA stream | A queue of GPU work. Work in one stream runs in order; different streams can run at the same time, e.g. a copy stream copying while the compute stream computes. |
+| CUDA event | A marker recorded in a stream. Another stream (or the CPU) can wait until the marker is reached, e.g. "don't compute with this slot until its copy has finished". |
+| Sync (synchronize) | The CPU waits until the GPU has finished queued work. Necessary to read GPU results in Python, but it stops the CPU from queuing more work meanwhile. |
+| Kernel / launch | One GPU function (e.g. a matmul). Each launch has a fixed overhead of a few µs. |
+| Page cache | The OS keeps recently read file data in RAM, so re-reading it is free. Benchmarks bypass it so disk reads are real. |
+| `meta` device | A PyTorch pseudo-device: tensors have shapes but no memory. Used to build the model skeleton without allocating weights. |
+| HF | Hugging Face `transformers`, the library whose model code moeprefetch reuses. |
+| Prefill / decode | Processing the prompt in one pass / generating one token per pass (see CONCEPTS.md 2.7). |
+| Nibble | Half a byte (4 bits). NF4 stores two codes per byte. |
 
 ---
 
 ## 1. The problem
 
 A Mixture-of-Experts (MoE) transformer replaces each dense MLP with **E experts** plus a small
-**router**. Each token uses only the top-k experts per layer (Qwen1.5-MoE: k = 4 of E = 60 per layer,
-24 layers, so 1,440 experts and ~25 GB in bf16). Most parameters are experts, but only a few are
-used per token. So:
+**router**. Each token uses only the top-k experts per layer. Qwen1.5-MoE has k = 4 of
+E = 60 per layer and 24 layers: 1,440 experts, ~23 GB in bf16. Most parameters are experts,
+but only a few are used per token. So:
 
-* **Resident weights** (attention, embeddings, norms, routers, shared experts) stay on the GPU
-  all the time. They are small (Qwen: ~3.5 GB).
+* **Resident weights** stay on the GPU all the time. They are small (Qwen: ~3.7 GB).
 * **Experts** live on the SSD and move through a **RAM tier** to a **VRAM tier** when needed.
 * **Predictors** guess which experts upcoming layers or tokens will need and **prefetch** them,
   so the disk read or PCIe copy overlaps with compute instead of stalling it.
 * **NF4 quantization** shrinks every expert ~3.5x, so each tier holds ~3.5x more experts and
   every read moves ~3.5x fewer bytes.
 
-One MoE block, for a token x ∈ ℝᴴ:
+One MoE block, for one token:
 
 ```
-router logits     z = W_r · x                           W_r ∈ ℝ^{E×H}
-routing           top-k experts i, weights w_i           (softmax-then-topk or topk-then-softmax)
-expert            f_i(x) = W_down,i · ( act(W_gate,i · x) ⊙ (W_up,i · x) )
-block output      y = Σ_{i∈topk} w_i · f_i(x)   (+ σ(w_sg·x) · shared_expert(x) for Qwen2-MoE)
+router logits     z = W_r · x
+routing           pick the top-k experts and their weights w_i   (softmax-then-topk or topk-then-softmax)
+expert i          f_i(x) = W_down,i · ( act(W_gate,i · x) ⊙ (W_up,i · x) )
+block output      y = sum over i in topk of  w_i · f_i(x)
+                      (+ sigmoid(w_sg · x) · shared_expert(x)   for Qwen2-MoE)
 ```
+
+| Symbol | Meaning |
+|---|---|
+| `x` | One token's hidden vector entering the MoE block (H numbers). |
+| `H` | Hidden size, the length of each token's vector (Qwen: 2048). |
+| `E` | Experts per layer (Qwen: 60). |
+| `k` | Experts each token uses per layer (Qwen: 4). |
+| `I` | An expert's intermediate size, its inner width (Qwen: 1408). |
+| `W_r` | The router's weight matrix [E × H], one row per expert. |
+| `z` | The router logits, one score per expert (E numbers). |
+| `topk` | The set of the k chosen expert numbers. |
+| `i` | An expert number. |
+| `w_i` | The weight given to expert i's output. |
+| `f_i(x)` | Expert i's output (H numbers). |
+| `W_gate,i`, `W_up,i` | Expert i's gate and up matrices, [I × H] each. |
+| `W_down,i` | Expert i's down matrix, [H × I]. |
+| `act` | The activation function (SiLU for all supported models). |
+| `⊙` | Elementwise multiplication. |
+| `y` | The block's output (H numbers). |
+| `sigmoid(a)` | 1 / (1 + exp(−a)), a number between 0 and 1. |
+| `w_sg` | The shared-expert gate's weight vector (H numbers). |
+| `shared_expert(x)` | The output of the shared expert, an MLP that runs for every token. |
 
 ---
 
 ## 2. The big picture
 
 ```
-                 ┌───────────── one-time ─────────────┐
-HF checkpoint ──►│ convert.py  (+ quant.py for NF4)   │──► store directory
-(safetensors)    └────────────────────────────────────┘     experts.bin       all experts, fixed-size records
-                                                            resident.safetensors everything else
-                                                            index.json        StoreLayout
-                                                            source.json, config + tokenizer files
+                 +------------- one-time -------------+
+HF checkpoint -->| convert.py  (+ quant.py for NF4)   |--> store directory
+(safetensors)    +------------------------------------+      experts.bin           all experts, fixed-size records
+                                                             resident.safetensors  everything else
+                                                             index.json            StoreLayout
+                                                             source.json, config + tokenizer files
 
 run time:
-  chat.py / compare.py / main.py generate / bench ──► generate.Engine
-                                                         │
-                         model.load_offloaded_model ─────┤ builds HF model on "meta", swaps MoE blocks
-                                                         ▼
-   HF decoder layer ──► OffloadedMoEBlock.route ──► Runtime.run_experts ──► ExpertCache.get ──► F.linear
-                                 │                         │      ▲
-                                 │                         ▼      │ prefetch(keys)
-                                 │                     Predictor ─┘
-                                 ▼
-                         ExpertCache tiers:  ExpertStore (disk) → host_buf (pinned RAM) → dev_buf (VRAM)
+  chat.py / compare.py / main.py generate / bench / suite --> generate.Engine
+                                                                  |
+                          model.load_offloaded_model -------------+  builds the HF model on "meta", swaps MoE blocks
+                                                                  v
+   HF decoder layer --> OffloadedMoEBlock.route --> Runtime.run_experts --> ExpertCache.get --> F.linear
+                                                         |       ^
+                                                         v       | prefetch(keys)
+                                                      Predictor -+
+
+   ExpertCache tiers:  ExpertStore (disk)  -->  host_buf (pinned RAM)  -->  dev_buf (VRAM)
 ```
 
 ---
@@ -60,7 +113,7 @@ run time:
 
 | Path | Responsibility |
 |---|---|
-| `main.py` | CLI: `convert`, `generate`, `bench`, `chat`, `compare`, `quality`, `suite` |
+| `main.py` | CLI: `convert`, `generate`, `bench`, `chat`, `compare`, `quality`, `suite`, `dashboard` |
 | `chat.py`, `compare.py` | Thin wrappers around `moeprefetch.chat.main` / `moeprefetch.compare.main` |
 | `moeprefetch/adapters.py` | Per-architecture names and rules (OLMoE, Qwen2-MoE, Mixtral, GraniteMoE) |
 | `moeprefetch/convert.py` | HF checkpoint → store (optionally NF4) |
@@ -79,26 +132,43 @@ run time:
 | `bench/run_bench.py` | Predictor × budget sweep → table + CSV |
 | `bench/quant_quality.py` | KL / top-1 / perplexity between two stores (bf16 vs NF4) |
 | `bench/suite.py`, `bench/suite_prompts.jsonl` | One prompt set through every variant (bf16, NF4, KV streaming, plain transformers): speed, memory and quality CSVs |
+| `bench/db.py`, `grafana/` | Suite results in SQLite, and a Grafana OSS dashboard (Docker) on top of it (12.6) |
 | `tests/` | Tiny random models, no downloads (see §13) |
 
 ---
 
 ## 4. Adapters (`adapters.py`)
 
-Each supported `model_type` has an `Adapter` that records what differs between architectures:
+Each supported `model_type` has an `Adapter` that records what differs between architectures
+(CONCEPTS.md §4 explains them in detail):
 
 * `moe_attr`: the decoder-layer attribute holding the MoE block (`mlp` or `block_sparse_moe`).
 * `router_attr`: the router's name (`gate` or `router`), so checkpoint keys load unchanged.
-* `routing`:
-  * `softmax_topk` (OLMoE, Qwen2-MoE, Mixtral): `p = softmax(z)`, keep the top k, optionally
-    renormalize `w_i = p_i / Σ_topk p_j` (`norm_topk_prob`).
-  * `topk_softmax` (Granite): keep the top-k logits, then softmax over just those.
+* `routing`: `softmax_topk` (OLMoE, Qwen2-MoE, Mixtral) or `topk_softmax` (Granite), see below.
 * `has_shared_expert` (Qwen2-MoE).
-* `parse_expert_key`: recognizes expert tensors in **both** checkpoint styles:
-  * per-expert: `model.layers.L.mlp.experts.E.{gate_proj|up_proj|down_proj|w1|w3|w2}.weight`
-  * fused: `model.layers.L.mlp.experts.{gate_up_proj|down_proj}` or `input_linear/output_linear`
-    (`[E, …]` tensors)
+* `parse_expert_key`: recognizes expert tensors in both checkpoint styles:
+  per-expert names `model.layers.L.mlp.experts.N.gate_proj.weight` (also `up_proj`,
+  `down_proj`, or Mixtral's `w1`, `w3`, `w2`), and fused `[E, …]` tensors
+  `model.layers.L.mlp.experts.gate_up_proj` / `down_proj` (Granite: `input_linear` /
+  `output_linear`).
 * `rename_resident`: maps old checkpoint names to the names transformers 5 expects.
+
+The two routing orders:
+
+```
+softmax_topk:   p_i = exp(z_i) / sum_{j = 1..E} exp(z_j),   keep the top k,   w_i = p_i
+                with norm_topk_prob:  w_i = p_i / sum_{j in topk} p_j
+topk_softmax:   keep the top-k logits,   w_i = exp(z_i) / sum_{j in topk} exp(z_j)
+```
+
+| Symbol | Meaning |
+|---|---|
+| `z_i` | Router logit of expert i. |
+| `p_i` | Router probability of expert i over all E experts. |
+| `j` | Runs over the experts in the sum: all E, or only the top k. |
+| `topk` | The k chosen experts. |
+| `w_i` | Final weight of chosen expert i. |
+| `norm_topk_prob` | Config flag: rescale the k weights so they add up to 1 (always on for Mixtral). |
 
 Adding an architecture means adding an entry to `ADAPTERS`. Nothing else in the code is
 model-specific.
@@ -119,21 +189,55 @@ model-specific.
 
 ### 5.2 Record layout
 
-Records are addressed as `offset(layer, expert) = (pos(layer) · E + expert) · record_bytes`.
-Loading one expert is therefore **one contiguous, aligned read**.
+Every expert is one record, found by a simple formula, so loading an expert is **one
+contiguous, aligned read**:
 
-**Plain store** (bf16/fp16/fp32):
 ```
-[ gate (I×H) | up (I×H) | down (H×I) ]  in the model dtype       payload = 3·I·H·s bytes
+offset(layer, expert) = (pos(layer) · E + expert) · record_bytes
 ```
-`split_record` views it as `gate_up [2I, H]` (gate rows first) and `down [H, I]`.
+
+| Symbol | Meaning |
+|---|---|
+| `layer` | The model layer number. |
+| `pos(layer)` | Its index among the MoE layers only (0, 1, 2, …). |
+| `E` | Experts per layer. |
+| `expert` | The expert number within the layer (0 … E−1). |
+| `record_bytes` | The size of one record, padded up to a multiple of 4096 bytes. |
+| `offset` | The byte position of the record in `experts.bin`. |
+
+**Plain store** (bf16/fp16/fp32): the three matrices one after another, in the model dtype.
+
+```
+record  = [ gate (I×H) | up (I×H) | down (H×I) ]
+payload = 3 · I · H · s   bytes
+```
+
+| Symbol | Meaning |
+|---|---|
+| `I` | The expert's intermediate size. |
+| `H` | The hidden size. |
+| `s` | Bytes per weight in the model dtype (bf16/fp16: 2, fp32: 4). |
+| `payload` | The useful bytes of a record, before padding. |
+
+`split_record` views a record as `gate_up [2I, H]` (gate rows first) and `down [H, I]`.
 
 **NF4 store** (`quant = "nf4"`, group size G = 64):
+
 ```
-[ codes: numel/2 bytes | absmax: numel/G float32 ]               numel = 3·I·H
-payload = numel/2 + 4·numel/G bytes  ≈ 4.5 bits per weight
+record  = [ codes: numel/2 bytes | absmax: numel/G float32 values ]
+numel   = 3 · I · H
+payload = numel/2 + 4 · numel/G   bytes   ≈ 4.5 bits per weight
 ```
-* The element order is unchanged (gate | up | down), and groups run over that flat order.
+
+| Symbol | Meaning |
+|---|---|
+| `numel` | The number of weights in one expert. |
+| `numel/2` | Bytes of codes: two 4-bit codes fit in one byte. |
+| `G` | The group size: weights that share one scale (64). |
+| `4 · numel/G` | Bytes of scales: one 4-byte float32 per group. |
+| `4.5 bits` | 4 bits per code + 32/G = 0.5 bits of scale per weight. |
+
+* The element order is unchanged (gate, up, down), and groups run over that flat order.
 * Every part starts on a group boundary (`I·H % G == 0` is checked). So a part can be
   quantized on its own, and per-expert and fused checkpoints produce identical bytes.
 * Each byte holds two codes: element 2k in the low nibble, element 2k+1 in the high nibble.
@@ -141,15 +245,29 @@ payload = numel/2 + 4·numel/G bytes  ≈ 4.5 bits per weight
 ### 5.3 Conversion
 
 `convert(source, out, dtype, quant, group_size)`:
-1. `resolve_source` uses a local folder, or downloads the repo's safetensors, json and tokenizer files.
+
+1. `resolve_source` uses a local folder, or downloads the repo's safetensors, json and
+   tokenizer files.
 2. `experts.bin` is pre-sized to `total_bytes`.
-3. Every shard is streamed once:
-   * **Expert tensors** are written at `offset(layer, expert) + part offset`, or quantized first
-     for NF4. For NF4, codes go to `elem_off/2` and scales to `numel/2 + 4·elem_off/G`
-     (`StoreLayout.quant_part_offsets`).
-   * **Other tensors** are cast to the model dtype, renamed, and collected for `resident.safetensors`.
+3. Every shard (checkpoint file) is streamed once. **Expert tensors** are written at
+   `offset(layer, expert) + part offset`, quantized first for NF4. **Other tensors** are cast
+   to the model dtype, renamed, and collected for `resident.safetensors`.
 4. Checks that every expert received gate, up and down.
-5. Writes `resident.safetensors`, `index.json` and `source.json`, and copies config and tokenizer files.
+5. Writes `resident.safetensors`, `index.json` and `source.json`, and copies config and
+   tokenizer files.
+
+Where an NF4 part goes inside its record (`StoreLayout.quant_part_offsets`):
+
+```
+codes at   elem_off / 2
+scales at  numel / 2 + 4 · elem_off / G
+```
+
+| Symbol | Meaning |
+|---|---|
+| `elem_off` | The part's first weight within the record: gate 0, up I·H, down 2·I·H. |
+| `numel` | Weights per expert (3·I·H). |
+| `G` | The group size (64). |
 
 Old `index.json` files without `quant`/`group_size` still load: the defaults are `None` and `64`.
 
@@ -164,28 +282,42 @@ Old `index.json` files without `quant`/`group_size` still load: the defaults are
     (`aligned_empty`) and uses a bounce buffer otherwise.
   * Linux: `POSIX_FADV_DONTNEED` after the read.
   * macOS: `F_NOCACHE`.
-* `read(layer, expert)` is a slow convenience path that returns real tensors, dequantized
-  for NF4 stores.
+* `read(layer, expert)` is a slow convenience path that returns real tensors, dequantized for
+  NF4 stores.
 
 ---
 
 ## 6. NF4 quantization (`quant.py`)
 
-NF4 (QLoRA's 4-bit NormalFloat) has 16 fixed levels. They are quantiles of a normal
-distribution scaled to [-1, 1], dense near 0 where most weights are.
+NF4 (QLoRA's 4-bit NormalFloat) has 16 fixed levels: quantiles of a normal distribution scaled
+to [−1, 1], close together near 0 where most weights are. CONCEPTS.md §5 explains it with a
+worked example.
 
 ```
-per group g of G = 64 weights:
-  a_g    = max |w_i|                          float32 scale  (a_g = 0 → every code is level 0.0)
-  code_i = nearest level to w_i / a_g          torch.bucketize on the 15 midpoints
-  w'_i   = a_g · NF4[code_i]                   dequantized value
+for each group g of G = 64 weights:
+    a_g    = max over the group of abs(w_i)          float32 scale (a_g = 0: every code is level 0.0)
+    code_i = nearest level to w_i / a_g              torch.bucketize on the 15 midpoints between levels
+    w'_i   = a_g · NF4[code_i]                       dequantized value
 ```
+
+| Symbol | Meaning |
+|---|---|
+| `g` | One group of G = 64 consecutive weights. |
+| `i` | A weight's position within the group. |
+| `w_i` | The original weight. |
+| `abs(w_i)` | Its absolute value. |
+| `a_g` | The group's absmax: its largest absolute weight, used as the scale. |
+| `w_i / a_g` | The weight scaled into [−1, 1]. |
+| `NF4[c]` | Level number c of the 16 fixed levels (c = 0 … 15). |
+| `code_i` | The 4-bit number stored for weight i. |
+| `w'_i` | The value reconstructed at compute time, an approximation of w_i. |
 
 * The largest-magnitude weight of a group maps to ±1, so it is reproduced exactly.
-* Rounding error is at most half the largest level gap × `a_g`.
-* **`Dequantizer`** holds a `[256, 2]` table mapping one byte to its (low level, high level)
-  pair. Dequantizing is `index_select(table, codes) → view [numel/G, G] → × absmax[:, None]`,
-  in float32 (one rounding), then a copy into the compute dtype.
+* Rounding error is at most half the largest gap between neighbouring levels, times `a_g`.
+* **`Dequantizer`** holds a `[256, 2]` table that maps one byte to its (low level, high level)
+  pair. Dequantizing runs `index_select(table, codes)`, views the result as `[numel/G, G]`,
+  multiplies by `absmax[:, None]` in float32 (one rounding), then copies into the compute
+  dtype.
   * The same operations run on CPU and GPU, so the results are **bitwise identical** (tested).
   * It is plain PyTorch with no custom kernels, so it works on CUDA, ROCm, MPS and CPU.
 * **Cost:** a Qwen expert reads ~4.6 MB packed and writes ~17 MB in bf16, roughly tens of µs
@@ -203,10 +335,21 @@ per group g of G = 64 weights:
 | Host | `host_buf` | `[host_slots, record_bytes]` uint8, 4 KiB-aligned rows, pinned on CUDA |
 | NF4 scratch | `scratch` | `[3IH]` in the compute dtype, where `get()` dequantizes into |
 
-* Budgets in GB become slots via `slots = floor(GB·2³⁰ / payload_bytes)`, so NF4
-  automatically fits ~3.5x more experts per GB.
-* The host tier doubles as the **staging area** for disk reads. It always has at least
-  `max_inflight + workers` slots.
+Budgets in GB become slot counts:
+
+```
+slots = floor( GB · 2³⁰ / payload_bytes )
+```
+
+| Symbol | Meaning |
+|---|---|
+| `GB` | The budget, e.g. `--gpu-expert-gb` or `--host-expert-gb`. |
+| `2³⁰` | Bytes per GiB. |
+| `payload_bytes` | The size of one expert (NF4 experts are ~3.5x smaller, so ~3.5x more fit). |
+| `slots` | How many experts fit in that tier. |
+
+The host tier doubles as the **staging area** for disk reads. It always has at least
+`max_inflight + workers` slots.
 
 ### 7.2 Threads and ordering
 
@@ -214,19 +357,19 @@ per group g of G = 64 weights:
   `store.read_into` into host slots that were reserved in advance.
 * Host→device copies run on a dedicated **CUDA copy stream** (`device.Streams`).
 * **Events guard slot reuse:**
-  * `dev_ready[slot]`: copy finished. Compute waits on it in `get()`.
+  * `dev_ready[slot]`: the copy finished. Compute waits on it in `get()`.
   * `dev_used[slot]`: compute finished with the slot. A new copy into it waits on this.
-  * `host_copied[hslot]`: the device copy finished reading the host slot. Reuse of the host
+  * `host_copied[hslot]`: the device copy finished reading the host slot. Reusing the host
     slot waits on this.
-* On CPU/MPS the stream helpers are no-ops, because work is already ordered.
+* On CPU/MPS the stream helpers are no-ops, because work already runs in order.
 
 ### 7.3 Public API
 
 | Call | Meaning |
 |---|---|
-| `begin_layer(layer, keys)` | The router picked `keys`: protect them, `visits[layer] += 1` |
-| `prefetch(keys, urgent=False)` | Start bringing keys toward the device without blocking: on device → touch LRU; read in flight → mark "want device"; in host RAM → copy now; else start a disk read |
-| `get(key)` | Blocking: returns device views `(gate_up, down)` and counts exactly one of device_hit / late_prefetch / host_hit / miss. For NF4 it dequantizes into `scratch` on the compute stream (ordered, so one scratch is enough) |
+| `begin_layer(layer, keys)` | The router picked `keys`: protect them from eviction and add 1 to `visits[layer]` |
+| `prefetch(keys, urgent=False)` | Start bringing keys toward the device without blocking. On device: refresh its LRU position. Read in flight: mark "wanted on device". In host RAM: copy now. Otherwise: start a disk read |
+| `get(key)` | Blocking: returns device views `(gate_up, down)` and counts exactly one of device_hit, late_prefetch, host_hit or miss. For NF4 it dequantizes into `scratch` on the compute stream (work there runs in order, so one scratch is enough) |
 | `release(key)` | Compute is done with the key: record `dev_used`, unpin |
 | `unprotect()` | End of layer |
 | `drain()` | Wait for all in-flight reads (compare.py calls it after each turn) |
@@ -234,9 +377,15 @@ per group g of G = 64 weights:
 
 ### 7.4 Eviction policy: "stale-only" prefetching
 
-* Every resident expert has `wanted[key]`, the layer visit at which it is next expected.
-  `begin_layer` advances `visits[layer]`.
-* An expert is **stale** when `wanted <= visits[layer]`: its expected visit came and went
+Every resident expert has a `wanted[key]` value: the layer visit at which it is next expected.
+
+| Symbol | Meaning |
+|---|---|
+| `key` | A (layer, expert) pair. |
+| `visits[layer]` | How many times that layer has run so far. It goes up by 1 per forward step: once for the prefill, then once per decoded token. `begin_layer` advances it. |
+| `wanted[key]` | The value of `visits[layer]` at which the expert is expected to be used next. |
+
+* An expert is **stale** when `wanted[key] <= visits[layer]`: its expected visit came and went
   without the router picking it.
 * **Speculative prefetches** may only take free or stale slots, and are capped at
   `max_inflight` reads. A wrong guess therefore never evicts something still useful.
@@ -249,112 +398,234 @@ per group g of G = 64 weights:
 
 ## 8. The hot path (`moe_block.py`)
 
-`OffloadedMoEBlock` replaces each HF MoE block. It owns only the router (and the shared
-expert for Qwen2-MoE).
+`OffloadedMoEBlock` replaces each HF MoE block. It owns only the router (and the shared expert
+for Qwen2-MoE).
 
 * **`route(h)`:** router matmul and softmax in float32, matching HF exactly.
-* **`Runtime.run_experts(layer, h, topi, topw, act)`:**
-  1. `topi.cpu()` is **the one device→host sync per layer**. Everything after it indexes with
-     host-side routing, so queuing GPU work never waits.
+* **`Runtime.run_experts(layer, h, topi, topw, act)`** (`topi` = the chosen expert numbers,
+  `topw` = their weights) does, per layer:
+  1. `topi.cpu()` is **the one device→host sync per layer**. Everything after it uses the
+     routing on the host, so queuing GPU work never waits.
   2. `begin_layer`, then `prefetch(keys, urgent=True)` for this layer's experts.
-  3. While decoding: score the predictions made earlier for this layer
-     (`pred_hits += |predicted ∩ needed|`, `pred_demand += |needed|`). Then ask the predictor
-     about later layers and `prefetch` its answer.
-  4. Compute experts **already on the device first**, giving the rest time to arrive:
-     `gate, up = (W_gate_up · x).chunk(2)`, then `y = w · W_down · (act(gate) ⊙ up)`.
+  3. While decoding: score the predictions made earlier for this layer (formula below), then
+     ask the predictor about later layers and `prefetch` its answer.
+  4. Compute experts **already on the device first**, giving the rest time to arrive (formula
+     below).
   5. Sum the results in **ascending expert order**, which keeps outputs bitwise identical to HF.
 
-`model.load_offloaded_model` builds the HF model on the `meta` device (no memory), swaps in the
-offloaded blocks, and allocates and loads the resident weights, checking for missing or
-unexpected keys. It then rebuilds the RoPE buffers and registers a forward pre-hook on every
-`post_attention_layernorm` that stores the residual stream entering the MoE block
-(`runtime.residuals[layer]`), which the lookahead predictors read. Default budgets on CUDA:
-`device GB = max(0.5, 0.8·free_VRAM − 1.5)` and `host GB = 8`.
+Predictor scoring (step 3):
+
+```
+pred_hits   += size of (predicted ∩ needed)
+pred_demand += size of needed
+```
+
+| Symbol | Meaning |
+|---|---|
+| `predicted` | The set of experts the predictor named for this layer in advance. |
+| `needed` | The set the router actually picked. |
+| `∩` | The experts in both sets. |
+| `pred_hits`, `pred_demand` | Running counters; `pred_recall = pred_hits / pred_demand` (§10). |
+
+One expert's computation (step 4):
+
+```
+gate, up = split_in_half( W_gate_up · x )
+y        = w · W_down · ( act(gate) ⊙ up )
+```
+
+| Symbol | Meaning |
+|---|---|
+| `x` | The hidden vectors of the tokens routed to this expert. |
+| `W_gate_up` | The expert's gate and up matrices stacked, [2I, H]. |
+| `split_in_half` | `.chunk(2)`: the first I rows are the gate result, the last I the up result. |
+| `act` | SiLU. |
+| `⊙` | Elementwise product. |
+| `W_down` | The expert's down matrix, [H, I]. |
+| `w` | The router weight of this expert for each token. |
+| `y` | This expert's weighted contribution to the block output. |
+
+**Model building.** `model.load_offloaded_model`:
+* builds the HF model on the `meta` device (no memory) and swaps in the offloaded blocks;
+* allocates and loads the resident weights, checking for missing or unexpected keys;
+* rebuilds the RoPE buffers;
+* registers a forward pre-hook on every `post_attention_layernorm` that stores the residual
+  stream entering the MoE block (`runtime.residuals[layer]`), which the lookahead predictors
+  read.
+
+Default budgets on CUDA (known to be too big for 12 GB cards, see §14b):
+
+```
+device GB = min( all experts, max(0.5, 0.8 · free_VRAM − 1.5) )
+host GB   = min( all experts, 8 )
+```
+
+| Symbol | Meaning |
+|---|---|
+| `free_VRAM` | GPU memory free at load time, in GiB. |
+| `device GB` | VRAM given to expert slots. |
+| `host GB` | Pinned RAM given to the host tier. |
+| `all experts` | The total size of all experts in the store. |
 
 ---
 
 ## 9. Predictors (`predictors/`)
 
-All predictors subclass `Predictor` and implement `on_layer(layer, routing, residual, decoding)`,
-which returns `[(layer', expert), …]` in priority order, and optionally `on_prefill_end()`.
-`ModelContext` gives them `moe_layers`, E, k, routing type, and every layer's router and norm.
-`next_layers(layer, depth)` returns the following `depth` MoE layers.
+All predictors subclass `Predictor` and implement
+`on_layer(layer, routing, residual, decoding)`, which returns `[(layer', expert), …]` in priority order, and optionally
+`on_prefill_end()`. `ModelContext` gives them `moe_layers`, E, k, the routing type, and every
+layer's router and norm. `next_layers(layer, depth)` returns the following `depth` MoE layers.
 
 | Name | Idea |
 |---|---|
 | `none` | Never predicts (baseline) |
 | `frequency` | The next layer's globally most-used experts so far |
 | `prompt_profile` | Routing counts from the prompt (prefill) plus recent decode tokens with decay. Prefetches each upcoming layer's top experts |
-| `lookahead` | Runs the **next layers' routers on the current residual**: `p = softmax(W_r,ℓ' · RMSNorm_ℓ'(r_ℓ))`, keeps experts with `p ≥ min_prob`, scored `p / ahead`, depth 2 by default. The residual stream changes slowly between layers, so this is accurate |
+| `lookahead` | Runs the **next layers' routers on the current residual** (formula below), depth 2 by default. The residual stream changes slowly between layers, so this is accurate |
 | `combined` | Lookahead scores blended with the prompt profile |
 
 Parameters come from the CLI: `--predictor "lookahead:depth=2,min_prob=0.05,extra=0"`.
+
+The lookahead prediction for a later layer ℓ2:
+
+```
+p     = softmax( W_r[ℓ2] · RMSNorm[ℓ2]( r[ℓ] ) )
+keep experts with p ≥ min_prob,   score = p / ahead
+```
+
+| Symbol | Meaning |
+|---|---|
+| `ℓ` | The current layer. |
+| `ℓ2` | A later MoE layer being predicted (ℓ+1, ℓ+2, …). |
+| `ahead` | How many MoE layers later ℓ2 is (1, 2, …), so nearer layers rank higher. |
+| `r[ℓ]` | The residual stream (hidden vector) entering layer ℓ's MoE block. |
+| `RMSNorm[ℓ2]` | Layer ℓ2's post-attention norm, with its learned scale. |
+| `W_r[ℓ2]` | Layer ℓ2's router matrix. |
+| `p` | The predicted routing probabilities for layer ℓ2, one per expert. |
+| `min_prob` | Experts below this probability are not prefetched. |
 
 ---
 
 ## 10. Metrics (`metrics.py`)
 
-* Every demand lookup counts in exactly one of `device_hits`, `late_prefetch`, `host_hits`, `misses`.
+* Every demand lookup counts in exactly one of `device_hits`, `late_prefetch`, `host_hits`,
+  `misses`.
 * Other counters: `stall_s`, `prefetch_issued/used/wasted`, `pred_demand/hits`, `bytes_read`,
   `disk_reads`, `tokens`, `prefill_s`, `decode_s`.
-* Derived values:
-  * `hit_rate = device_hits / lookups`
-  * `prefetch_precision = used / issued`
-  * `pred_recall = pred_hits / pred_demand` (predictor accuracy, independent of budget)
-  * `decode_tok_s = tokens / decode_s`
-  * `gb_read`
+
+```
+lookups            = device_hits + late_prefetch + host_hits + misses
+hit_rate           = device_hits / lookups
+prefetch_precision = prefetch_used / (prefetch_used + prefetch_wasted)
+pred_recall        = pred_hits / pred_demand
+decode_tok_s       = tokens / decode_s
+gb_read            = bytes_read / 10⁹
+```
+
+| Symbol | Meaning |
+|---|---|
+| `device_hits` | Lookups that found the expert already in VRAM. |
+| `late_prefetch` | The expert was being prefetched but hadn't arrived yet (a partial wait). |
+| `host_hits` | The expert was in RAM and had to be copied to VRAM. |
+| `misses` | The expert had to be read from disk. |
+| `prefetch_used` / `prefetch_wasted` | Prefetched experts that were later used / evicted unused. |
+| `pred_hits` / `pred_demand` | Needed experts that were predicted / all needed experts (decode only). `pred_recall` measures the predictor alone, independent of the budget. |
+| `tokens`, `decode_s` | Generated tokens and the seconds spent decoding them. |
 
 ---
 
 ## 10b. The KV cache (`kv.py`)
 
-Attention needs every past key and value: `K_l, V_l ∈ [B, Hkv, n, D]` per layer. The cache costs
-`2 · L · Hkv · D · s` bytes per token, which is ~192 KB for Qwen1.5-MoE in bf16: 0.8 GB at 4K
-tokens and 6.4 GB at 32K. That VRAM competes with expert slots.
+Attention needs every past key and value (CONCEPTS.md 2.7). Per layer they are stored as
+tensors of shape `[B, Hkv, n, D]`, and the cache grows with every token:
 
-* **Default (`kv_gpu_gb=None`):** HF's `DynamicCache`, entirely on the GPU. It `torch.cat`s
-  each layer's KV on every token.
+```
+KV bytes per token = 2 · L · Hkv · D · s
+Qwen in bf16:        2 · 24 · 16 · 128 · 2 = 192 KiB   (0.8 GB at 4K tokens, 6.4 GB at 32K)
+```
+
+| Symbol | Meaning |
+|---|---|
+| `B` | Batch size: sequences processed at once (1 here). |
+| `Hkv` | Key/value heads (Qwen: 16). |
+| `n` | Tokens stored so far. |
+| `D` | Head dimension (Qwen: 128). |
+| `L` | Layers (Qwen: 24). |
+| `s` | Bytes per value (bf16: 2). |
+| `2` | One key and one value. |
+
+That VRAM competes with expert slots.
+
+* **Default (`kv_gpu_gb=None`):** HF's `DynamicCache`, entirely on the GPU. It concatenates
+  (`torch.cat`) each layer's KV on every token.
 * **`StreamingKVCache(num_layers, device, budget_gb, chunk)`:** an HF `Cache` whose layers are
-  `KVLayer`s. HF attention calls `update(k, v)` as usual. How it works:
-  * **Preallocated buffers:** each layer's K and V live in `[B, Hkv, cap, D]` buffers. New tokens
-    are written at `[n, n+t)`, and the returned view is `[..., :n+t, :]`.
-    * `cap` is shared by all buffers and grows to `ceil(need / chunk) · chunk`.
-    * Every view therefore has identical strides, so a streamed layer and a resident layer run
-      the same kernels and give **bitwise-identical** results.
-  * **Placement**, recomputed whenever `cap` grows:
-    ```
-    per_layer = 2 · B · Hkv · cap · D · s
-    n_gpu = L                                              if L · per_layer ≤ budget
-          = clamp(⌊(budget − 2 · per_layer) / per_layer⌋, 0, L)   otherwise (2 staging buffers)
-    ```
-    * Layers `[0, n_gpu)` stay on the device, and layers `[n_gpu, L)` move to pinned RAM.
-    * `n_gpu` only goes down within a request, so a layer moves at most once.
-  * **Streaming:** two device staging buffers alternate between consecutive spilled layers.
-    1. `update(0)` (the start of each forward step) starts copying the first spilled layer's
-       `[..., :n, :]` into its staging buffer on the KV copy stream.
-    2. A spilled layer's `update` waits for that copy event, writes the new tokens into the
-       staging buffer, and queues the same tokens staging → host. The host copy therefore
-       always holds the complete history.
-    3. It then starts copying the *next* spilled layer into the other staging buffer. That copy
-       waits for a compute event, so the layer two back has finished reading the buffer.
-    4. The copy overlaps this layer's attention and expert compute.
-    * A staging buffer that already holds a layer in full is not copied again. With one or two
-      spilled layers, nothing is streamed after the first step.
-  * **Memory:** growth runs once per `chunk` tokens. It synchronizes, reallocates, and moves
-    newly spilled layers device → host.
-  * **Streams:** the cache has its own `device.Streams` copy stream, separate from the expert
-    cache's, so KV and expert copies can use both copy engines.
-  * **Metrics:**
-    * `kv_steps`
-    * `kv_spilled_layer_steps`, reported as `kv_spilled_layers` = the average number of layers
-      kept in RAM
-    * `kv_bytes_h2d` (`kv_gb_h2d`)
-    * `kv_bytes_d2h`
-* **Engine:**
-  * `Engine(..., kv_gpu_gb=N, kv_chunk=256)` uses `new_kv()` for every request, and `close_kv()`
-    frees the buffers.
-  * `--kv-gpu-gb` is accepted by `generate`, `bench` (which adds a CSV column), `chat.py` and
-    `compare.py`, where both variants get the same budget and the tables add KV rows.
+  `KVLayer`s. HF attention calls `update(k, v)` as usual. The rest of this section explains it.
+
+**Preallocated buffers.** Each layer's K and V live in `[B, Hkv, cap, D]` buffers. New tokens
+are written at positions `[n, n+t)`, and the returned view is `[..., :n+t, :]`. All buffers
+share one `cap`, which grows in chunks:
+
+```
+cap = ceil( need / chunk ) · chunk          need = n + t
+```
+
+| Symbol | Meaning |
+|---|---|
+| `cap` | How many tokens the buffers can hold. |
+| `need` | Tokens stored after this step. |
+| `n` | Tokens stored before this step. |
+| `t` | New tokens in this step (the prompt length for prefill, 1 for decode). |
+| `chunk` | The growth step (256 tokens by default). |
+| `ceil` | Rounds up. |
+
+Because `cap` is shared, every view has identical strides, so a streamed layer and a resident
+layer run the same kernels and give **bitwise-identical** results.
+
+**Placement**, recomputed whenever `cap` grows:
+
+```
+per_layer = 2 · B · Hkv · cap · D · s
+n_gpu     = L                                                   if L · per_layer ≤ budget
+          = clamp( floor((budget − 2 · per_layer) / per_layer), 0, L )      otherwise
+```
+
+| Symbol | Meaning |
+|---|---|
+| `per_layer` | Bytes one layer's K and V take at the current `cap`. |
+| `budget` | `--kv-gpu-gb`, in bytes. |
+| `n_gpu` | How many layers keep their KV in VRAM. |
+| `2 · per_layer` | Reserved for the two staging buffers that spilled layers stream into. |
+| `floor` | Rounds down. |
+| `clamp(a, 0, L)` | Limits a to the range 0 … L. |
+
+* Layers `[0, n_gpu)` stay on the device, and layers `[n_gpu, L)` move to pinned RAM
+  ("spilled").
+* `n_gpu` only goes down within a request, so a layer moves at most once.
+
+**Streaming.** Two device staging buffers alternate between consecutive spilled layers:
+
+1. `update(0)` (the start of each forward step) starts copying the first spilled layer's
+   `[..., :n, :]` into its staging buffer on the KV copy stream.
+2. A spilled layer's `update` waits for that copy event, writes the new tokens into the
+   staging buffer, and queues the same tokens staging → host. The host copy therefore always
+   holds the complete history.
+3. It then starts copying the *next* spilled layer into the other staging buffer. That copy
+   waits for a compute event, so the layer two back has finished reading the buffer.
+4. The copy overlaps this layer's attention and expert compute.
+
+A staging buffer that already holds a layer in full is not copied again. With one or two
+spilled layers, nothing is streamed after the first step.
+
+* **Memory:** growth runs once per `chunk` tokens. It synchronizes, reallocates, and moves
+  newly spilled layers device → host.
+* **Streams:** the cache has its own `device.Streams` copy stream, separate from the expert
+  cache's, so KV and expert copies can use both copy engines.
+* **Metrics:** `kv_steps`; `kv_spilled_layer_steps`, reported as `kv_spilled_layers` (the
+  average number of layers kept in RAM); `kv_bytes_h2d` (`kv_gb_h2d`); `kv_bytes_d2h`.
+* **Engine:** `Engine(..., kv_gpu_gb=N, kv_chunk=256)` uses `new_kv()` for every request, and
+  `close_kv()` frees the buffers. `--kv-gpu-gb` is accepted by `generate`, `bench` (which adds
+  a CSV column), `chat.py` and `compare.py` (both variants get the same budget, and the tables
+  add KV rows).
 
 ---
 
@@ -362,14 +633,29 @@ tokens and 6.4 GB at 32K. That VRAM competes with expert slots.
 
 `Engine(store, **load_kwargs)` holds the model, tokenizer, cache and metrics.
 
-* **`generate_ids`:**
-  1. `runtime.begin_request()`
-  2. One prefill pass over the prompt with a fresh KV cache from `new_kv()`: a `DynamicCache`,
-     or a `StreamingKVCache` when `kv_gpu_gb` is set.
-  3. `runtime.end_prefill()`, which switches to decode mode and prefetches the predictor's
-     warm-up set.
-  4. The token loop, greedy or sampled (`p ∝ exp(z/T)`). It stops on EOS, at
-     `max_new_tokens`, or when `on_token` returns True.
+`generate_ids` runs:
+
+1. `runtime.begin_request()`.
+2. One prefill pass over the prompt with a fresh KV cache from `new_kv()`: a `DynamicCache`,
+   or a `StreamingKVCache` when `kv_gpu_gb` is set.
+3. `runtime.end_prefill()`, which switches to decode mode and prefetches the predictor's
+   warm-up set.
+4. The token loop, greedy or sampled (formula below). It stops on EOS (end-of-sequence
+   token), at `max_new_tokens`, or when `on_token` returns True.
+
+```
+greedy:   next = argmax_v z_v
+sampled:  p_v = exp(z_v / T) / sum_j exp(z_j / T),   next drawn at random with probabilities p
+```
+
+| Symbol | Meaning |
+|---|---|
+| `z_v` | The logit (score) of vocabulary token v for the next position. |
+| `argmax_v` | The token v with the highest value. |
+| `T` | The temperature: higher is more random, and 0 means greedy. |
+| `p_v` | The probability of choosing token v. |
+| `j` | Runs over the whole vocabulary. |
+
 * **Timings:** prefill and decode are timed after a stream synchronize.
 * **Determinism:** greedy output is identical with or without prefetching, for any budget.
   The cache never changes values, only where they come from and when.
@@ -379,51 +665,84 @@ tokens and 6.4 GB at 32K. That VRAM competes with expert slots.
 ## 12. User-facing tools
 
 ### 12.1 `chat.py`: terminal chat
-* **Discovery:** scans every drive letter (depth 3), the HF hub cache and `store/` for model folders.
+
+* **Discovery:** scans every drive letter (depth 3), the HF hub cache and `store/` for model
+  folders.
   * `classify` sorts them into store (ready, with an `nf4` tag if quantized), checkpoint
     (needs convert) and unsupported.
   * `link_stores` folds a checkpoint into the store(s) made from it, via `source.json` or an
     identical `config.json`. One checkpoint can own several stores, e.g. bf16 and nf4.
 * **Conversion:** a checkpoint is converted to `D:/store/<name>` after a free-space check.
-* **Host RAM tier size:** `min(total, max(0, 0.6·available − 4))` GB.
+* **Host RAM tier size:** see the formula below.
 * **Mode:** "chat" uses the chat template; "raw" (base models) uses a `User:`/`Assistant:`
   transcript with stop strings on any new speaker line.
 * **Streaming:** `_Stream` holds back text that could be the start of a stop string and
   handles partial UTF-8.
-* **`ChatSession`:** keeps the history, trims the oldest turns to fit the context, and
-  handles Ctrl+C.
-* **Commands:** `/help`, `/clear`, `/stats`, `/mode`, `/system`, `/max`, `/exit`, and
-  `\` for line continuation.
+* **`ChatSession`:** keeps the history, trims the oldest turns to fit the context, and handles
+  Ctrl+C.
+* **Commands:** `/help`, `/clear`, `/stats`, `/mode`, `/system`, `/max`, `/exit`, and `\` for
+  line continuation.
+
+```
+host GB = min( total, max(0, 0.6 · available − 4) )
+```
+
+| Symbol | Meaning |
+|---|---|
+| `total` | The size of all experts in the store, in GB. |
+| `available` | Free system RAM, in GB. |
+| `host GB` | The RAM tier chat.py uses for experts. |
 
 ### 12.2 `compare.py`: fair A/B without two models at once
-* **Phase 1:** you chat with variant A ("model only" = predictor `none`, or "model + predictor").
-  Each turn is appended to `sessions/<time>.jsonl` with its settings.
+
+* **Phase 1:** you chat with variant A ("model only" = predictor `none`, or "model +
+  predictor"). Each turn is appended to `sessions/<time>.jsonl` with its settings.
 * **Phase 2:** on `/exit`, A is fully unloaded and B is loaded with the **same budgets** (fixed
-  before phase 1). The same prompts replay in order, with greedy decoding and replies capped
-  at the recorded length.
-* **Fairness:** the page cache is bypassed, and `cache.drain()` runs after every turn so
-  typing time gives no free prefetch.
+  before phase 1). The same prompts replay in order, with greedy decoding and replies capped at
+  the recorded length.
+* **Fairness:** the page cache is bypassed, and `cache.drain()` runs after every turn so typing
+  time gives no free prefetch.
 * **Report:** a per-prompt and total table (tok/s, prefill, hit rate, misses, stall, GB read,
   precision/recall) with % differences, whether the outputs were identical, and a
   `.results.json` file. `--replay` re-runs a saved session.
 
 ### 12.3 `bench/run_bench.py`
+
 Sweeps predictor × budget (a fraction of all experts on the device, plus `--host-gb`). Each
 config gets a fresh Engine and is freed afterwards, including pinned memory. Prints a table
 and writes a CSV.
 
 ### 12.4 `bench/quant_quality.py` (`main.py quality`)
+
 1. Store A greedily continues each prompt.
-2. Both stores then read prompt + continuation in one teacher-forced pass, loaded one at a time.
-3. Reports, over the continuation positions:
-   * `KL(A‖B) = mean_t Σ_v p_A (log p_A − log p_B)`
-   * top-1 agreement
-   * each store's perplexity
+2. Both stores then read prompt + continuation in one **teacher-forced** pass (the model is
+   fed the given text instead of its own choices), loaded one at a time.
+3. Reports, over the continuation's positions:
+
+```
+KL(A‖B)      = mean over t of  sum_v p_A(v) · ( log p_A(v) − log p_B(v) )
+top-1 agree  = mean over t of  [ argmax_v p_A(v) = argmax_v p_B(v) ]
+perplexity   = exp( − mean over t of  log p( x_{t+1} ) )
+```
+
+| Symbol | Meaning |
+|---|---|
+| `A`, `B` | The reference store and the compared store. |
+| `t` | A position in the continuation. |
+| `v` | Runs over all vocabulary tokens. |
+| `p_A(v)`, `p_B(v)` | Each store's probability for token v at position t. |
+| `log` | The natural logarithm. |
+| `[ … ]` | 1 if the statement is true, 0 if false. |
+| `x_{t+1}` | The token that actually comes next in the text. |
+| `KL(A‖B)` | Kullback–Leibler divergence: 0 when the two distributions are identical, larger the more they differ. |
+| `perplexity` | How surprised a store is by the text. 1 means certain and right every time; lower is better. |
 
 ### 12.5 `bench/suite.py` (`main.py suite`)
+
 Runs one prompt set through several **variants** and writes everything to
 `bench/results/suite-<time>/`. The files are rewritten after every variant, so a crash keeps
 the earlier results.
+
 * **Variants**, given as `name:key=value,...`:
   * `store=DIR` runs offloaded, with `predictor=`, `kv=` (KV VRAM GB), `gpu=` and `host=`.
   * `hf=DIR` runs plain transformers with `device_map="auto"`. Layers that don't fit in VRAM
@@ -433,8 +752,8 @@ the earlier results.
     `nf4-kvstream`) and the stores' `source.json` (`hf-out-of-box`).
   * The first variant is the **reference**.
 * **Prompts** (`suite_prompts.jsonl`): 1-shot Q/A prompts with `expect` answers (facts, math,
-  reasoning, multilingual), open-ended prompts that are only read, and two needle-in-a-haystack
-  prompts of 1K and 4K tokens that exercise the KV cache.
+  reasoning, multilingual), open-ended prompts that are only read, and two
+  needle-in-a-haystack prompts of 1K and 4K tokens that exercise the KV cache.
   * The prompts are tokenized once, so every variant sees identical ids.
   * Generation is greedy and never stops at EOS, so every variant produces the same number of
     tokens.
@@ -444,14 +763,64 @@ the earlier results.
   * `match` = the share of the reference's tokens reproduced before the first difference.
   * `accuracy` = an expected string appears in the first answer (cut at a blank line or the
     next `Q:`).
-* **Speed and memory:**
-  * `decode_tok_s`, `prefill_tok_s`, `ttft_s`, `load_s`
-  * `peak_vram_gb` (`max_memory_allocated`), `ram_gb`
-  * offloaded variants only: hit rate, GB read, stall, KV layers spilled and GB streamed
+* **Speed and memory:** `decode_tok_s`, `prefill_tok_s`, `ttft_s` (time to first token),
+  `load_s`, `peak_vram_gb` (`max_memory_allocated`), `ram_gb`; offloaded variants also report
+  hit rate, GB read, stall, KV layers spilled and GB streamed.
 * **Files:** `summary.csv` (one row per variant), `prompts.csv` (one row per variant × prompt,
   including the text), `outputs.md` (the outputs side by side), `report.txt`, `config.json`.
 * **Failures:** a variant that fails (e.g. out of memory) gets an `error` row and the rest
   still run. If the reference fails, the suite stops.
+* **Database:** after every variant the run also goes into `suite.db` next to the results
+  folder (`--db FILE`, `--no-db`), for the dashboard (12.6).
+
+### 12.6 Dashboard (`bench/db.py`, `grafana/`)
+
+A free, local Grafana OSS in Docker that charts the suite's results, mainly **decode tok/s per
+prompt for the base model (`predictor=none`) next to the same store with a predictor**.
+
+```
+suite run ──(after every variant)──> bench/results/suite.db ──(read-only mount)──> Grafana :3000
+old suite-*/ folders ──(main.py dashboard import)──┘
+```
+
+* **Database** (SQLite, one file, stdlib `sqlite3`). One run = one results folder, and `run_id`
+  is the folder name.
+
+| Table | One row per | Columns |
+|---|---|---|
+| `runs` | suite run | `run_id`, `started_ts` (unix seconds, the time axis), `started`, `device`, `prompts`, `prompts_file`, `reference`, `chat_template`, `torch`, `config_json` |
+| `variants` | variant of a run | `run_id`, `position` (suite order), then every `summary.csv` column |
+| `prompt_results` | variant × prompt | `run_id`, `position`, then every `prompts.csv` column |
+
+* `record_run` deletes the run's rows and inserts them again in one transaction, so calling it
+  after every variant is safe and Grafana never sees half a run. Columns come from
+  `SUMMARY_COLS` / `PROMPT_COLS`, and `connect` adds columns that an older database lacks.
+* The default rollback journal is used, not WAL: WAL's shared-memory file doesn't work through
+  a Docker bind mount.
+* **Grafana** (`grafana/docker-compose.yml`): `grafana/grafana-oss:11.3.0` with the
+  `frser-sqlite-datasource` plugin, bound to 127.0.0.1 only, anonymous read-only viewing
+  (admin / admin to edit). `bench/results/` is mounted read-only. The datasource and the
+  dashboard are provisioned from `grafana/provisioning/` and `grafana/dashboards/moe-suite.json`.
+* **Dashboard variables:** run (newest first), variant (multi-select) and category.
+* **Panels:**
+  1. Decode tok/s per prompt, one bar per variant.
+  2. Predictor speedup per prompt, and over the whole run, in %.
+  3. The variant summary table.
+  4. Decode tok/s of each variant across runs.
+  5. Expert-cache hit rate, GB read from disk, and time to first token per prompt.
+
+The speedup pairs every variant that has a predictor with the `predictor=none` variant of the
+same store and KV setting in the same run:
+
+```
+speedup = 100 · ( tok_s(predictor) / tok_s(none) − 1 )
+```
+
+| Symbol | Meaning |
+|---|---|
+| `tok_s(predictor)` | Decode tokens per second of the variant with a predictor (e.g. `bf16`, predictor `combined`), for one prompt or the whole run. |
+| `tok_s(none)` | The same for the variant without prefetching on the same store (e.g. `bf16-noprefetch`). |
+| `speedup` | Percent faster with the predictor; below 0 means prefetching cost more than it saved. |
 
 ---
 
@@ -469,6 +838,7 @@ downloads are needed.
 | `test_chat.py` | Discovery, linking (including bf16 + nf4 stores of one checkpoint), streaming stops, scripted REPL |
 | `test_compare.py` | Record → replay for both orders, saved-session replay, menus, metric helpers |
 | `test_kv.py` | KV layers return exactly what was written (across growth, all budgets, CPU/CUDA), placement math, mid-request spill, **streamed KV == HF DynamicCache and bitwise equal across budgets** for every architecture, CUDA stress under expert churn, Engine/CLI/bench/chat/compare flags |
+| `test_db.py` | Recording is idempotent and keeps NULLs/text, old databases get new columns, CSV import == direct recording, the suite writes `suite.db` (default / `--db` / `--no-db`), **every dashboard query runs** against a test database (speedup values checked), compose / provisioning / dashboard agree on paths and uid, CLI |
 | `test_suite.py` | Variant parsing, scoring, a full 5-variant run on the tiny model (KV streaming / no predictor give **KL exactly 0**, transformers ≈ 0, NF4 > 0), output files, failure isolation, `--only` / overrides, CLI, CUDA `device_map` path |
 | `test_quant.py` | NF4 levels, nibbles, error bounds, the parts-never-share-a-group property, CPU vs CUDA bitwise dequant, layout and back-compat, converter, cache packing, **NF4 model == HF model with dequantized experts** (all architectures × predictors × devices, including 2-slot churn), quality bound, CLI/bench/quality smoke |
 
@@ -480,22 +850,17 @@ tolerance problem.
 ## 14. Life of one decode token (Qwen, NF4, combined predictor)
 
 1. `Engine` calls `model(input_ids=[[tok]], past_key_values=kv)`.
-2. Layer ℓ attention runs with resident weights and the KV cache.
-   * With `--kv-gpu-gb`, a spilled layer's KV was streamed into a staging buffer while layer
-     ℓ−1 computed, and the next spilled layer's copy starts now.
-   * The pre-hook saves the residual `r_ℓ`.
-3. `OffloadedMoEBlock.route` produces the top-4 experts. `run_experts` syncs the routing to
-   the host once.
-4. `begin_layer`, then an urgent `prefetch` of those 4 experts:
-   * already in VRAM: nothing to do;
-   * in RAM: a ~4.6 MB copy on the copy stream;
-   * otherwise: a disk read on a worker thread.
-5. The predictor scores layers ℓ+1 and ℓ+2 with their routers on `r_ℓ` and prefetches the
+2. Layer ℓ attention runs with resident weights and the KV cache. With `--kv-gpu-gb`, a
+   spilled layer's KV was streamed into a staging buffer while layer ℓ−1 computed, and the
+   next spilled layer's copy starts now. The pre-hook saves the residual `r[ℓ]`.
+3. `OffloadedMoEBlock.route` produces the top-4 experts. `run_experts` syncs the routing to the
+   host once.
+4. `begin_layer`, then an urgent `prefetch` of those 4 experts: already in VRAM, nothing to do;
+   in RAM, a ~4.6 MB copy on the copy stream; otherwise, a disk read on a worker thread.
+5. The predictor scores layers ℓ+1 and ℓ+2 with their routers on `r[ℓ]` and prefetches the
    likely experts into free or stale slots only.
-6. For each expert, resident ones first:
-   * `get` waits for its copy event and dequantizes NF4 → bf16 into the scratch buffer;
-   * two matmuls run;
-   * `release`.
+6. For each expert, resident ones first: `get` waits for its copy event and dequantizes
+   NF4 → bf16 into the scratch buffer, two matmuls run, then `release`.
 7. Weighted outputs are summed in expert order, plus the gated shared expert.
 8. After the last layer the logits produce the next token.
 
@@ -504,6 +869,7 @@ tolerance problem.
 ## 14b. Measured results and where the time goes
 
 ### Suite run (2026-11-19, Qwen1.5-MoE-A2.7B, RTX 4070 SUPER 12 GB, 64 GB RAM)
+
 `main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4 --gpu-gb 5 --host-gb 24`.
 There were 18 prompts and 936 generated tokens per variant. Quality is measured against `bf16`.
 
@@ -513,55 +879,67 @@ There were 18 prompts and 936 generated tokens per variant. Quality is measured 
 | bf16, no prefetch | 15.4 | 413 | 10.0 GB | 12/13 | 0 | 100% | 100% |
 | nf4 | 16.1 | 400 | 10.1 GB | 12/13 | 0.0095 | 97.1% | 62.5% |
 | nf4, KV all in RAM (`kv=0`) | 12.4 | 355 | 10.1 GB | 12/13 | 0.0095 | 97.1% | 62.5% |
+| plain transformers (`device_map="auto"`) | 0.58 | 167 | 8.0 GB | 12/13 | 0.00075 | 99.4% | 89.5% |
 
-* **NF4 costs almost no quality:**
-  * Same answers right.
-  * Perplexity 1.347 vs 1.341, 97% top-1 agreement.
-  * Greedy text drifts after a while (62% of tokens match before the first difference), which
-    is normal for 4-bit.
-  * Every variant misses the same reasoning question, which is a limit of the base model.
-* **Budgets matter more than anything else.** The first run used the default budgets:
-  7.1 GB of experts in VRAM and an 8 GB RAM tier.
-  * Peak VRAM was 12.18 GB on a 12 GB card, so Windows silently spilled into shared system
-    memory.
-  * The bf16 experts (23 GB) didn't fit in RAM, so the run read 1,135 GB from the SSD.
-  * The result was **1.4 tok/s**.
-  * With `--gpu-gb 5 --host-gb 24`: 9.5 GB read (the initial load only), 10 GB peak VRAM,
-    **14.2 tok/s**.
-  * The defaults (`model.default_budgets`) need fixing:
-    * subtract the resident weights (~3.5 GB for Qwen) and the prefill working memory from
-      the VRAM budget;
-    * size the host tier from available RAM, as `chat.py` does.
+* **Offloading beats plain transformers 25–28x** (14–16 vs 0.58 tok/s) with the same answers.
+  Transformers keeps 22 of its 28 modules in RAM and copies them all, every expert included, to
+  the GPU for every token. Its tiny KL comes from summing experts in a different order in bf16.
+* **NF4 costs almost no quality:** the same answers right, perplexity 1.347 vs 1.341, 97%
+  top-1 agreement. Greedy text drifts after a while (62% of tokens match before the first
+  difference), which is normal for 4-bit. Every variant misses the same reasoning question,
+  which is a limit of the base model.
+* **Budgets matter more than anything else.** The first run used the default budgets: 7.1 GB
+  of experts in VRAM and an 8 GB RAM tier. Peak VRAM was 12.18 GB on a 12 GB card, so Windows
+  silently spilled into shared system memory, and the bf16 experts (23 GB) didn't fit in RAM,
+  so the run read 1,135 GB from the SSD. The result was **1.4 tok/s**. With
+  `--gpu-gb 5 --host-gb 24`: 9.5 GB read (the initial load only), 10 GB peak VRAM,
+  **14.2 tok/s**. The defaults (`model.default_budgets`) need fixing: subtract the resident
+  weights (~3.7 GB for Qwen) and the prefill working memory from the VRAM budget, and size the
+  host tier from available RAM, as `chat.py` does.
 * **Once every expert is in RAM, prefetching hurts slightly** (14.2 vs 15.4 tok/s). A miss is
   just a ~0.2 ms PCIe copy, so predictor overhead outweighs the saved stalls.
 * **NF4 is only ~13% faster than bf16** despite a much higher device hit rate (86% vs 60%).
   Expert copies are no longer the bottleneck.
-* **Streaming every KV layer (`kv=0`) costs ~23%**, and ~50% at 4K tokens (7.1 vs 14.4
-  tok/s). That is the worst case. A real budget spills only the last few layers.
+* **Streaming every KV layer (`kv=0`) costs ~23%**, and ~50% at 4K tokens (7.1 vs 14.4 tok/s).
+  That is the worst case. A real budget spills only the last few layers.
 
 ### Why ~16 tok/s, and why NumPy wouldn't help
+
 * **The arithmetic already runs in compiled code.** All of it is PyTorch calls that run
   C++/CUDA kernels; Python only decides which kernels to launch.
 * **NumPy would be slower.** It runs on the CPU only, so every tensor would leave the GPU and
   come back.
-* **The gap:** 16 tok/s is ~62 ms per token. Reading the ~2.7B active parameters (~5 GB in bf16)
-  at the card's memory bandwidth takes ~11 ms, so the GPU mostly waits.
-* **Likely causes (to confirm by profiling):**
-  1. **One GPU→CPU sync per layer.** `run_experts` copies the routing to the host so Python can
-     look experts up in the cache. The CPU and GPU take turns instead of overlapping, 24
-     times per token.
-  2. **Many tiny kernels.** Each expert is several small ops, ~5 experts per layer (top-4 +
-     shared) × 24 layers. That is hundreds of launches per token at ~5–10 µs each.
-  3. **Python bookkeeping per expert.** Cache lookups, eviction, events and predictor scoring.
-     These are small dicts and lists, so NumPy can't speed them up either; only doing less
-     work, or moving it to C++, can.
+* **The gap:** the GPU could do the work much faster than it does.
+
+```
+time per token  = 1 / tok_s                                   = 1 / 16 s ≈ 62 ms
+minimum time    ≈ bytes read per token / memory bandwidth     ≈ 5 GB / 500 GB/s ≈ 10–11 ms
+```
+
+| Symbol | Meaning |
+|---|---|
+| `tok_s` | Measured decode speed (16 tok/s for NF4). |
+| `bytes read per token` | The ~2.7 B active parameters in bf16, ~5 GB. |
+| `memory bandwidth` | How fast the GPU reads its VRAM (RTX 4070 SUPER: ~500 GB/s). |
+
+So the GPU mostly waits. **Likely causes (to confirm by profiling):**
+
+1. **One GPU→CPU sync per layer.** `run_experts` copies the routing to the host so Python can
+   look experts up in the cache. The CPU and GPU take turns instead of overlapping, 24 times
+   per token.
+2. **Many tiny kernels.** Each expert is several small ops, ~5 experts per layer (top-4 +
+   shared) × 24 layers. That is hundreds of launches per token at ~5–10 µs each.
+3. **Python bookkeeping per expert.** Cache lookups, eviction, events and predictor scoring.
+   These are small dicts and lists, so NumPy can't speed them up either; only doing less work,
+   or moving it to C++, can.
 
 ### Speed roadmap
+
 | Step | Effect | Effort |
 |---|---|---|
 | Profile one decode step (`torch.profiler`) | Shows which cause dominates before optimizing | small |
 | Skip the predictor when the host tier holds every expert | Removes overhead that doesn't pay off there | small |
-| Fix `default_budgets` (resident weights + RAM-based host tier) | The plain command gets ~10× without flags | small |
+| Fix `default_budgets` (resident weights + RAM-based host tier) | The plain command gets ~10x without flags | small |
 | One routing read per layer, shared by cache, predictor and metrics | Fewer CPU/GPU bubbles | medium |
 | Batched / grouped expert matmul per layer | One launch per layer instead of many | medium |
 | CUDA graphs / `torch.compile` for the static parts (attention, norms) | Many kernels per launch; expert choice changes every token, so only parts of a step can be captured | medium–hard |

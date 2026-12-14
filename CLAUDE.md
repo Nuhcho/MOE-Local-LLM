@@ -10,6 +10,7 @@ The README explains how it works and how to use it. Read it first.
 - **Tests pass:** `pytest` (49 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
 - **Real model checked on the Mac (MPS):** `ibm-granite/granite-3.1-1b-a400m-instruct` matched the reference's top-5 logits and generated correct text.
 - **CUDA verified** (Windows 11, RTX 4070 SUPER 12 GB, 64 GB RAM, torch 2.11+cu128): all tests pass, including CUDA equivalence for every architecture/predictor and a copy-stream/event stress test (`test_cuda_copy_stream_under_churn`). Granite bf16 on CUDA is as close to the fp32 reference as HF's own bf16 model (KL 0.099 vs 0.094). ROCm still untested.
+- **Open work is tracked on the GitHub project board** (MOE-Kanban, issues in Nuhcho/MOE-Local-LLM) with P0/P1/P2 priorities. Quantization work is deprioritized (P2): most models already ship quantized.
 - **Prefetch fixes 1–4 below are done** (2026-11): stale-only eviction for prefetches, lower-volume predictor defaults, one sync per layer in `run_experts`, one sync per layer in the lookahead predictors, `--host-gb` in bench.
 
 ## Current results (CUDA, Granite, 199 of 768 experts on GPU, page cache bypassed, store on a SATA SSD)
@@ -42,7 +43,9 @@ python main.py convert <hf-repo-or-dir> --out store/<name>-nf4 --quant nf4   # 4
 python main.py quality --store store/<name> --store-b store/<name>-nf4       # KL / top-1 / ppl
 python chat.py            # terminal chat;  python compare.py  # record-and-replay A/B
 # any of generate/bench/chat/compare: --kv-gpu-gb N  caps KV VRAM, the rest streams from pinned RAM
-python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4   # all variants -> bench/results/suite-*/
+python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4   # all variants -> bench/results/suite-*/ + suite.db
+python main.py dashboard import                      # backfill old suite-* folders into bench/results/suite.db
+docker compose -f grafana/docker-compose.yml up -d   # Grafana dashboard at http://localhost:3000 (start Docker Desktop first)
 ```
 On the Windows dev machine, use `.venv\Scripts\python` (CUDA torch is only in the venv). C: is nearly full, so put new big models/stores on D: (the 2 TB 990 PRO NVMe).
 Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/OLMoE-1B-7B-0924` (~14 GB), `Qwen/Qwen1.5-MoE-A2.7B` (~28 GB).
@@ -62,8 +65,9 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 
 - `moeprefetch/quant.py`: NF4. Record = `[codes numel/2 bytes | float32 absmax numel/G]`, element order unchanged (gate | up | down), groups never cross parts. `StoreLayout.quant/group_size/slot_dtype/slot_numel`; the device tier holds packed uint8 records and `ExpertCache.get()` dequantizes into one scratch buffer on the compute stream.
 - `moeprefetch/kv.py`: `StreamingKVCache` (an HF `Cache` of `KVLayer`s). Preallocated `[B,Hkv,cap,D]` buffers with one shared `cap` (grows in `chunk`-token steps), so every view has the same strides. `plan_gpu_layers` keeps layers `[0,n_gpu)` on the device; the rest live in pinned RAM and are streamed into 2 staging buffers one layer ahead on the KV cache's own copy stream (prefetch of the first spilled layer starts at layer 0's update). `n_gpu` only decreases within a request. `Engine(kv_gpu_gb=None)` keeps HF's `DynamicCache`.
-- `bench/suite.py`: the prompt set (`bench/suite_prompts.jsonl`) through every variant (`--variant name:store=..|hf=..`; the first is the reference). Quality = teacher-forced KL / top-1 / ppl on the reference's text, plus token match and `expect` accuracy. Speed and memory per variant. Writes summary.csv, prompts.csv, outputs.md, report.txt.
-- Full design write-up: `ARCHITECTURE.md`.
+- `bench/suite.py`: the prompt set (`bench/suite_prompts.jsonl`) through every variant (`--variant name:store=..|hf=..`; the first is the reference). Quality = teacher-forced KL / top-1 / ppl on the reference's text, plus token match and `expect` accuracy. Speed and memory per variant. Writes summary.csv, prompts.csv, outputs.md, report.txt, and the run into `suite.db` next to the results folder.
+- `bench/db.py` + `grafana/`: SQLite tables `runs` / `variants` / `prompt_results` (run_id = results folder name; rows replaced per run). Grafana OSS in Docker reads it (frser-sqlite-datasource, provisioned datasource uid `moe-suite`). The dashboard JSON is hand-maintained; `tests/test_db.py` runs every panel query, so keep queries plain SQLite with `$run`, `${variant:sqlstring}`, `$category`.
+- Full design write-up: `ARCHITECTURE.md`. Background (LLM/MoE structure, adapters, NF4): `CONCEPTS.md`.
 
 ## Gotchas
 - NF4 stores change outputs vs bf16 by design. Their exactness test compares against the HF model with the *dequantized* expert weights (`tests/test_quant.py`), and that must stay exact like the other equivalence tests. Qwen1.5-MoE NF4 store: `D:/store/qwen15moe-nf4` (6.53 GiB experts vs ~23 GiB bf16).

@@ -1,0 +1,10 @@
+apiVersion: 1
+datasources:
+  - name: MoE suite
+    type: frser-sqlite-datasource
+    uid: moe-suite
+    access: proxy
+    isDefault: true
+    editable: false
+    jsonData:
+      path: /var/lib/grafana/moe/suite.db

@@ -24,6 +24,8 @@ Writes to bench/results/suite-<time>/ (rewritten after every variant, so partial
   prompts.csv   one row per (variant, prompt), including the generated text
   outputs.md    every variant's text side by side, per prompt, for reading
   report.txt    the summary table and accuracy per category
+and into <results dir>/suite.db (SQLite; --db / --no-db), which the Grafana dashboard reads
+(bench/db.py, grafana/).
 """
 
 from __future__ import annotations
@@ -392,7 +394,8 @@ class HfRunner:
             free, _ = torch.cuda.mem_get_info(idx)
             gpu = v.get("gpu", max(1.0, free / 2**30 * 0.8 - 1.5))  # max(1, 0.8 * free_GB - 1.5)
             ram = psutil.virtual_memory().available / 2**30 * 0.9
-            kw = {"device_map": "auto", "max_memory": {idx: f"{gpu:.2f}GiB", "cpu": f"{ram:.0f}GiB"}}
+            self.gpu_limit = f"{gpu:.2f}GiB"
+            kw = {"device_map": "auto", "max_memory": {idx: self.gpu_limit, "cpu": f"{ram:.0f}GiB"}}
             self.device = torch.device("cuda", idx)
         self.model = AutoModelForCausalLM.from_pretrained(v["hf"], dtype="auto", **kw).eval()
         if not kw:
@@ -401,7 +404,7 @@ class HfRunner:
         on_cpu = sum(1 for d in dmap.values() if d in ("cpu", "disk"))
         self.info = {"format": f"{str(self.model.dtype).removeprefix('torch.')} (transformers)",
                      "predictor": "", "kv_gpu_gb": None,
-                     "gpu_budget": (f"{kw['max_memory'][idx]} VRAM, {on_cpu} of {len(dmap)} modules in RAM"
+                     "gpu_budget": (f"{self.gpu_limit} VRAM, {on_cpu} of {len(dmap)} modules in RAM"
                                     if kw else "whole model on device")}
 
     # Function: generate
@@ -680,16 +683,18 @@ def run_variant(v, items, ref, args, ref_out, log):
 #     prompt_rows (list[dict]): per-prompt rows so far.
 #     items (list[dict]): the prompts (for outputs.md).
 #     meta (dict): run settings, written to config.json.
+#     db (str | Path | None): SQLite file for the dashboard (bench/db.py); None = don't write.
 #
 # Returns:
 #     None
 #
 # Description:
-#     (Re)writes summary.csv, prompts.csv, outputs.md, report.txt and config.json.
+#     (Re)writes summary.csv, prompts.csv, outputs.md, report.txt and config.json, and
+#     replaces this run's rows in the dashboard database (run id = the folder name).
 #
 # Usage:
-#     write_results(Path("bench/results/suite-x"), summary, rows, items, meta)
-def write_results(out: Path, summary, prompt_rows, items, meta) -> None:
+#     write_results(Path("bench/results/suite-x"), summary, rows, items, meta, db="bench/results/suite.db")
+def write_results(out: Path, summary, prompt_rows, items, meta, db=None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     for name, cols, rows in (("summary.csv", SUMMARY_COLS, summary), ("prompts.csv", PROMPT_COLS, prompt_rows)):
         with open(out / name, "w", newline="", encoding="utf-8") as f:
@@ -714,6 +719,10 @@ def write_results(out: Path, summary, prompt_rows, items, meta) -> None:
             md += [f"**{r['variant']}** ({r['decode_tok_s']} tok/s, KL {r['kl']}, "
                    f"match {r['match']:.0%}{verdict})", "", "```text", r["text"], "```", ""]
     (out / "outputs.md").write_text("\n".join(md), encoding="utf-8")
+    if db:
+        from bench.db import record_run
+
+        record_run(db, out.name, meta, summary, prompt_rows)
 
 
 # Function: report
@@ -794,7 +803,9 @@ def _table(rows, cols) -> list[str]:
 #     encodes every prompt once (chat template when --chat on, or auto and the model looks
 #     like a chat model), runs the reference first, then every other variant. A variant
 #     that fails (e.g. out of memory) is recorded with its error and the suite continues;
-#     if the reference fails the suite stops. Results are rewritten after each variant.
+#     if the reference fails the suite stops. Results are rewritten after each variant, and
+#     go into the dashboard database args.db (default: suite.db next to the results folder;
+#     --no-db: none).
 #
 # Usage:
 #     out, summary, rows = run(parser.parse_args([...]))
@@ -833,6 +844,7 @@ def run(args, log=print):
 
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     out = Path(args.out or HERE / "results" / f"suite-{time.strftime('%Y%m%d-%H%M%S')}")
+    db = None if args.no_db else (args.db or out.parent / "suite.db")
     meta = {"started": started, "reference": names[0], "variants": specs, "prompts": len(items),
             "prompts_file": str(args.prompts), "chat_template": chat,
             "device": describe(pick_device(args.device)), "warmup_tokens": args.warmup_tokens,
@@ -855,10 +867,10 @@ def run(args, log=print):
             summary.append({"variant": v["name"], "kind": v["kind"], "source": v.get("store") or v.get("hf"),
                             "error": f"{type(e).__name__}: {e}"[:300]})
         log(f"  done in {time.perf_counter() - t0:.0f} s")
-        write_results(out, summary, prompt_rows, items, meta)
+        write_results(out, summary, prompt_rows, items, meta, db=db)
 
     log("\n" + report(summary, prompt_rows, meta))
-    log(f"wrote {out}")
+    log(f"wrote {out}" + (f" and {db}" if db else ""))
     return out, summary, prompt_rows
 
 
@@ -899,6 +911,8 @@ def main(argv=None):
     p.add_argument("--host-gb", type=float, help="default expert RAM tier for offloaded variants")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (disk reads look free)")
     p.add_argument("--out", help="results directory (default bench/results/suite-<time>)")
+    p.add_argument("--db", help="dashboard database (default: suite.db next to the results directory)")
+    p.add_argument("--no-db", action="store_true", help="don't write the dashboard database")
     return run(p.parse_args(argv))
 
 

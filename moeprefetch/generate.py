@@ -39,7 +39,7 @@ class Engine:
                  **kwargs):
         self.kv_gpu_gb, self.kv_chunk = kv_gpu_gb, kv_chunk
         self.kv = None  # the current request's KV cache
-        self.model, self.runtime, self.config = load_offloaded_model(store_dir, **kwargs)
+        self.model, self.runtime, self.config = load_offloaded_model(store_dir, kv_gpu_gb=kv_gpu_gb, **kwargs)
         self.cache = self.runtime.cache
         self.metrics = self.cache.metrics
         self.device = self.cache.device

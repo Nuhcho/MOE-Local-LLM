@@ -17,30 +17,67 @@ from .predictors import ModelContext, Predictor, make_predictor
 from .store import ExpertStore
 
 
+# VRAM kept free beyond the experts and resident weights: CUDA context, prefill activations
+# and HF's KV cache. Measured on Qwen1.5-MoE: ~1.6 GB of peak VRAM beyond experts + resident.
+VRAM_RESERVE_GB = 2.0
+HOST_FALLBACK_GB = 8.0  # host tier when free RAM can't be measured (no psutil)
+
+
+# Function: auto_host_gb
+#
+# Params:
+#     total_gb (float): size of all experts in GiB.
+#
+# Returns:
+#     float | None: RAM to use for the expert host tier, or None if psutil isn't installed.
+#
+# Description:
+#     host_gb = min(total_gb, max(0, 0.6 * available_RAM_GB - 4))
+#     i.e. at most 60% of the RAM that is free right now, keeping 4 GB spare. The more
+#     experts sit in RAM, the fewer slow disk reads.
+#
+# Usage:
+#     host_gb = auto_host_gb(store.layout.total_bytes / 2**30)
+def auto_host_gb(total_gb: float) -> float | None:
+    try:
+        import psutil
+    except ImportError:
+        return None
+    avail = psutil.virtual_memory().available / 2**30
+    # min(total, 0.6 * avail - 4); round before the cap, so "all experts" stays exact
+    return min(total_gb, round(max(0.0, 0.6 * avail - 4), 1))
+
+
 # Function: default_budgets
 #
 # Params:
 #     device (torch.device): the compute device.
-#     store (ExpertStore): the expert store (gives the total expert size).
+#     store (ExpertStore): the expert store (gives the expert and resident sizes).
+#     kv_gpu_gb (float | None): VRAM budget of a StreamingKVCache, if one is used.
 #
 # Returns:
 #     (float, float): (device GB, host GB) for expert caching when the user doesn't specify.
 #
 # Description:
-#     CUDA/ROCm: device = max(0.5, 0.8 * free_VRAM_GB - 1.5), leaving room for resident
-#     weights, KV cache and activations; host = 8 GB.
+#     Called before the resident weights are loaded, so free VRAM still includes them.
+#     CUDA/ROCm:
+#         device = max(0.5, free_VRAM - resident - VRAM_RESERVE_GB - kv_gpu_gb)
+#         host   = auto_host_gb(total)   (HOST_FALLBACK_GB without psutil)
 #     MPS/CPU (memory shared with the host): device = 4 GB, host = 1 GB.
 #     Both are capped at the total expert size.
 #
 # Usage:
 #     dev_gb, host_gb = default_budgets(device, store)
-def default_budgets(device: torch.device, store: ExpertStore) -> tuple[float, float]:
+def default_budgets(device: torch.device, store: ExpertStore,
+                    kv_gpu_gb: float | None = None) -> tuple[float, float]:
     total = store.layout.total_bytes / 2**30
     if device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(device)
-        # leave room for resident weights, KV cache and activations
-        dev = max(0.5, free / 2**30 * 0.8 - 1.5)  # max(0.5, 0.8 * free_GB - 1.5)
-        return min(total, dev), min(total, 8.0)
+        resident = (store.root / "resident.safetensors").stat().st_size / 2**30
+        # free - resident - reserve - kv
+        dev = max(0.5, free / 2**30 - resident - VRAM_RESERVE_GB - (kv_gpu_gb or 0.0))
+        host = auto_host_gb(total)
+        return min(total, dev), min(total, HOST_FALLBACK_GB if host is None else host)
     # Unified memory (MPS) or CPU: host and device share RAM, keep the host tier small.
     return min(total, 4.0), min(total, 1.0)
 
@@ -57,6 +94,7 @@ def default_budgets(device: torch.device, store: ExpertStore) -> tuple[float, fl
 #     host_slots (int | None): exact host slot count; overrides host_expert_gb.
 #     workers (int): disk reader threads.
 #     bypass_page_cache (bool): skip the OS file cache (benchmarks).
+#     kv_gpu_gb (float | None): VRAM of a StreamingKVCache; taken off the default device budget.
 #
 # Returns:
 #     (model, runtime, config): the HF causal LM (experts offloaded), the shared Runtime
@@ -86,6 +124,7 @@ def load_offloaded_model(
     host_slots: int | None = None,
     workers: int = 4,
     bypass_page_cache: bool = False,
+    kv_gpu_gb: float | None = None,
 ):
     store_dir = Path(store_dir)
     device = device if isinstance(device, torch.device) else pick_device(device)
@@ -95,7 +134,7 @@ def load_offloaded_model(
     adapter = get_adapter(config)
     dtype = layout.torch_dtype
 
-    dev_gb, host_gb = default_budgets(device, store)
+    dev_gb, host_gb = default_budgets(device, store, kv_gpu_gb)
     dev_gb = gpu_expert_gb if gpu_expert_gb is not None else dev_gb
     host_gb = host_expert_gb if host_expert_gb is not None else host_gb
     metrics = Metrics()

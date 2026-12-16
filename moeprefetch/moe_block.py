@@ -9,6 +9,8 @@ The math of one MoE block, for a token x [H] with router W_r [E, H]:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -16,6 +18,27 @@ from transformers.activations import ACT2FN
 
 from .cache import ExpertCache
 from .predictors import ModelContext, Predictor
+
+_NO_LABEL = nullcontext()
+
+
+# Function: label
+#
+# Params:
+#     runtime (Runtime): the runtime; its `profile` flag turns labels on.
+#     name (str): the label shown in torch.profiler traces, e.g. "moe.route_sync".
+#
+# Returns:
+#     context manager: torch.profiler.record_function(name) when profiling, else a no-op.
+#
+# Description:
+#     Marks a span of the hot path for bench/profile_decode.py. Off by default, so normal runs
+#     don't pay for it. Labels never change what is computed.
+#
+# Usage:
+#     with label(self, "moe.predictor"): ...
+def label(runtime, name: str):
+    return torch.profiler.record_function(name) if runtime.profile else _NO_LABEL
 
 
 class Runtime:
@@ -44,6 +67,7 @@ class Runtime:
         self.decoding = False
         self.residuals: dict[int, torch.Tensor] = {}  # layer -> residual entering its MoE block
         self.predicted: dict[int, set[int]] = {}  # layer -> experts predicted before it ran
+        self.profile = False  # True: label hot-path spans for torch.profiler (see label())
 
     # Function: begin_request
     #
@@ -113,25 +137,29 @@ class Runtime:
         cache = self.cache
         # The one device->host sync per layer: everything below indexes with host-side routing,
         # so queuing expert compute never waits for the GPU.
-        topi_cpu = topi.cpu()
+        with label(self, "moe.route_sync"):
+            topi_cpu = topi.cpu()
         experts = torch.unique(topi_cpu).tolist()
         keys = [(layer, e) for e in experts]
         cache.begin_layer(layer, keys)
-        cache.prefetch(keys, urgent=True)  # this layer's experts are known now: most urgent
+        with label(self, "moe.prefetch_urgent"):
+            cache.prefetch(keys, urgent=True)  # this layer's experts are known now: most urgent
         if self.decoding:  # score the predictions made for this layer, independent of cache size
             m = cache.metrics
             m.pred_demand += len(experts)  # |needed|
             m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))  # |predicted ∩ needed|
-        predicted = self.predictor.on_layer(layer, topi_cpu, self.residuals.get(layer), self.decoding)
-        for l, e in predicted:
-            self.predicted.setdefault(l, set()).add(e)
-        cache.prefetch(predicted)
+        with label(self, "moe.predictor"):
+            predicted = self.predictor.on_layer(layer, topi_cpu, self.residuals.get(layer), self.decoding)
+            for l, e in predicted:
+                self.predicted.setdefault(l, set()).add(e)
+            cache.prefetch(predicted)
 
         # Compute experts that are already resident first, giving the rest time to arrive.
         single = h.shape[0] == 1  # decode: slicing replaces gathers, no index tensors needed
         outputs = {}
         for key in sorted(keys, key=lambda k: not cache.on_device(k)):
-            gate_up, down = cache.get(key)
+            with label(self, "moe.cache_get"):
+                gate_up, down = cache.get(key)
             tok, pos = torch.where(topi_cpu == key[1])  # tokens routed to this expert, and their slot in top-k
             if single:
                 p = int(pos[0])
@@ -139,10 +167,11 @@ class Runtime:
             else:
                 tok, pos = tok.to(h.device), pos.to(h.device)
                 x, w = h[tok], topw[tok, pos, None]
-            # [gate; up] = W_gate_up @ x   (one matmul for both, then split)
-            gate, up = F.linear(x, gate_up).chunk(2, dim=-1)
-            # y = w * W_down @ (act(gate) * up)
-            y = F.linear(act(gate) * up, down) * w
+            with label(self, "moe.expert_matmul"):
+                # [gate; up] = W_gate_up @ x   (one matmul for both, then split)
+                gate, up = F.linear(x, gate_up).chunk(2, dim=-1)
+                # y = w * W_down @ (act(gate) * up)
+                y = F.linear(act(gate) * up, down) * w
             outputs[key[1]] = (tok, y)
             cache.release(key)
         cache.unprotect()
@@ -310,9 +339,12 @@ class OffloadedMoEBlock(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         shape = hidden_states.shape
         h = hidden_states.reshape(-1, shape[-1])
-        topi, topw = self.route(h)
-        out = self.runtime.run_experts(self.layer, h, topi, topw, self.act)
-        if self.has_shared:
-            # y += sigmoid(w_sg . h) * shared_expert(h)
-            out = out + torch.sigmoid(self.shared_expert_gate(h)) * self.shared_expert(h)
+        with label(self.runtime, "moe.block"):
+            with label(self.runtime, "moe.route"):
+                topi, topw = self.route(h)
+            out = self.runtime.run_experts(self.layer, h, topi, topw, self.act)
+            if self.has_shared:
+                with label(self.runtime, "moe.shared_expert"):
+                    # y += sigmoid(w_sg . h) * shared_expert(h)
+                    out = out + torch.sigmoid(self.shared_expert_gate(h)) * self.shared_expert(h)
         return out.reshape(shape)

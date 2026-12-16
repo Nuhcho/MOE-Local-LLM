@@ -166,3 +166,19 @@ def test_generate_cli(stores, capsys):
                "--gpu-expert-gb", "0.0001", "--workers", "2", "--stats"])
     err = capsys.readouterr().err
     assert "predictor=lookahead:depth=2" in err and '"tokens": 5' in err
+
+
+def test_profile_decode_runs(stores, tmp_path):
+    from bench.profile_decode import LABELS, main as profile_main
+
+    rows = profile_main(["--store", str(stores["qwen2_moe"]), "--device", "cpu", "--workers", "2",
+                         "--predictors", "none", "combined", "--steps", "2", "--warmup", "1",
+                         "--prompt", PROMPT, "--out", str(tmp_path)])
+    assert [r["predictor"] for r in rows] == ["none", "combined"]
+    for r in rows:
+        assert r["wall_ms"] > 0 and r["step_cpu_ms"] > 0
+        assert {"moe.block", "moe.route_sync", "moe.cache_get", "moe.expert_matmul",
+                "moe.shared_expert"} <= set(r["labels"]) <= set(LABELS)
+        assert (tmp_path / r["trace"]).stat().st_size > 0
+    assert "moe.predictor" in rows[1]["labels"]
+    assert "predictor=combined" in (tmp_path / "report.txt").read_text(encoding="utf-8")

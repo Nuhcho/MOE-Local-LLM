@@ -7,6 +7,7 @@
   python main.py quality --store D:/store/qwen15moe --store-b D:/store/qwen15moe-nf4
   python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4
   python main.py dashboard import      # suite results -> SQLite for Grafana (grafana/)
+  python main.py profile --store D:/store/qwen15moe-nf4   # torch.profiler over decode steps
 """
 
 from __future__ import annotations
@@ -125,6 +126,7 @@ def main(argv=None) -> None:
     sub.add_parser("compare", help="chat with one variant, replay the prompts on the other, compare")
     sub.add_parser("quality", help="compare two stores' outputs (e.g. bf16 vs nf4): KL, top-1, perplexity")
     sub.add_parser("dashboard", help="dashboard import: load suite results into SQLite for the Grafana dashboard")
+    sub.add_parser("profile", help="torch.profiler over a few decode steps: where the time per token goes")
     sub.add_parser("suite", help="run a prompt set through every variant (bf16, nf4, KV streaming, plain transformers); speed + quality CSVs")
 
     argv = sys.argv[1:] if argv is None else argv
@@ -152,6 +154,10 @@ def main(argv=None) -> None:
         from bench.db import main as dashboard_main
 
         return dashboard_main(argv[1:])
+    if argv[:1] == ["profile"]:  # and profile
+        from bench.profile_decode import main as profile_main
+
+        return profile_main(argv[1:])
     args = p.parse_args(argv)
     args.fn(args)
 

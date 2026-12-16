@@ -1,0 +1,103 @@
+"""Default expert budgets (model.default_budgets / auto_host_gb), with VRAM and RAM faked."""
+
+import builtins
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from moeprefetch import model
+from moeprefetch.model import HOST_FALLBACK_GB, VRAM_RESERVE_GB, auto_host_gb, default_budgets
+
+GiB = 2**30
+CUDA = torch.device("cuda")
+
+
+class FakeDir:
+    """A folder whose files only report a size: `(d / name).stat().st_size` (no disk space used)."""
+
+    def __init__(self, **sizes_gb):
+        self.sizes = {k.replace("_", "."): v for k, v in sizes_gb.items()}
+
+    def __truediv__(self, name):
+        return SimpleNamespace(stat=lambda: SimpleNamespace(st_size=int(self.sizes[name] * GiB)))
+
+
+# A stand-in for ExpertStore: default_budgets only reads layout.total_bytes and
+# root/resident.safetensors.
+def fake_store(total_gb, resident_gb):
+    return SimpleNamespace(root=FakeDir(resident_safetensors=resident_gb),
+                           layout=SimpleNamespace(total_bytes=int(total_gb * GiB)))
+
+
+@pytest.fixture
+def machine(monkeypatch):
+    """Set free VRAM / available RAM in GiB: machine(vram=10.8, ram=50)."""
+    def set_(vram=10.8, ram=50.0):
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (int(vram * GiB), 12 * GiB))
+        psutil = pytest.importorskip("psutil")
+        monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=int(ram * GiB)))
+    return set_
+
+
+def test_device_budget_subtracts_resident_and_reserve(machine):
+    # Qwen1.5-MoE bf16 on a 12 GB card: 10.8 GiB free, 3.46 GiB resident, 23.2 GiB of experts
+    machine(vram=10.8, ram=50)
+    dev, host = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert dev == pytest.approx(10.8 - 3.46 - VRAM_RESERVE_GB)
+    assert host == pytest.approx(23.2)  # 0.6 * 50 - 4 = 26, capped at the expert total
+
+
+def test_kv_budget_comes_off_the_device_budget(machine):
+    machine(vram=10.8)
+    store = fake_store(total_gb=23.2, resident_gb=3.46)
+    dev, _ = default_budgets(CUDA, store)
+    dev_kv, _ = default_budgets(CUDA, store, kv_gpu_gb=1.5)
+    assert dev - dev_kv == pytest.approx(1.5)
+
+
+def test_device_budget_floor_and_cap(machine):
+    machine(vram=4.0)  # less free than resident + reserve
+    dev, _ = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert dev == 0.5
+    machine(vram=40.0)  # everything fits
+    dev, host = default_budgets(CUDA, fake_store(total_gb=2.25, resident_gb=0.24))
+    assert dev == host == pytest.approx(2.25)
+
+
+def test_host_budget_follows_free_ram(machine):
+    machine(ram=20)
+    assert auto_host_gb(23.2) == pytest.approx(0.6 * 20 - 4)
+    machine(ram=5)
+    assert auto_host_gb(23.2) == 0.0
+    _, host = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert host == 0.0  # the cache still keeps its minimum staging slots
+
+
+def test_host_budget_without_psutil(machine, monkeypatch):
+    machine()
+    monkeypatch.delitem(sys.modules, "psutil", raising=False)
+    real_import = builtins.__import__
+
+    def no_psutil(name, *a, **kw):
+        if name == "psutil":
+            raise ImportError(name)
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", no_psutil)
+    assert auto_host_gb(23.2) is None
+    _, host = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert host == HOST_FALLBACK_GB
+
+
+def test_shared_memory_devices_unchanged():
+    for device in (torch.device("cpu"), torch.device("mps")):
+        assert default_budgets(device, fake_store(23.2, 3.46)) == (4.0, 1.0)
+
+
+def test_chat_uses_the_same_host_formula(machine):
+    from moeprefetch.chat import auto_host_gb as chat_auto_host_gb
+
+    machine(ram=20)
+    assert chat_auto_host_gb(FakeDir(experts_bin=23.2)) == model.auto_host_gb(23.2) == 8.0

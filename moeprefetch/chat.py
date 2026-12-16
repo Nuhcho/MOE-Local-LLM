@@ -575,13 +575,9 @@ def ensure_store(found: Found, C: _Colors, store_root: Path | None = None,
 # Usage:
 #     Engine(store, host_expert_gb=auto_host_gb(store))
 def auto_host_gb(store: Path) -> float | None:
-    try:
-        import psutil
-    except ImportError:
-        return None
-    avail = psutil.virtual_memory().available / 2**30
-    total = (store / "experts.bin").stat().st_size / 2**30
-    return round(min(total, max(0.0, 0.6 * avail - 4)), 1)  # min(total, 0.6 * avail - 4)
+    from .model import auto_host_gb as _auto_host_gb
+
+    return _auto_host_gb((store / "experts.bin").stat().st_size / 2**30)
 
 
 # Function: guess_mode

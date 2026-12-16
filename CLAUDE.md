@@ -7,10 +7,11 @@ The README explains how it works and how to use it. Read it first.
 
 ## Where we left off
 - **Done:** the full code template (converter, disk store, two-tier cache, replacement MoE block, 5 predictors, CLI, benchmark).
-- **Tests pass:** `pytest` (49 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
+- **Tests pass:** `pytest` (193 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
 - **Real model checked on the Mac (MPS):** `ibm-granite/granite-3.1-1b-a400m-instruct` matched the reference's top-5 logits and generated correct text.
 - **CUDA verified** (Windows 11, RTX 4070 SUPER 12 GB, 64 GB RAM, torch 2.11+cu128): all tests pass, including CUDA equivalence for every architecture/predictor and a copy-stream/event stress test (`test_cuda_copy_stream_under_churn`). Granite bf16 on CUDA is as close to the fp32 reference as HF's own bf16 model (KL 0.099 vs 0.094). ROCm still untested.
 - **Open work is tracked on the GitHub project board** (MOE-Kanban, issues in Nuhcho/MOE-Local-LLM) with P0/P1/P2 priorities. Quantization work is deprioritized (P2): most models already ship quantized.
+- **Done 2026-12-16:** issue #2 (`default_budgets` now subtracts resident weights + a 2 GiB reserve, and sizes the RAM tier from free RAM) and issue #3 (`main.py profile`, see below). Not yet committed or closed on GitHub.
 - **Prefetch fixes 1–4 below are done** (2026-11): stale-only eviction for prefetches, lower-volume predictor defaults, one sync per layer in `run_experts`, one sync per layer in the lookahead predictors, `--host-gb` in bench.
 
 ## Current results (CUDA, Granite, 199 of 768 experts on GPU, page cache bypassed, store on a SATA SSD)
@@ -23,6 +24,11 @@ The README explains how it works and how to use it. Read it first.
 | 3 GB (all experts) | 9.76 | 8.03 | 8.21 |
 
 Before the fixes, prefetching made disk-only runs ~45% slower (lookahead 0.86 vs none 1.47 tok/s, reads 64 vs 35 GB). Now reads grow only 5–10% and prefetching is break-even to slightly faster when disk is involved. Note: the old metrics counted the current layer's own reads as "late prefetches" and RAM-tier copies as device hits; `hit_rate` is now the true device hit rate (none ≈ 0.43, predictors ≈ 0.70).
+
+## Profile result (2026-12-16, Qwen NF4, everything in RAM): dequantize is the bottleneck
+55.8 ms per token with predictor `none` (17.9 tok/s); the GPU is busy 38.8 ms of it, and **~29 ms of that is NF4 dequantization** in `Dequantizer.dequantize_into` (4 full passes through a float32 buffer per expert, ×96 experts per token). A fused dequant kernel (read packed once, write bf16 once) should save ~25 ms/token and stays bitwise exact. Next: ~17 ms/token of GPU idle from ~2,240 kernel launches per token. The routing sync is only ~3%. `combined` costs 25% here (13.4 tok/s). Details: ARCHITECTURE.md §14b.
+
+With default budgets and only half of bf16's experts in RAM (rest on NVMe), prefetching was **19% faster** on Qwen (9.9 vs 8.3 tok/s): the first clean win, and the regime issue #5 asked about.
 
 ## The open problem: prefetching barely pays off
 Why: Granite's compute per token is tiny, so there is almost nothing to hide I/O behind. Disk-bound runs are bandwidth-bound (only fewer reads help), and when everything is in RAM a miss is a ~0.2 ms PCIe copy, so predictor overhead (router scoring + a sync + Python bookkeeping per layer) costs ~18%. Next ideas, roughly in priority order:
@@ -45,6 +51,7 @@ python chat.py            # terminal chat;  python compare.py  # record-and-repl
 # any of generate/bench/chat/compare: --kv-gpu-gb N  caps KV VRAM, the rest streams from pinned RAM
 python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4   # all variants -> bench/results/suite-*/ + suite.db
 python main.py dashboard import                      # backfill old suite-* folders into bench/results/suite.db
+python main.py profile --store D:/store/qwen15moe-nf4 [--predictors none combined]   # where decode time goes -> bench/results/profile-*/
 docker compose -f grafana/docker-compose.yml up -d   # Grafana dashboard at http://localhost:3000 (start Docker Desktop first)
 ```
 On the Windows dev machine, use `.venv\Scripts\python` (CUDA torch is only in the venv). C: is nearly full, so put new big models/stores on D: (the 2 TB 990 PRO NVMe).
@@ -77,4 +84,5 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 - Predictors accept parameters on the CLI: `--predictor "lookahead:extra=0,depth=2,min_prob=0.05"` (also in `bench --predictors`).
 - Cache eviction: each resident expert has a `wanted` visit number; `begin_layer` advances the layer's visit counter. Speculative prefetches only evict *stale* experts (wanted visit already started without being routed). The runtime's prefetch of the current layer's experts is `urgent=True` and counts as a miss/host hit, not a prefetch.
 - The HF hub cache in this huggingface_hub version stores files under a shared `~/.cache/huggingface/hub/blobs/`. Deleting the `models--*` folder doesn't free the space.
+- Profiler labels (`moe_block.label`) are off unless `Runtime.profile` is True. In key_averages every label appears twice (CPU span + GPU-side `gpu_user_annotation` copy); filter by `device_type`.
 - Equivalence tests must stay exact. Any change that alters numerics in `run_experts` is a bug, not a tolerance issue.

@@ -453,19 +453,25 @@ y        = w · W_down · ( act(gate) ⊙ up )
   stream entering the MoE block (`runtime.residuals[layer]`), which the lookahead predictors
   read.
 
-Default budgets on CUDA (known to be too big for 12 GB cards, see §14b):
+Default budgets on CUDA (`model.default_budgets`, used when no budget flag is given):
 
 ```
-device GB = min( all experts, max(0.5, 0.8 · free_VRAM − 1.5) )
-host GB   = min( all experts, 8 )
+device GB = min( all experts, max(0.5, free_VRAM − resident − reserve − kv) )
+host GB   = min( all experts, round(max(0, 0.6 · free_RAM − 4), 1) )      (8 without psutil)
 ```
 
 | Symbol | Meaning |
 |---|---|
-| `free_VRAM` | GPU memory free at load time, in GiB. |
-| `device GB` | VRAM given to expert slots. |
-| `host GB` | Pinned RAM given to the host tier. |
+| `free_VRAM` | GPU memory free at load time, in GiB. The budget is computed *before* the resident weights load, so they still count as free. |
+| `resident` | Size of `resident.safetensors` (Qwen: 3.46 GiB). |
+| `reserve` | `VRAM_RESERVE_GB` = 2.0: CUDA context, prefill activations, HF's KV cache. Qwen measured ~1.6 GB beyond experts + resident. |
+| `kv` | `--kv-gpu-gb`, when a `StreamingKVCache` is used (0 otherwise). |
+| `free_RAM` | System RAM available at load time (psutil), in GiB. `chat.auto_host_gb` uses the same formula. |
+| `device GB` | VRAM given to expert slots (Qwen on a 12 GB card: ~5.3). |
+| `host GB` | Pinned RAM given to the host tier. Rounded before the cap, so "all experts" stays exact. |
 | `all experts` | The total size of all experts in the store. |
+
+MPS/CPU (memory shared with the host) keep 4 GB device and 1 GB host.
 
 ---
 
@@ -773,6 +779,26 @@ the earlier results.
 * **Database:** after every variant the run also goes into `suite.db` next to the results
   folder (`--db FILE`, `--no-db`), for the dashboard (12.6).
 
+### 12.7 `bench/profile_decode.py` (`main.py profile`)
+
+Answers "where does the time of one decode token go?":
+
+1. For each `--predictors` entry, loads an `Engine` (default budgets unless given), prefills
+   one prompt and decodes `--warmup` tokens.
+2. Times `--steps` decode steps without the profiler (the real speed).
+3. Profiles the same number of steps with `torch.profiler` (CPU + CUDA) and the hot-path labels
+   on: `Runtime.profile = True` makes `moe_block.label()` wrap spans in `record_function`
+   (`moe.block`, `moe.route`, `moe.route_sync`, `moe.prefetch_urgent`, `moe.predictor`,
+   `moe.cache_get`, `moe.expert_matmul`, `moe.shared_expert`). Off by default, so normal runs
+   pay nothing.
+4. Writes `bench/results/profile-<time>/`: `report.txt` (wall and GPU-busy ms per token, CPU
+   time per span, top ops by CPU and device time), `summary.json` and one Chrome trace per
+   predictor (open in Perfetto). Engines are freed between predictors so each gets the same
+   default budget.
+
+In the trace, every label also has a GPU-side copy (`gpu_user_annotation`) whose duration is the
+GPU time of the work launched inside it; §14b's GPU table comes from those.
+
 ### 12.6 Dashboard (`bench/db.py`, `grafana/`)
 
 A free, local Grafana OSS in Docker that charts the suite's results, mainly **decode tok/s per
@@ -834,7 +860,8 @@ downloads are needed.
 | `test_equivalence.py` | Offloaded == HF reference for every architecture × predictor × CPU/CUDA, with 3 device slots |
 | `test_cache.py`, `test_store.py` | Tier logic, eviction, events and copy-stream stress; record reads, alignment, bypass |
 | `test_predictors.py` | `next_layers` and other predictor units |
-| `test_smoke.py` | Predictors really predict; Engine, bench and generate CLI end to end |
+| `test_smoke.py` | Predictors really predict; Engine, bench, generate CLI and `main.py profile` end to end |
+| `test_budgets.py` | `default_budgets` / `auto_host_gb` with faked VRAM and RAM: resident + reserve + KV subtracted, floor, cap, psutil fallback |
 | `test_chat.py` | Discovery, linking (including bf16 + nf4 stores of one checkpoint), streaming stops, scripted REPL |
 | `test_compare.py` | Record → replay for both orders, saved-session replay, menus, metric helpers |
 | `test_kv.py` | KV layers return exactly what was written (across growth, all budgets, CPU/CUDA), placement math, mid-request spill, **streamed KV == HF DynamicCache and bitwise equal across budgets** for every architecture, CUDA stress under expert churn, Engine/CLI/bench/chat/compare flags |
@@ -893,9 +920,7 @@ There were 18 prompts and 936 generated tokens per variant. Quality is measured 
   silently spilled into shared system memory, and the bf16 experts (23 GB) didn't fit in RAM,
   so the run read 1,135 GB from the SSD. The result was **1.4 tok/s**. With
   `--gpu-gb 5 --host-gb 24`: 9.5 GB read (the initial load only), 10 GB peak VRAM,
-  **14.2 tok/s**. The defaults (`model.default_budgets`) need fixing: subtract the resident
-  weights (~3.7 GB for Qwen) and the prefill working memory from the VRAM budget, and size the
-  host tier from available RAM, as `chat.py` does.
+  **14.2 tok/s**. The defaults were fixed on 2026-12-16 (§8, and the run below).
 * **Once every expert is in RAM, prefetching hurts slightly** (14.2 vs 15.4 tok/s). A miss is
   just a ~0.2 ms PCIe copy, so predictor overhead outweighs the saved stalls.
 * **NF4 is only ~13% faster than bf16** despite a much higher device hit rate (86% vs 60%).
@@ -903,7 +928,67 @@ There were 18 prompts and 936 generated tokens per variant. Quality is measured 
 * **Streaming every KV layer (`kv=0`) costs ~23%**, and ~50% at 4K tokens (7.1 vs 14.4 tok/s).
   That is the worst case. A real budget spills only the last few layers.
 
+### Default budgets after the fix (2026-12-16)
+
+Same suite with **no budget flags** (`--only bf16 bf16-noprefetch nf4 nf4-kvstream`, run
+`suite-20261216-133616`). Only 32 GiB of RAM was free at the start (other programs open), so
+the bf16 RAM tier got 15.2 of its 23.2 GiB.
+
+| Variant | Experts in VRAM | Decode tok/s | Peak VRAM | GB read |
+|---|---|---|---|---|
+| bf16 + combined | 331 (5.3 GiB) | 9.9 | 10.4 GB | 611 |
+| bf16, no prefetch | 325 | 8.3 | 10.3 GB | 674 |
+| nf4 + combined | 1,157 | 14.1 | 10.3 GB | 2.6 |
+| nf4, KV all in RAM | 1,157 | 12.1 | 10.3 GB | 2.6 |
+
+* **VRAM is fixed:** peak 10.3 GB instead of 12.18 GB, and the device budget (5.3 GiB) matches
+  the hand-tuned 5.
+* **bf16 still reads from the NVMe** because the RAM tier is limited by free RAM: 9.9 tok/s
+  against 1.4 with the old defaults and 14.2 hand-tuned with 24 GiB of RAM.
+* **First clean case where prefetching pays on Qwen:** with half the experts in RAM and the
+  rest on the NVMe, the predictor is **19% faster** (9.9 vs 8.3 tok/s) and reads 10% less.
+  This is the in-between regime from issue #5.
+
+### Profile of one decode step (2026-12-16)
+
+`main.py profile --store D:/store/qwen15moe-nf4` (§12.7): Qwen NF4, default budgets (1,179 of
+1,440 experts in VRAM, all in RAM), 8 decode steps after 16 warm-up steps.
+
+| | predictor `none` | predictor `combined` |
+|---|---|---|
+| Wall time per token (no profiler) | **55.8 ms (17.9 tok/s)** | 74.7 ms (13.4 tok/s) |
+| GPU busy per token (kernels + copies) | 38.8 ms | 40.8 ms |
+| Kernel launches per token | ~2,240 | ~2,500 |
+
+GPU time per token, `none` (GPU-side span of each label):
+
+| Span | GPU ms/token | Notes |
+|---|---|---|
+| `moe.cache_get` = **NF4 dequantize** | **~29** | ~75% of all GPU work |
+| `moe.shared_expert` | 6.4 | Dense bf16, 4x an expert's size, every layer |
+| `moe.expert_matmul` | 5.9 | The actual expert math |
+| `moe.route` | 2.8 | Router matmul + softmax + top-k |
+| host→device copies | 2.1 | ~12 expert copies per token |
+
+* **The biggest cost is NF4 dequantization, not syncs or Python.** `Dequantizer.dequantize_into`
+  runs four full passes per expert (codes → int32, table lookup into float32, × absmax, copy to
+  bf16), about 150–190 MB of memory traffic for a 4.6 MB record. ×96 experts per token that is
+  ~15–18 GB per token, ~29 ms at the card's bandwidth. A fused kernel that reads the packed
+  record once and writes bf16 once (~22 MB) would take ~4 ms. It stays bitwise exact, because a
+  float32 multiply rounded once to bf16 gives the same bits however it is scheduled.
+* **The GPU idles ~17 ms per token** (55.8 wall − 38.8 busy): the CPU is launching ~2,240 small
+  kernels and doing bookkeeping. Next after the dequant.
+* **The routing sync is small:** `moe.route_sync` is ~3% of the CPU step. It was suspect #1
+  below and isn't the problem.
+* **The predictor costs 25% when everything is in RAM** (13.4 vs 17.9 tok/s): ~14 ms CPU and
+  ~8 ms GPU per token for `combined`. Skipping it when the RAM tier holds every expert (#6) is
+  a free win here, but keep it when experts come from disk (see the bf16 result above).
+* **Outside the MoE blocks** (attention, norms, lm_head, KV) is ~29% of the CPU step.
+
 ### Why ~16 tok/s, and why NumPy wouldn't help
+
+Written before profiling; the profile above replaced the guesses in this section. Suspect 1
+turned out small, and NF4 dequantization was missing from the list.
 
 * **The arithmetic already runs in compiled code.** All of it is PyTorch calls that run
   C++/CUDA kernels; Python only decides which kernels to launch.
@@ -937,9 +1022,10 @@ So the GPU mostly waits. **Likely causes (to confirm by profiling):**
 
 | Step | Effect | Effort |
 |---|---|---|
-| Profile one decode step (`torch.profiler`) | Shows which cause dominates before optimizing | small |
-| Skip the predictor when the host tier holds every expert | Removes overhead that doesn't pay off there | small |
-| Fix `default_budgets` (resident weights + RAM-based host tier) | The plain command gets ~10x without flags | small |
+| ~~Profile one decode step (`torch.profiler`)~~ | Done 2026-12-16, see above | small |
+| ~~Fix `default_budgets` (resident weights + RAM-based host tier)~~ | Done 2026-12-16 | small |
+| Fused NF4 dequantize (one read, one bf16 write per expert) | ~25 ms of 56 ms per NF4 token, by the profile | medium |
+| Skip the predictor when the host tier holds every expert | Removes ~25% overhead on NF4 | small |
 | One routing read per layer, shared by cache, predictor and metrics | Fewer CPU/GPU bubbles | medium |
 | Batched / grouped expert matmul per layer | One launch per layer instead of many | medium |
 | CUDA graphs / `torch.compile` for the static parts (attention, norms) | Many kernels per launch; expert choice changes every token, so only parts of a step can be captured | medium–hard |
@@ -958,4 +1044,4 @@ So the GPU mostly waits. **Likely causes (to confirm by profiling):**
 * **Lower predictor overhead:** fused lookahead routers, asynchronous prediction, and a stale
   queue instead of the LRU scan in `_dev_alloc`.
 * **Fused int4 matmul** (e.g. PyTorch's tinygemm kernel) to skip the dequant scratch write.
-* **Speed:** see the roadmap in 14b (profile first, then fewer syncs and fewer launches).
+* **Speed:** see the roadmap in 14b (fused NF4 dequantize first, then fewer kernel launches).

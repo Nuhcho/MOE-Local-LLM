@@ -11,7 +11,7 @@ The README explains how it works and how to use it. Read it first.
 - **Real model checked on the Mac (MPS):** `ibm-granite/granite-3.1-1b-a400m-instruct` matched the reference's top-5 logits and generated correct text.
 - **CUDA verified** (Windows 11, RTX 4070 SUPER 12 GB, 64 GB RAM, torch 2.11+cu128): all tests pass, including CUDA equivalence for every architecture/predictor and a copy-stream/event stress test (`test_cuda_copy_stream_under_churn`). Granite bf16 on CUDA is as close to the fp32 reference as HF's own bf16 model (KL 0.099 vs 0.094). ROCm still untested.
 - **Open work is tracked on the GitHub project board** (MOE-Kanban, issues in Nuhcho/MOE-Local-LLM) with P0/P1/P2 priorities. Quantization work is deprioritized (P2): most models already ship quantized.
-- **Done 2026-12-16:** issue #2 (`default_budgets` now subtracts resident weights + a 2 GiB reserve, and sizes the RAM tier from free RAM) and issue #3 (`main.py profile`, see below). Not yet committed or closed on GitHub.
+- **Done 2026-12-16:** issue #2 (`default_budgets` now subtracts resident weights + a 2 GiB reserve, and sizes the RAM tier from free RAM) and issue #3 (`main.py profile`, see below). Committed on branch `budgets-and-profiler` (not pushed); both issues closed. #13 (fused NF4 dequant) moved to P0 / Ready.
 - **Prefetch fixes 1–4 below are done** (2026-11): stale-only eviction for prefetches, lower-volume predictor defaults, one sync per layer in `run_experts`, one sync per layer in the lookahead predictors, `--host-gb` in bench.
 
 ## Current results (CUDA, Granite, 199 of 768 experts on GPU, page cache bypassed, store on a SATA SSD)

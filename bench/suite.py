@@ -24,7 +24,7 @@ Writes to bench/results/suite-<time>/ (rewritten after every variant, so partial
   prompts.csv   one row per (variant, prompt), including the generated text
   outputs.md    every variant's text side by side, per prompt, for reading
   report.txt    the summary table and accuracy per category
-and into <results dir>/suite.db (SQLite; --db / --no-db), which the Grafana dashboard reads
+and into the dashboard's PostgreSQL database (--db URL / --no-db), which Grafana reads
 (bench/db.py, grafana/).
 """
 
@@ -598,14 +598,15 @@ def run_variant(v, items, ref, args, ref_out, log):
 #     prompt_rows (list[dict]): per-prompt rows so far.
 #     items (list[dict]): the prompts (for outputs.md).
 #     meta (dict): run settings, written to config.json.
-#     db (str | Path | None): SQLite file for the dashboard (bench/db.py); None = don't write.
+#     db (str | None): dashboard database URL (bench/db.py); None = don't write. If it can't
+#         be reached (Postgres not started), a warning is printed and the files are still written.
 # Returns:
 #     None
 # Description:
 #     (Re)writes summary.csv, prompts.csv, outputs.md, report.txt and config.json, and
 #     replaces this run's rows in the dashboard database (run id = the folder name).
 # Usage:
-#     write_results(Path("bench/results/suite-x"), summary, rows, items, meta, db="bench/results/suite.db")
+#     write_results(Path("bench/results/suite-x"), summary, rows, items, meta, db=DEFAULT_DB)
 def write_results(out: Path, summary, prompt_rows, items, meta, db=None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     for name, cols, rows in (("summary.csv", SUMMARY_COLS, summary), ("prompts.csv", PROMPT_COLS, prompt_rows)):
@@ -634,7 +635,12 @@ def write_results(out: Path, summary, prompt_rows, items, meta, db=None) -> None
     if db:
         from bench.db import record_run
 
-        record_run(db, out.name, meta, summary, prompt_rows)
+        try:
+            record_run(db, out.name, meta, summary, prompt_rows)
+        except Exception as e:  # psycopg.OperationalError, or psycopg not installed
+            print(f"  (dashboard database not written: {type(e).__name__}: {str(e).strip()[:160]}; "
+                  f"start it with docker compose -f grafana/docker-compose.yml up -d, then "
+                  f"python main.py dashboard import {out})", flush=True)
 
 
 # Function: report
@@ -705,7 +711,7 @@ def _table(rows, cols) -> list[str]:
 #     like a chat model), runs the reference first, then every other variant. A variant
 #     that fails (e.g. out of memory) is recorded with its error and the suite continues;
 #     if the reference fails the suite stops. Results are rewritten after each variant, and
-#     go into the dashboard database args.db (default: suite.db next to the results folder;
+#     go into the dashboard database args.db (default: bench.db.DEFAULT_DB, Postgres;
 #     --no-db: none).
 # Usage:
 #     out, summary, rows = run(parser.parse_args([...]))
@@ -744,7 +750,9 @@ def run(args, log=print):
 
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     out = Path(args.out or HERE / "results" / f"suite-{time.strftime('%Y%m%d-%H%M%S')}")
-    db = None if args.no_db else (args.db or out.parent / "suite.db")
+    from bench.db import DEFAULT_DB
+
+    db = None if args.no_db else (args.db or DEFAULT_DB)
     meta = {"started": started, "reference": names[0], "variants": specs, "prompts": len(items),
             "prompts_file": str(args.prompts), "chat_template": chat,
             "device": describe(pick_device(args.device)), "warmup_tokens": args.warmup_tokens,
@@ -807,7 +815,7 @@ def main(argv=None):
     p.add_argument("--host-gb", type=float, help="default expert RAM tier for offloaded variants")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (disk reads look free)")
     p.add_argument("--out", help="results directory (default bench/results/suite-<time>)")
-    p.add_argument("--db", help="dashboard database (default: suite.db next to the results directory)")
+    p.add_argument("--db", help="dashboard database URL (default: $MOE_DB_URL or the compose Postgres)")
     p.add_argument("--no-db", action="store_true", help="don't write the dashboard database")
     return run(p.parse_args(argv))
 

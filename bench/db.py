@@ -1,11 +1,14 @@
-"""Suite results in one SQLite file, for the Grafana dashboard (grafana/).
+"""Suite results in PostgreSQL, for the Grafana dashboard (grafana/).
 
+  docker compose -f grafana/docker-compose.yml up -d   # Postgres :5434 + Grafana :3000
   python main.py dashboard import                      # backfill every bench/results/suite-*/
-  python main.py dashboard import bench/results/suite-20261119-003730 --db other.db
-  docker compose -f grafana/docker-compose.yml up -d   # then open http://localhost:3000
+  python main.py dashboard import bench/results/suite-20261119-003730 --db postgresql://...
+  python main.py dashboard migrate-sqlite              # copy an old bench/results/suite.db
 
-The suite writes each run into <results dir>/suite.db (bench/results/suite.db by default)
-after every variant, next to its CSVs, so the dashboard fills in while a run is going.
+The suite writes each run into the database after every variant, next to its CSVs, so the
+dashboard fills in while a run is going. The database is a libpq URL: --db, else the
+MOE_DB_URL environment variable, else DEFAULT_DB (the compose file's Postgres, local only).
+A schema can be chosen with ?options=-csearch_path%3D<schema> (the tests use their own).
 
 Tables (one run = one results folder; run_id = the folder name, e.g. suite-20261119-003730):
   runs            run_id, started_ts (unix seconds), started, device, prompts, prompts_file,
@@ -19,13 +22,18 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
 
 from bench.suite import HERE, PROMPT_COLS, SUMMARY_COLS
 
-DEFAULT_DB = HERE / "results" / "suite.db"
+# grafana/docker-compose.yml (bound to 127.0.0.1 only). Not "localhost": on Windows that tries
+# ::1 first, which can hang instead of failing.
+COMPOSE_URL = "postgresql://moe:moe@127.0.0.1:5434/moe"
+DEFAULT_DB = os.environ.get("MOE_DB_URL", COMPOSE_URL)
+OLD_SQLITE = HERE / "results" / "suite.db"  # where the SQLite version kept everything
 
 # columns kept as text; every other suite column is a number (or NULL)
 TEXT_COLS = {"variant", "kind", "format", "predictor", "gpu_budget", "error", "source",
@@ -47,58 +55,85 @@ TABLES = {
 # Params:
 #     col (str): column name.
 # Returns:
-#     str: its SQLite type: TEXT (TEXT_COLS), INTEGER (started_ts, Grafana's time axis) or REAL.
+#     str: its Postgres type: TEXT (TEXT_COLS), BIGINT (started_ts, Grafana's time axis) or
+#         DOUBLE PRECISION.
 # Description:
 #     Column types for CREATE TABLE.
 # Usage:
-#     _type("decode_tok_s")  -> "REAL"
+#     _type("decode_tok_s")  -> "DOUBLE PRECISION"
 def _type(col: str) -> str:
-    return "TEXT" if col in TEXT_COLS else "INTEGER" if col == "started_ts" else "REAL"
+    return "TEXT" if col in TEXT_COLS else "BIGINT" if col == "started_ts" else "DOUBLE PRECISION"
+
+
+# Function: _value
+# Params:
+#     col (str): column name.
+#     v: the value from a suite row (or a CSV / SQLite import).
+# Returns:
+#     str | float | int | None: what goes into the column. "" -> NULL; numbers in numeric
+#         columns become int/float (bools -> 0/1, numpy scalars -> Python); a numeric column's
+#         value that isn't a number becomes NULL (Postgres, unlike SQLite, rejects it).
+# Description:
+#     Makes suite rows fit typed Postgres columns.
+# Usage:
+#     _value("decode_tok_s", "12.5")  -> 12.5
+def _value(col: str, v):
+    if v is None or v == "":
+        return None
+    if col in TEXT_COLS:
+        return str(v)
+    if col == "started_ts":
+        return int(v)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 # Function: connect
 # Params:
-#     db_path (str | Path): the SQLite file (created with its folder if missing).
+#     db_url (str): libpq connection URL (e.g. DEFAULT_DB).
 # Returns:
-#     sqlite3.Connection: with every table in TABLES present and holding all its columns.
+#     psycopg.Connection: with every table in TABLES present and holding all its columns.
 # Description:
 #     Creates missing tables, and adds columns that a newer suite version has but an older
-#     database lacks (ALTER TABLE ADD COLUMN), so old databases keep working. Uses SQLite's
-#     default rollback journal (not WAL): Grafana reads the file through a Docker bind mount,
-#     where WAL's shared-memory file doesn't work.
+#     database lacks (ALTER TABLE ADD COLUMN IF NOT EXISTS), so old databases keep working.
+#     Tables live in the connection's current schema (normally public). Raises
+#     psycopg.OperationalError if Postgres isn't running (start it with docker compose); gives
+#     up after 5 s unless the URL sets connect_timeout.
 # Usage:
-#     con = connect("bench/results/suite.db")
-def connect(db_path) -> sqlite3.Connection:
-    db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(db_path)
-    for name, (cols, pk) in TABLES.items():
-        decl = ", ".join(f'"{c}" {_type(c)}' for c in cols)
-        con.execute(f'CREATE TABLE IF NOT EXISTS {name} ({decl}, PRIMARY KEY ({", ".join(pk)}))')
-        have = {r[1] for r in con.execute(f"PRAGMA table_info({name})")}
-        for c in cols:
-            if c not in have:
-                con.execute(f'ALTER TABLE {name} ADD COLUMN "{c}"')
-    con.commit()
+#     con = connect(DEFAULT_DB)
+def connect(db_url):
+    import psycopg
+
+    db_url = str(db_url)
+    extra = {} if "connect_timeout" in db_url else {"connect_timeout": 5}
+    con = psycopg.connect(db_url, **extra)
+    with con.transaction():
+        for name, (cols, pk) in TABLES.items():
+            decl = ", ".join(f'"{c}" {_type(c)}' for c in cols)
+            con.execute(f'CREATE TABLE IF NOT EXISTS {name} ({decl}, PRIMARY KEY ({", ".join(pk)}))')
+            for c in cols:
+                con.execute(f'ALTER TABLE {name} ADD COLUMN IF NOT EXISTS "{c}" {_type(c)}')
     return con
 
 
 # Function: _insert
 # Params:
-#     con (sqlite3.Connection): open database.
+#     con (psycopg.Connection): open database.
 #     table (str): table name (a key of TABLES).
 #     rows (list[dict]): rows; missing columns and "" become NULL, extra keys are ignored.
 # Returns:
 #     None
 # Description:
-#     Inserts the rows with the table's column list from TABLES. "" (e.g. the suite's
-#     error column of a variant that worked) is stored as NULL, the same as a CSV import.
+#     Inserts the rows with the table's column list from TABLES, each value through _value.
 # Usage:
 #     _insert(con, "variants", [{"run_id": "r", "position": 0, "variant": "bf16"}])
 def _insert(con, table: str, rows) -> None:
     cols = TABLES[table][0]
-    sql = f'INSERT INTO {table} ({", ".join(chr(34) + c + chr(34) for c in cols)}) VALUES ({", ".join("?" * len(cols))})'
-    con.executemany(sql, [[None if r.get(c) == "" else r.get(c) for c in cols] for r in rows])
+    sql = f'INSERT INTO {table} ({", ".join(chr(34) + c + chr(34) for c in cols)}) VALUES ({", ".join(["%s"] * len(cols))})'
+    with con.cursor() as cur:
+        cur.executemany(sql, [[_value(c, r.get(c)) for c in cols] for r in rows])
 
 
 # Function: _epoch
@@ -119,7 +154,7 @@ def _epoch(started):
 
 # Function: record_run
 # Params:
-#     db_path (str | Path): the SQLite file.
+#     db_url (str): the database URL.
 #     run_id (str): the run's id (its results folder name).
 #     meta (dict): the suite's run settings (config.json).
 #     summary (list[dict]): one row per variant (SUMMARY_COLS; failed variants too).
@@ -132,13 +167,13 @@ def _epoch(started):
 #     either the old or the new state, never half. position keeps the suite's order
 #     (reference first, prompts in file order) for the dashboard.
 # Usage:
-#     record_run("bench/results/suite.db", "suite-20261119-003730", meta, summary, rows)
-def record_run(db_path, run_id: str, meta: dict, summary, prompt_rows) -> None:
-    con = connect(db_path)
+#     record_run(DEFAULT_DB, "suite-20261119-003730", meta, summary, rows)
+def record_run(db_url, run_id: str, meta: dict, summary, prompt_rows) -> None:
+    con = connect(db_url)
     try:
-        with con:
+        with con.transaction():
             for table in TABLES:
-                con.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
+                con.execute(f"DELETE FROM {table} WHERE run_id = %s", (run_id,))
             _insert(con, "runs", [{
                 "run_id": run_id, "started_ts": _epoch(meta.get("started")), "started": meta.get("started"),
                 "device": meta.get("device"), "prompts": meta.get("prompts"),
@@ -197,7 +232,7 @@ def load_dir(out):
 
 # Function: import_dirs
 # Params:
-#     db_path (str | Path): the SQLite file.
+#     db_url (str): the database URL.
 #     dirs (list[str | Path]): suite results folders; folders without config.json are skipped.
 # Returns:
 #     list[str]: the run ids imported.
@@ -205,26 +240,59 @@ def load_dir(out):
 #     Backfills runs made before the suite wrote the database (or into another database).
 #     Importing a run again replaces it.
 # Usage:
-#     import_dirs("bench/results/suite.db", sorted(Path("bench/results").glob("suite-*")))
-def import_dirs(db_path, dirs) -> list[str]:
+#     import_dirs(DEFAULT_DB, sorted(Path("bench/results").glob("suite-*")))
+def import_dirs(db_url, dirs) -> list[str]:
     done = []
     for d in map(Path, dirs):
         if not (d / "config.json").exists():
             continue
         meta, summary, rows = load_dir(d)
-        record_run(db_path, d.name, meta, summary, rows)
+        record_run(db_url, d.name, meta, summary, rows)
         done.append(d.name)
     return done
+
+
+# Function: migrate_sqlite
+# Params:
+#     sqlite_path (str | Path): a database written by the old SQLite version of this module.
+#     db_url (str): the Postgres database.
+# Returns:
+#     list[str]: the run ids copied.
+# Description:
+#     Copies every run, row for row, replacing runs with the same id in Postgres (one
+#     transaction per run). Columns the old file lacks become NULL.
+# Usage:
+#     migrate_sqlite("bench/results/suite.db", DEFAULT_DB)
+def migrate_sqlite(sqlite_path, db_url) -> list[str]:
+    src = sqlite3.connect(f"file:{Path(sqlite_path).as_posix()}?mode=ro", uri=True)
+    src.row_factory = sqlite3.Row
+    con = connect(db_url)
+    try:
+        have = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        run_ids = [r[0] for r in src.execute("SELECT run_id FROM runs ORDER BY run_id")] if "runs" in have else []
+        for run_id in run_ids:
+            with con.transaction():
+                for table in TABLES:
+                    con.execute(f"DELETE FROM {table} WHERE run_id = %s", (run_id,))
+                    if table in have:
+                        rows = [dict(r) for r in src.execute(f"SELECT * FROM {table} WHERE run_id = ?", (run_id,))]
+                        _insert(con, table, rows)
+        return run_ids
+    finally:
+        con.close()
+        src.close()
 
 
 # Function: main
 # Params:
 #     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
 # Returns:
-#     list[str]: the imported run ids.
+#     list[str]: the imported (or migrated) run ids.
 # Description:
-#     `dashboard import [DIR ...] [--db FILE]`: imports the given results folders (default:
-#     every bench/results/suite-*) into the dashboard database, and says how to open Grafana.
+#     `dashboard import [DIR ...] [--db URL]`: imports the given results folders (default:
+#     every bench/results/suite-*) into the dashboard database.
+#     `dashboard migrate-sqlite [FILE] [--db URL]`: copies an old SQLite suite.db (default
+#     bench/results/suite.db) into it.
 # Usage:
 #     python main.py dashboard import
 def main(argv=None):
@@ -233,11 +301,18 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
     imp = sub.add_parser("import", help="load suite results folders into the dashboard database")
     imp.add_argument("dirs", nargs="*", help="results folders (default: every bench/results/suite-*)")
-    imp.add_argument("--db", default=str(DEFAULT_DB), help=f"database file (default {DEFAULT_DB})")
+    mig = sub.add_parser("migrate-sqlite", help="copy an old SQLite suite.db into Postgres")
+    mig.add_argument("file", nargs="?", default=str(OLD_SQLITE), help=f"SQLite file (default {OLD_SQLITE})")
+    for sp in (imp, mig):
+        sp.add_argument("--db", default=DEFAULT_DB, help="Postgres URL (default: $MOE_DB_URL or the compose database)")
     args = p.parse_args(argv)
-    dirs = args.dirs or sorted(p for p in (HERE / "results").glob("suite-*") if p.is_dir())
-    done = import_dirs(args.db, dirs)
-    print(f"imported {len(done)} run(s) into {args.db}: {', '.join(done) or '-'}")
+    if args.cmd == "migrate-sqlite":
+        done = migrate_sqlite(args.file, args.db)
+        print(f"copied {len(done)} run(s) from {args.file}: {', '.join(done) or '-'}")
+    else:
+        dirs = args.dirs or sorted(p for p in (HERE / "results").glob("suite-*") if p.is_dir())
+        done = import_dirs(args.db, dirs)
+        print(f"imported {len(done)} run(s): {', '.join(done) or '-'}")
     print("dashboard: docker compose -f grafana/docker-compose.yml up -d, then http://localhost:3000")
     return done
 

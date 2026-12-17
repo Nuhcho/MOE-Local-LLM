@@ -29,6 +29,17 @@ Before the fixes, prefetching made disk-only runs ~45% slower (lookahead 0.86 vs
 ## Profile result (2026-12-16, Qwen NF4, everything in RAM): dequantize is the bottleneck
 55.8 ms per token with predictor `none` (17.9 tok/s); the GPU is busy 38.8 ms of it, and **~29 ms of that is NF4 dequantization** in `Dequantizer.dequantize_into` (4 full passes through a float32 buffer per expert, ×96 experts per token). A fused dequant kernel (read packed once, write bf16 once) should save ~25 ms/token and stays bitwise exact. Next: ~17 ms/token of GPU idle from ~2,240 kernel launches per token. The routing sync is only ~3%. `combined` costs 25% here (13.4 tok/s). Details: ARCHITECTURE.md §14b.
 
+**Update 2026-12-16 (fused NF4 kernel, #13): the dequant wasn't the bottleneck after all.**
+`moeprefetch/nf4_kernel.py` (Triton) does the dequant in one pass, bitwise equal to the torch path:
+GPU busy fell from 39.7 to 14.6 ms/token, and CPU cost per call from 70 to 25 µs. But in a
+same-process A/B on Qwen NF4, decode speed didn't change (20.3 vs 20.7 tok/s), because the dequant
+GPU time was already hidden behind CPU work. **Decode is CPU-bound**: ~1,860 kernel launches
+(~20 ms) plus Python bookkeeping per token, and the GPU is now ~75% idle. On Granite with all
+experts on the GPU: bf16 17.1, NF4 fused 14.1, NF4 plain 13.0 tok/s, so NF4 is still 18% slower than
+bf16 because of the extra launch and slicing per expert. Next: #4 (fewer launches; CUDA graphs) and
+one dequant launch per layer instead of one per expert. Profiles from separate processes vary by
+~10%; compare in one process (flip `cache.dequant.fused`) for small differences.
+
 With default budgets and only half of bf16's experts in RAM (rest on NVMe), prefetching was **19% faster** on Qwen (9.9 vs 8.3 tok/s): the first clean win, and the regime issue #5 asked about.
 
 ## The open problem: prefetching barely pays off
@@ -50,11 +61,12 @@ python main.py convert <hf-repo-or-dir> --out store/<name>-nf4 --quant nf4   # 4
 python main.py quality --store store/<name> --store-b store/<name>-nf4       # KL / top-1 / ppl
 python chat.py            # terminal chat;  python compare.py  # record-and-replay A/B
 # any of generate/bench/chat/compare: --kv-gpu-gb N  caps KV VRAM, the rest streams from pinned RAM
-python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4   # all variants -> bench/results/suite-*/ + suite.db
-python main.py dashboard import                      # backfill old suite-* folders into bench/results/suite.db
+python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4   # all variants -> bench/results/suite-*/ + Postgres
+python main.py dashboard import                      # backfill old suite-* folders into Postgres
+python main.py dashboard migrate-sqlite              # copy the old SQLite bench/results/suite.db (done 2026-12-16)
 python main.py profile --store D:/store/qwen15moe-nf4 [--predictors none combined]   # where decode time goes -> bench/results/profile-*/
 python main.py convo --store D:/store/qwen15moe --host-expert-gb 12   # scripted multi-turn users per predictor -> bench/results/convo-*/
-docker compose -f grafana/docker-compose.yml up -d   # Grafana dashboard at http://localhost:3000 (start Docker Desktop first)
+docker compose -f grafana/docker-compose.yml up -d   # Postgres (127.0.0.1:5434) + Grafana at http://localhost:3000 (start Docker Desktop first)
 ```
 On the Windows dev machine, use `.venv\Scripts\python` (CUDA torch is only in the venv). C: is nearly full, so put new big models/stores on D: (the 2 TB 990 PRO NVMe).
 Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/OLMoE-1B-7B-0924` (~14 GB), `Qwen/Qwen1.5-MoE-A2.7B` (~28 GB).
@@ -74,8 +86,8 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 
 - `moeprefetch/quant.py`: NF4. Record = `[codes numel/2 bytes | float32 absmax numel/G]`, element order unchanged (gate | up | down), groups never cross parts. `StoreLayout.quant/group_size/slot_dtype/slot_numel`; the device tier holds packed uint8 records and `ExpertCache.get()` dequantizes into one scratch buffer on the compute stream.
 - `moeprefetch/kv.py`: `StreamingKVCache` (an HF `Cache` of `KVLayer`s). Preallocated `[B,Hkv,cap,D]` buffers with one shared `cap` (grows in `chunk`-token steps), so every view has the same strides. `plan_gpu_layers` keeps layers `[0,n_gpu)` on the device; the rest live in pinned RAM and are streamed into 2 staging buffers one layer ahead on the KV cache's own copy stream (prefetch of the first spilled layer starts at layer 0's update). `n_gpu` only decreases within a request. `Engine(kv_gpu_gb=None)` keeps HF's `DynamicCache`.
-- `bench/suite.py`: the prompt set (`bench/suite_prompts.jsonl`) through every variant (`--variant name:store=..|hf=..`; the first is the reference). Quality = teacher-forced KL / top-1 / ppl on the reference's text, plus token match and `expect` accuracy. Speed and memory per variant. Writes summary.csv, prompts.csv, outputs.md, report.txt, and the run into `suite.db` next to the results folder.
-- `bench/db.py` + `grafana/`: SQLite tables `runs` / `variants` / `prompt_results` (run_id = results folder name; rows replaced per run). Grafana OSS in Docker reads it (frser-sqlite-datasource, provisioned datasource uid `moe-suite`). The dashboard JSON is hand-maintained; `tests/test_db.py` runs every panel query, so keep queries plain SQLite with `$run`, `${variant:sqlstring}`, `$category`.
+- `bench/suite.py`: the prompt set (`bench/suite_prompts.jsonl`) through every variant (`--variant name:store=..|hf=..`; the first is the reference). Quality = teacher-forced KL / top-1 / ppl on the reference's text, plus token match and `expect` accuracy. Speed and memory per variant. Writes summary.csv, prompts.csv, outputs.md, report.txt, and the run into the dashboard Postgres (a warning, not a failure, if it is down).
+- `bench/db.py` + `grafana/`: PostgreSQL (Docker `moe-postgres`, `postgresql://moe:moe@127.0.0.1:5434/moe`, or `--db` / `$MOE_DB_URL`) with tables `runs` / `variants` / `prompt_results` (run_id = results folder name; rows replaced per run). Grafana OSS in Docker reads it through its built-in Postgres datasource (uid `moe-suite`). The dashboard JSON is hand-maintained; `tests/test_db.py` runs every panel query, so keep queries plain SQL that Postgres accepts (`ROUND` needs `::numeric`), with `$run`, `${variant:sqlstring}`, `$category`.
 - Full design write-up: `ARCHITECTURE.md`. Background (LLM/MoE structure, adapters, NF4): `CONCEPTS.md`.
 
 ## Gotchas
@@ -87,4 +99,6 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 - Cache eviction: each resident expert has a `wanted` visit number; `begin_layer` advances the layer's visit counter. Speculative prefetches only evict *stale* experts (wanted visit already started without being routed). The runtime's prefetch of the current layer's experts is `urgent=True` and counts as a miss/host hit, not a prefetch.
 - The HF hub cache in this huggingface_hub version stores files under a shared `~/.cache/huggingface/hub/blobs/`. Deleting the `models--*` folder doesn't free the space.
 - Profiler labels (`moe_block.label`) are off unless `Runtime.profile` is True. In key_averages every label appears twice (CPU span + GPU-side `gpu_user_annotation` copy); filter by `device_type`.
+- Postgres URL: use `127.0.0.1`, never `localhost`. On this Windows machine `localhost` tries `::1` first and the connection hangs (it froze the test run). DB tests use a throwaway schema per test and skip if Postgres isn't up; a conftest fixture redirects `bench.db.DEFAULT_DB` so tests never touch the real database.
+- NF4 dequant uses a fused Triton kernel (`moeprefetch/nf4_kernel.py`, `pip install triton-windows` on Windows) when available, else the torch path; both are bitwise equal (`tests/test_quant.py`). `MOE_NO_FUSED_DEQUANT=1` forces the torch path for A/B runs.
 - Equivalence tests must stay exact. Any change that alters numerics in `run_experts` is a bug, not a tolerance issue.

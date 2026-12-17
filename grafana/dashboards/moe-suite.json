@@ -20,7 +20,7 @@
         "label": "Run",
         "type": "query",
         "datasource": {
-          "type": "frser-sqlite-datasource",
+          "type": "grafana-postgresql-datasource",
           "uid": "moe-suite"
         },
         "query": "SELECT run_id FROM runs ORDER BY started_ts DESC",
@@ -37,7 +37,7 @@
         "label": "Variant",
         "type": "query",
         "datasource": {
-          "type": "frser-sqlite-datasource",
+          "type": "grafana-postgresql-datasource",
           "uid": "moe-suite"
         },
         "query": "SELECT variant FROM variants WHERE run_id = '$run' ORDER BY position",
@@ -62,7 +62,7 @@
         "label": "Category",
         "type": "query",
         "datasource": {
-          "type": "frser-sqlite-datasource",
+          "type": "grafana-postgresql-datasource",
           "uid": "moe-suite"
         },
         "query": "SELECT DISTINCT category FROM prompt_results WHERE run_id = '$run' ORDER BY category",
@@ -84,7 +84,7 @@
       "title": "Decode tokens/s per prompt",
       "description": "Generated tokens / decode time for each prompt. Variants with predictor=none are the base model (no prefetching); the others prefetch with the named predictor.",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -97,13 +97,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT p.prompt_id, p.variant, p.decode_tok_s FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.decode_tok_s IS NOT NULL ORDER BY p.position",
-          "rawQueryText": "SELECT p.prompt_id, p.variant, p.decode_tok_s FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.decode_tok_s IS NOT NULL ORDER BY p.position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.prompt_id, p.variant, p.decode_tok_s FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.decode_tok_s IS NOT NULL ORDER BY p.position"
         }
       ],
       "transformations": [
@@ -155,7 +155,7 @@
       "title": "Predictor speedup per prompt (%)",
       "description": "100 * (tok/s with the predictor / tok/s of the predictor=none variant on the same store - 1). Above 0: prefetching helped on that prompt.",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -168,13 +168,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT p.prompt_id, vp.variant || ' vs ' || vb.variant AS pair, ROUND(100.0 * (p.decode_tok_s / b.decode_tok_s - 1), 1) AS speedup_pct FROM prompt_results p JOIN variants vp ON vp.run_id = p.run_id AND vp.variant = p.variant JOIN variants vb ON vb.run_id = vp.run_id AND vb.source = vp.source AND vb.predictor = 'none' AND vb.variant <> vp.variant AND COALESCE(vb.kv_gpu_gb, -1) = COALESCE(vp.kv_gpu_gb, -1) JOIN prompt_results b ON b.run_id = p.run_id AND b.variant = vb.variant AND b.prompt_id = p.prompt_id WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND vp.kind = 'offload' AND vp.predictor <> 'none' AND b.decode_tok_s > 0 ORDER BY p.position",
-          "rawQueryText": "SELECT p.prompt_id, vp.variant || ' vs ' || vb.variant AS pair, ROUND(100.0 * (p.decode_tok_s / b.decode_tok_s - 1), 1) AS speedup_pct FROM prompt_results p JOIN variants vp ON vp.run_id = p.run_id AND vp.variant = p.variant JOIN variants vb ON vb.run_id = vp.run_id AND vb.source = vp.source AND vb.predictor = 'none' AND vb.variant <> vp.variant AND COALESCE(vb.kv_gpu_gb, -1) = COALESCE(vp.kv_gpu_gb, -1) JOIN prompt_results b ON b.run_id = p.run_id AND b.variant = vb.variant AND b.prompt_id = p.prompt_id WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND vp.kind = 'offload' AND vp.predictor <> 'none' AND b.decode_tok_s > 0 ORDER BY p.position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.prompt_id, vp.variant || ' vs ' || vb.variant AS pair, ROUND((100.0 * (p.decode_tok_s / b.decode_tok_s - 1))::numeric, 1) AS speedup_pct FROM prompt_results p JOIN variants vp ON vp.run_id = p.run_id AND vp.variant = p.variant JOIN variants vb ON vb.run_id = vp.run_id AND vb.source = vp.source AND vb.predictor = 'none' AND vb.variant <> vp.variant AND COALESCE(vb.kv_gpu_gb, -1) = COALESCE(vp.kv_gpu_gb, -1) JOIN prompt_results b ON b.run_id = p.run_id AND b.variant = vb.variant AND b.prompt_id = p.prompt_id WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND vp.kind = 'offload' AND vp.predictor <> 'none' AND b.decode_tok_s > 0 ORDER BY p.position"
         }
       ],
       "transformations": [
@@ -239,7 +239,7 @@
       "title": "Overall predictor speedup (%)",
       "description": "Same as the per-prompt chart, over all prompts of the run (total tokens / total decode time).",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -252,13 +252,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT vp.variant || ' vs ' || vb.variant AS pair, ROUND(100.0 * (vp.decode_tok_s / vb.decode_tok_s - 1), 1) AS speedup_pct FROM variants vp JOIN variants vb ON vb.run_id = vp.run_id AND vb.source = vp.source AND vb.predictor = 'none' AND vb.variant <> vp.variant AND COALESCE(vb.kv_gpu_gb, -1) = COALESCE(vp.kv_gpu_gb, -1) WHERE vp.run_id = '$run' AND vp.kind = 'offload' AND vp.predictor <> 'none' AND vb.decode_tok_s > 0 ORDER BY vp.position",
-          "rawQueryText": "SELECT vp.variant || ' vs ' || vb.variant AS pair, ROUND(100.0 * (vp.decode_tok_s / vb.decode_tok_s - 1), 1) AS speedup_pct FROM variants vp JOIN variants vb ON vb.run_id = vp.run_id AND vb.source = vp.source AND vb.predictor = 'none' AND vb.variant <> vp.variant AND COALESCE(vb.kv_gpu_gb, -1) = COALESCE(vp.kv_gpu_gb, -1) WHERE vp.run_id = '$run' AND vp.kind = 'offload' AND vp.predictor <> 'none' AND vb.decode_tok_s > 0 ORDER BY vp.position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT vp.variant || ' vs ' || vb.variant AS pair, ROUND((100.0 * (vp.decode_tok_s / vb.decode_tok_s - 1))::numeric, 1) AS speedup_pct FROM variants vp JOIN variants vb ON vb.run_id = vp.run_id AND vb.source = vp.source AND vb.predictor = 'none' AND vb.variant <> vp.variant AND COALESCE(vb.kv_gpu_gb, -1) = COALESCE(vp.kv_gpu_gb, -1) WHERE vp.run_id = '$run' AND vp.kind = 'offload' AND vp.predictor <> 'none' AND vb.decode_tok_s > 0 ORDER BY vp.position"
         }
       ],
       "fieldConfig": {
@@ -304,7 +304,7 @@
       "title": "Variants in this run",
       "description": "One row per variant (summary.csv). kl / top1 / ppl / match are measured against the reference (the first variant).",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -317,13 +317,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT variant, format, predictor, decode_tok_s, prefill_tok_s, ttft_s, peak_vram_gb, accuracy, kl, top1, ppl, match, hit_rate, gb_read, stall_s, gpu_budget, error FROM variants WHERE run_id = '$run' AND variant IN (${variant:sqlstring}) ORDER BY position",
-          "rawQueryText": "SELECT variant, format, predictor, decode_tok_s, prefill_tok_s, ttft_s, peak_vram_gb, accuracy, kl, top1, ppl, match, hit_rate, gb_read, stall_s, gpu_budget, error FROM variants WHERE run_id = '$run' AND variant IN (${variant:sqlstring}) ORDER BY position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT variant, format, predictor, decode_tok_s, prefill_tok_s, ttft_s, peak_vram_gb, accuracy, kl, top1, ppl, match, hit_rate, gb_read, stall_s, gpu_budget, error FROM variants WHERE run_id = '$run' AND variant IN (${variant:sqlstring}) ORDER BY position"
         }
       ],
       "fieldConfig": {
@@ -341,7 +341,7 @@
       "title": "Decode tokens/s across runs",
       "description": "Overall decode tok/s of each variant in every suite run (oldest first), to compare runs over time.",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -354,13 +354,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT v.run_id, v.variant, v.decode_tok_s FROM variants v JOIN runs r ON r.run_id = v.run_id WHERE v.variant IN (${variant:sqlstring}) AND v.decode_tok_s IS NOT NULL ORDER BY r.started_ts, v.position",
-          "rawQueryText": "SELECT v.run_id, v.variant, v.decode_tok_s FROM variants v JOIN runs r ON r.run_id = v.run_id WHERE v.variant IN (${variant:sqlstring}) AND v.decode_tok_s IS NOT NULL ORDER BY r.started_ts, v.position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT v.run_id, v.variant, v.decode_tok_s FROM variants v JOIN runs r ON r.run_id = v.run_id WHERE v.variant IN (${variant:sqlstring}) AND v.decode_tok_s IS NOT NULL ORDER BY r.started_ts, v.position"
         }
       ],
       "transformations": [
@@ -412,7 +412,7 @@
       "title": "Expert-cache hit rate per prompt",
       "description": "Share of expert lookups already on the GPU (offloaded variants only).",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -425,13 +425,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT p.prompt_id, p.variant, p.hit_rate FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.hit_rate IS NOT NULL ORDER BY p.position",
-          "rawQueryText": "SELECT p.prompt_id, p.variant, p.hit_rate FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.hit_rate IS NOT NULL ORDER BY p.position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.prompt_id, p.variant, p.hit_rate FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.hit_rate IS NOT NULL ORDER BY p.position"
         }
       ],
       "transformations": [
@@ -483,7 +483,7 @@
       "title": "GB read from disk per prompt",
       "description": "Expert bytes read from the SSD while generating that prompt.",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -496,13 +496,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT p.prompt_id, p.variant, p.gb_read FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.gb_read IS NOT NULL ORDER BY p.position",
-          "rawQueryText": "SELECT p.prompt_id, p.variant, p.gb_read FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.gb_read IS NOT NULL ORDER BY p.position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.prompt_id, p.variant, p.gb_read FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.gb_read IS NOT NULL ORDER BY p.position"
         }
       ],
       "transformations": [
@@ -554,7 +554,7 @@
       "title": "Time to first token per prompt",
       "description": "Prompt processing (prefill) time. Long prompts dominate.",
       "datasource": {
-        "type": "frser-sqlite-datasource",
+        "type": "grafana-postgresql-datasource",
         "uid": "moe-suite"
       },
       "gridPos": {
@@ -567,13 +567,13 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "frser-sqlite-datasource",
+            "type": "grafana-postgresql-datasource",
             "uid": "moe-suite"
           },
-          "queryType": "table",
-          "queryText": "SELECT p.prompt_id, p.variant, p.ttft_s FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.ttft_s IS NOT NULL ORDER BY p.position",
-          "rawQueryText": "SELECT p.prompt_id, p.variant, p.ttft_s FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.ttft_s IS NOT NULL ORDER BY p.position",
-          "timeColumns": []
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.prompt_id, p.variant, p.ttft_s FROM prompt_results p WHERE p.run_id = '$run' AND p.variant IN (${variant:sqlstring}) AND ('$category' = '__all' OR p.category = '$category') AND p.ttft_s IS NOT NULL ORDER BY p.position"
         }
       ],
       "transformations": [

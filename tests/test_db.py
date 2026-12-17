@@ -1,4 +1,8 @@
-"""Dashboard database (bench/db.py) and the Grafana setup in grafana/."""
+"""Dashboard database (bench/db.py, PostgreSQL) and the Grafana setup in grafana/.
+
+Database tests use a throwaway schema in the compose Postgres (conftest.new_db) and skip
+when it isn't running.
+"""
 
 import json
 import re
@@ -45,84 +49,129 @@ def fake_run(tok_s):
 
 # Function: dump
 # Params:
-#     path (Path): a dashboard database.
+#     url (str): a dashboard database URL.
 # Returns:
 #     dict: table -> sorted list of row tuples.
 # Description:
 #     Whole-database snapshot for equality checks.
 # Usage:
 #     assert dump(a) == dump(b)
-def dump(path):
-    con = sqlite3.connect(path)
-    try:
+def dump(url):
+    import psycopg
+
+    with psycopg.connect(url) as con:
         return {t: sorted(con.execute(f"SELECT * FROM {t}").fetchall(), key=repr) for t in db.TABLES}
-    finally:
-        con.close()
 
 
-def test_record_run_is_idempotent_and_keeps_types(tmp_path):
-    f = tmp_path / "d" / "suite.db"
+def q(url, sql, *args):
+    import psycopg
+
+    with psycopg.connect(url) as con:
+        return con.execute(sql, args or None).fetchall()
+
+
+def test_record_run_is_idempotent_and_keeps_types(new_db):
+    url = new_db()
     meta, summary, rows = fake_run({"base": 10, "pred": 12, "hf": 1})
-    db.record_run(f, "run1", meta, summary, rows)
-    db.record_run(f, "run1", meta, summary, rows)  # after the next variant: replaces, never duplicates
-    db.record_run(f, "run2", meta, summary[:1], rows[:2])
-    con = sqlite3.connect(f)
-    assert con.execute("SELECT COUNT(*) FROM variants WHERE run_id='run1'").fetchone() == (3,)
-    assert con.execute("SELECT COUNT(*) FROM prompt_results").fetchone() == (8,)
-    assert con.execute("SELECT run_id FROM runs ORDER BY run_id").fetchall() == [("run1",), ("run2",)]
-    hit, text, correct = con.execute("SELECT hit_rate, text, correct FROM prompt_results "
-                                     "WHERE run_id='run1' AND variant='hf' AND prompt_id='b'").fetchone()
+    db.record_run(url, "run1", meta, summary, rows)
+    db.record_run(url, "run1", meta, summary, rows)  # after the next variant: replaces, never duplicates
+    db.record_run(url, "run2", meta, summary[:1], rows[:2])
+    assert q(url, "SELECT COUNT(*) FROM variants WHERE run_id='run1'") == [(3,)]
+    assert q(url, "SELECT COUNT(*) FROM prompt_results") == [(8,)]
+    assert q(url, "SELECT run_id FROM runs ORDER BY run_id") == [("run1",), ("run2",)]
+    [(hit, text, correct)] = q(url, "SELECT hit_rate, text, correct FROM prompt_results "
+                                    "WHERE run_id='run1' AND variant='hf' AND prompt_id='b'")
     assert hit is None and correct is None and text == " 391\nQ: next"  # NULLs stay NULL, text stays text
-    ts, chat = con.execute("SELECT started_ts, chat_template FROM runs WHERE run_id='run1'").fetchone()
+    [(ts, chat)] = q(url, "SELECT started_ts, chat_template FROM runs WHERE run_id='run1'")
     assert isinstance(ts, int) and ts > 1.7e9 and chat == 0
-    assert [r[0] for r in con.execute("SELECT variant FROM variants WHERE run_id='run1' ORDER BY position")] == \
+    assert [r[0] for r in q(url, "SELECT variant FROM variants WHERE run_id='run1' ORDER BY position")] == \
         ["base", "pred", "hf"]
 
 
-def test_connect_adds_missing_columns(tmp_path):
-    f = tmp_path / "old.db"
-    con = sqlite3.connect(f)
-    con.execute("CREATE TABLE variants (run_id TEXT, position REAL, variant TEXT, PRIMARY KEY (run_id, variant))")
-    con.commit()
-    con.close()
-    con = db.connect(f)
-    cols = {r[1] for r in con.execute("PRAGMA table_info(variants)")}
+def test_connect_adds_missing_columns(new_db):
+    import psycopg
+
+    url = new_db()
+    with psycopg.connect(url) as con:
+        con.execute("CREATE TABLE variants (run_id TEXT, position DOUBLE PRECISION, variant TEXT, "
+                    "PRIMARY KEY (run_id, variant))")
+    db.connect(url).close()
+    cols = {r[0] for r in q(url, "SELECT column_name FROM information_schema.columns "
+                                 "WHERE table_schema = current_schema() AND table_name = 'variants'")}
     assert set(db.TABLES["variants"][0]) <= cols
-    con.close()
 
 
-def test_import_matches_record(tmp_path):
+def test_values_fit_typed_columns():
+    import numpy as np
+
+    assert db._value("decode_tok_s", "") is None and db._value("decode_tok_s", "12.5") == 12.5
+    assert db._value("correct", True) == 1.0 and db._value("kl", np.float32(0.5)) == 0.5
+    assert db._value("prompts", np.int64(3)) == 3.0 and db._value("kl", "n/a") is None
+    assert db._value("text", 391) == "391" and db._value("started_ts", 1.7e9) == 1700000000
+
+
+def test_import_matches_record(new_db, tmp_path):
+    rec, imp = new_db(), new_db()
     meta, summary, rows = fake_run({"base": 10, "pred": 12, "hf": 1})
     out = tmp_path / "suite-x"
-    suite.write_results(out, summary, rows, [], meta, db=tmp_path / "rec.db")
-    assert db.import_dirs(tmp_path / "imp.db", [out, tmp_path / "not-a-run"]) == ["suite-x"]
-    assert dump(tmp_path / "rec.db") == dump(tmp_path / "imp.db")
+    suite.write_results(out, summary, rows, [], meta, db=rec)
+    assert db.import_dirs(imp, [out, tmp_path / "not-a-run"]) == ["suite-x"]
+    assert dump(rec) == dump(imp)
 
 
-def test_suite_writes_db(tiny, tmp_path):  # noqa: F811
-    out, summary, rows = run_suite(tiny, ["--limit", "1"], tmp_path / "res")
-    f = tmp_path / "suite.db"  # default: next to the results folder
-    con = sqlite3.connect(f)
-    assert con.execute("SELECT run_id FROM runs").fetchall() == [("res",)]
-    assert [r[0] for r in con.execute("SELECT variant FROM variants ORDER BY position")] == \
-        [s["variant"] for s in summary]
-    assert con.execute("SELECT COUNT(*) FROM prompt_results").fetchone() == (len(rows),)
-    assert con.execute("SELECT predictor FROM variants WHERE variant='noprefetch'").fetchone() == ("none",)
+def test_migrate_sqlite(new_db, tmp_path):
+    old = tmp_path / "suite.db"  # shaped like the SQLite version's file, one column short
+    meta, summary, rows = fake_run({"base": 10, "pred": 12, "hf": 1})
+    con = sqlite3.connect(old)
+    for t, (cols, pk) in db.TABLES.items():
+        cols = [c for c in cols if c != "stall_s"]
+        con.execute(f'CREATE TABLE {t} ({", ".join(chr(34) + c + chr(34) for c in cols)}, PRIMARY KEY ({", ".join(pk)}))')
+        src = {"runs": [{"run_id": "old1", "started_ts": 1795000000, "started": meta["started"]}],
+               "variants": [dict(r, run_id="old1", position=i) for i, r in enumerate(summary)],
+               "prompt_results": [dict(r, run_id="old1", position=i) for i, r in enumerate(rows)]}[t]
+        con.executemany(f'INSERT INTO {t} VALUES ({", ".join("?" * len(cols))})',
+                        [[None if r.get(c) == "" else r.get(c) for c in cols] for r in src])
+    con.commit()
     con.close()
+    url = new_db()
+    db.record_run(url, "old1", meta, summary[:1], rows[:1])  # an older copy gets replaced
+    assert db.migrate_sqlite(old, url) == ["old1"]
+    assert q(url, "SELECT COUNT(*) FROM variants") == [(3,)] and q(url, "SELECT COUNT(*) FROM prompt_results") == [(6,)]
+    assert q(url, "SELECT text FROM prompt_results WHERE variant='hf' AND prompt_id='b'") == [(" 391\nQ: next",)]
+    assert q(url, "SELECT COUNT(stall_s) FROM variants") == [(0,)]  # missing column -> NULL
 
-    run_suite(tiny, ["--limit", "1", "--only", "kv0", "--no-db"], tmp_path / "x" / "res")
-    assert not (tmp_path / "x" / "suite.db").exists()
-    run_suite(tiny, ["--limit", "1", "--only", "kv0", "--db", str(tmp_path / "own.db")], tmp_path / "y" / "res")
-    assert (tmp_path / "own.db").exists() and not (tmp_path / "y" / "suite.db").exists()
+
+def test_suite_writes_db(tiny, new_db, tmp_path, monkeypatch):  # noqa: F811
+    url = new_db()
+    monkeypatch.setattr(db, "DEFAULT_DB", url)  # the suite's default database
+    out, summary, rows = run_suite(tiny, ["--limit", "1"], tmp_path / "res")
+    assert q(url, "SELECT run_id FROM runs") == [("res",)]
+    assert [r[0] for r in q(url, "SELECT variant FROM variants ORDER BY position")] == [s["variant"] for s in summary]
+    assert q(url, "SELECT COUNT(*) FROM prompt_results") == [(len(rows),)]
+    assert q(url, "SELECT predictor FROM variants WHERE variant='noprefetch'") == [("none",)]
+
+    run_suite(tiny, ["--limit", "1", "--only", "kv0", "--no-db"], tmp_path / "x" / "res2")
+    assert q(url, "SELECT COUNT(*) FROM runs") == [(1,)]
+    own = new_db()
+    run_suite(tiny, ["--limit", "1", "--only", "kv0", "--db", own], tmp_path / "y" / "res3")
+    assert q(own, "SELECT run_id FROM runs") == [("res3",)] and q(url, "SELECT COUNT(*) FROM runs") == [(1,)]
 
 
-def test_cli_import(tmp_path):
+def test_suite_keeps_going_without_postgres(tmp_path, capsys):
+    meta, summary, rows = fake_run({"base": 10, "pred": 12, "hf": 1})
+    suite.write_results(tmp_path / "suite-z", summary, rows, [], meta, db=db.DEFAULT_DB)  # unreachable in tests
+    assert (tmp_path / "suite-z" / "summary.csv").exists()
+    assert "dashboard database not written" in capsys.readouterr().out
+
+
+def test_cli_import(new_db, tmp_path):
     from main import main
 
+    url = new_db()
     meta, summary, rows = fake_run({"base": 10, "pred": 12, "hf": 1})
     suite.write_results(tmp_path / "suite-a", summary, rows, [], meta)
-    assert main(["dashboard", "import", str(tmp_path / "suite-a"), "--db", str(tmp_path / "c.db")]) == ["suite-a"]
-    assert dump(tmp_path / "c.db")["variants"]
+    assert main(["dashboard", "import", str(tmp_path / "suite-a"), "--db", url]) == ["suite-a"]
+    assert dump(url)["variants"]
 
 
 # ---- the Grafana dashboard ------------------------------------------------------------------------
@@ -142,45 +191,57 @@ def grafana_sql(sql, variants, category="__all"):
     return sql.replace("$run", "run1").replace("$category", category)
 
 
-def test_dashboard_queries_run(tmp_path):
+def test_dashboard_queries_run(new_db):
+    import psycopg
+
+    url = new_db()
     dash = json.loads((GRAFANA / "dashboards" / "moe-suite.json").read_text(encoding="utf-8"))
     meta, summary, rows = fake_run({"base": 10, "pred": 12, "hf": 1})
-    db.record_run(tmp_path / "s.db", "run1", meta, summary, rows)
-    con = sqlite3.connect(tmp_path / "s.db")
+    db.record_run(url, "run1", meta, summary, rows)
+    con = psycopg.connect(url)
+    run = lambda sql: con.execute(sql).fetchall()
     names = ["base", "pred", "hf"]
 
     for v in dash["templating"]["list"]:
-        assert con.execute(grafana_sql(v["query"], names)).fetchall(), v["name"]
+        assert v["datasource"]["uid"] == "moe-suite"
+        assert run(grafana_sql(v["query"], names)), v["name"]
     results = {}
     for p in dash["panels"]:
         for t in p["targets"]:
-            assert t["datasource"]["uid"] == "moe-suite" and t["queryText"] == t["rawQueryText"]
-            results[p["title"]] = con.execute(grafana_sql(t["queryText"], names)).fetchall()
+            assert t["datasource"] == {"type": "grafana-postgresql-datasource", "uid": "moe-suite"}
+            assert t["rawQuery"] is True and t["format"] == "table" and t["editorMode"] == "code"
+            results[p["title"]] = run(grafana_sql(t["rawSql"], names))
             assert results[p["title"]], p["title"]
             # nothing left for Grafana to fill in that the test didn't know about
-            assert not re.search(r"\$\w", grafana_sql(t["queryText"], names)), p["title"]
+            assert not re.search(r"\$\w", grafana_sql(t["rawSql"], names)), p["title"]
 
     assert results["Predictor speedup per prompt (%)"] == [("a", "pred vs base", 20.0), ("b", "pred vs base", 20.0)]
     assert results["Overall predictor speedup (%)"] == [("pred vs base", 20.0)]
     per_prompt = results["Decode tokens/s per prompt"]
     assert len(per_prompt) == 6 and per_prompt[0] == ("a", "base", 10.0)
-    only_facts = con.execute(grafana_sql(dash["panels"][0]["targets"][0]["queryText"], ["pred"], "facts")).fetchall()
+    only_facts = run(grafana_sql(dash["panels"][0]["targets"][0]["rawSql"], ["pred"], "facts"))
     assert only_facts == [("a", "pred", 12.0)]
+    con.close()
 
 
 def test_grafana_config_is_consistent():
+    from urllib.parse import urlparse
+
     compose = yaml.safe_load((GRAFANA / "docker-compose.yml").read_text(encoding="utf-8"))
-    g = compose["services"]["grafana"]
-    assert g["ports"] == ["127.0.0.1:3000:3000"]  # local only
-    assert "frser-sqlite-datasource" in g["environment"]["GF_INSTALL_PLUGINS"]
+    g, pg = compose["services"]["grafana"], compose["services"]["postgres"]
+    assert g["ports"] == ["127.0.0.1:3000:3000"] and pg["ports"] == ["127.0.0.1:5434:5432"]  # local only
+    assert "GF_INSTALL_PLUGINS" not in g["environment"]  # Postgres support is built in
+    env = pg["environment"]
+    default = urlparse(db.COMPOSE_URL)  # DEFAULT_DB is redirected during tests
+    assert (default.username, default.password, default.port, default.path[1:]) == \
+        (env["POSTGRES_USER"], env["POSTGRES_PASSWORD"], 5434, env["POSTGRES_DB"])
+
+    ds = yaml.safe_load((GRAFANA / "provisioning" / "datasources" / "postgres.yml").read_text())["datasources"][0]
+    assert ds["uid"] == "moe-suite" and ds["type"] == "grafana-postgresql-datasource"
+    assert ds["url"] == "postgres:5432" and ds["user"] == env["POSTGRES_USER"]
+    assert ds["jsonData"]["database"] == env["POSTGRES_DB"] and ds["secureJsonData"]["password"] == env["POSTGRES_PASSWORD"]
+
     mounts = dict(v.split(":")[:2] for v in g["volumes"])
-    assert mounts["../bench/results"] == "/var/lib/grafana/moe"
-    assert (GRAFANA / "../bench/results").resolve() == (db.DEFAULT_DB.parent).resolve()
-
-    ds = yaml.safe_load((GRAFANA / "provisioning" / "datasources" / "sqlite.yml").read_text())["datasources"][0]
-    assert ds["uid"] == "moe-suite" and ds["type"] == "frser-sqlite-datasource"
-    assert ds["jsonData"]["path"] == f"/var/lib/grafana/moe/{db.DEFAULT_DB.name}"
-
     prov = yaml.safe_load((GRAFANA / "provisioning" / "dashboards" / "moe.yml").read_text())["providers"][0]
     assert prov["options"]["path"] == mounts["./dashboards"]
     dash = json.loads((GRAFANA / "dashboards" / "moe-suite.json").read_text(encoding="utf-8"))

@@ -1,0 +1,20 @@
+apiVersion: 1
+# Replaces the old SQLite datasource (same uid, so the dashboard keeps working).
+deleteDatasources:
+  - name: MoE suite
+    orgId: 1
+datasources:
+  - name: MoE suite
+    type: grafana-postgresql-datasource
+    uid: moe-suite
+    access: proxy
+    isDefault: true
+    editable: false
+    url: postgres:5432
+    user: moe
+    secureJsonData:
+      password: moe
+    jsonData:
+      database: moe
+      sslmode: disable
+      postgresVersion: 1600

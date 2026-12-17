@@ -1,24 +1,45 @@
-# Grafana OSS (free) showing the benchmark suite's results.
+# Grafana OSS (free) showing the benchmark suite's results, stored in PostgreSQL.
+#   docker compose -f grafana/docker-compose.yml up -d    # Postgres on 127.0.0.1:5434, Grafana on :3000
 #   python main.py dashboard import                       # once, for runs made before the database existed
-#   docker compose -f grafana/docker-compose.yml up -d    # then open http://localhost:3000
-#   docker compose -f grafana/docker-compose.yml down
-# The suite writes bench/results/suite.db after every variant; the dashboard refreshes every 30 s.
-# Viewing needs no login; to edit, sign in as admin / admin (only reachable from this machine).
+#   python main.py dashboard migrate-sqlite               # once, to copy the old bench/results/suite.db
+#   docker compose -f grafana/docker-compose.yml down     # data stays in the moe-pg-data volume
+# The suite writes every run into Postgres after every variant; the dashboard refreshes every 30 s.
+# Viewing needs no login; to edit, sign in as admin / admin. Both ports are bound to this machine
+# only, so the simple passwords (moe / moe, admin / admin) are not reachable from the network.
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: moe-postgres
+    ports:
+      - "127.0.0.1:5434:5432"
+    environment:
+      POSTGRES_USER: moe
+      POSTGRES_PASSWORD: moe
+      POSTGRES_DB: moe
+    volumes:
+      - moe-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U moe -d moe"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   grafana:
     image: grafana/grafana-oss:11.3.0
     container_name: moe-grafana
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "127.0.0.1:3000:3000"
     environment:
-      GF_INSTALL_PLUGINS: frser-sqlite-datasource
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/moe-suite.json
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
     volumes:
-      - ../bench/results:/var/lib/grafana/moe:ro
       - ./provisioning:/etc/grafana/provisioning:ro
       - ./dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
@@ -26,3 +47,4 @@ services:
 
 volumes:
   grafana-data:
+  moe-pg-data:

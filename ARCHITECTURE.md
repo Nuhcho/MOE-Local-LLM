@@ -809,8 +809,93 @@ the earlier results.
   including the text), `outputs.md` (the outputs side by side), `report.txt`, `config.json`.
 * **Failures:** a variant that fails (e.g. out of memory) gets an `error` row and the rest
   still run. If the reference fails, the suite stops.
-* **Database:** after every variant the run also goes into `suite.db` next to the results
-  folder (`--db FILE`, `--no-db`), for the dashboard (12.6).
+* **Database:** after every variant the run also goes into the dashboard's PostgreSQL database
+  (`--db URL`, `--no-db`; 12.6). If Postgres isn't running, the suite prints a warning and
+  carries on; `main.py dashboard import` loads the folder later.
+
+### 12.6 Dashboard (`bench/db.py`, `grafana/`)
+
+A free, local Grafana OSS in Docker that charts the suite's results, mainly **decode tok/s per
+prompt for the base model (`predictor=none`) next to the same store with a predictor**.
+
+```
+suite run ──(after every variant)──> PostgreSQL 127.0.0.1:5434 (moe-postgres) ──> Grafana :3000
+old suite-*/ folders ──(main.py dashboard import)──┘
+old SQLite suite.db ──(main.py dashboard migrate-sqlite)──┘
+```
+
+* **Database** (PostgreSQL 16 in Docker, driver `psycopg` 3). The URL is `--db`, else
+  `$MOE_DB_URL`, else `postgresql://moe:moe@127.0.0.1:5434/moe` (`COMPOSE_URL`). Use
+  `127.0.0.1`, not `localhost`: on Windows `localhost` tries `::1` first, which hangs instead
+  of failing. `connect` gives up after 5 s. One run = one results folder, and `run_id` is the
+  folder name. Text columns are `TEXT`, `started_ts` is `BIGINT`, everything else is
+  `DOUBLE PRECISION`; `_value` turns "" into NULL and bools/numpy scalars into numbers, and
+  stores a non-numeric value in a numeric column as NULL (Postgres rejects it; SQLite didn't).
+
+| Table | One row per | Columns |
+|---|---|---|
+| `runs` | suite run | `run_id`, `started_ts` (unix seconds, the time axis), `started`, `device`, `prompts`, `prompts_file`, `reference`, `chat_template`, `torch`, `config_json` |
+| `variants` | variant of a run | `run_id`, `position` (suite order), then every `summary.csv` column |
+| `prompt_results` | variant × prompt | `run_id`, `position`, then every `prompts.csv` column |
+
+* `record_run` deletes the run's rows and inserts them again in one transaction, so calling it
+  after every variant is safe and Grafana never sees half a run. Columns come from
+  `SUMMARY_COLS` / `PROMPT_COLS`, and `connect` adds columns that an older database lacks
+  (`ADD COLUMN IF NOT EXISTS`).
+* **Migration from SQLite** (the first version used one `bench/results/suite.db` file):
+  `main.py dashboard migrate-sqlite [FILE]` copies every run row for row, one transaction per
+  run. Done 2026-12-16: 3 runs, 11 variants, 198 prompt rows, every cell identical. The old
+  file is kept and no longer written.
+* **Docker** (`grafana/docker-compose.yml`): `postgres:16-alpine` (`moe-postgres`, data in
+  the `moe-pg-data` volume, healthcheck) and `grafana/grafana-oss:11.3.0` (`moe-grafana`,
+  starts once Postgres is healthy), both bound to 127.0.0.1 only, so the simple passwords
+  (moe / moe; admin / admin to edit Grafana) are not reachable from the network. Anonymous
+  read-only viewing. Grafana's built-in Postgres datasource (uid `moe-suite`) and the
+  dashboard are provisioned from `grafana/provisioning/` and `grafana/dashboards/moe-suite.json`.
+* **Queries** are plain SQL that runs in Postgres; panels use `rawSql` with `format: table`.
+  Postgres has no `ROUND(double, n)`, so the speedup panels round `(…)::numeric`.
+* **Dashboard variables:** run (newest first), variant (multi-select) and category.
+* **Panels:**
+  1. Decode tok/s per prompt, one bar per variant.
+  2. Predictor speedup per prompt, and over the whole run, in %.
+  3. The variant summary table.
+  4. Decode tok/s of each variant across runs.
+  5. Expert-cache hit rate, GB read from disk, and time to first token per prompt.
+
+The speedup pairs every variant that has a predictor with the `predictor=none` variant of the
+same store and KV setting in the same run:
+
+```
+speedup = 100 · ( tok_s(predictor) / tok_s(none) − 1 )
+```
+
+| Symbol | Meaning |
+|---|---|
+| `tok_s(predictor)` | Decode tokens per second of the variant with a predictor (e.g. `bf16`, predictor `combined`), for one prompt or the whole run. |
+| `tok_s(none)` | The same for the variant without prefetching on the same store (e.g. `bf16-noprefetch`). |
+| `speedup` | Percent faster with the predictor; below 0 means prefetching cost more than it saved. |
+
+---
+
+### 12.7 `bench/profile_decode.py` (`main.py profile`)
+
+Answers "where does the time of one decode token go?":
+
+1. For each `--predictors` entry, loads an `Engine` (default budgets unless given), prefills
+   one prompt and decodes `--warmup` tokens.
+2. Times `--steps` decode steps without the profiler (the real speed).
+3. Profiles the same number of steps with `torch.profiler` (CPU + CUDA) and the hot-path labels
+   on: `Runtime.profile = True` makes `moe_block.label()` wrap spans in `record_function`
+   (`moe.block`, `moe.route`, `moe.route_sync`, `moe.prefetch_urgent`, `moe.predictor`,
+   `moe.cache_get`, `moe.expert_matmul`, `moe.shared_expert`). Off by default, so normal runs
+   pay nothing.
+4. Writes `bench/results/profile-<time>/`: `report.txt` (wall and GPU-busy ms per token, CPU
+   time per span, top ops by CPU and device time), `summary.json` and one Chrome trace per
+   predictor (open in Perfetto). Engines are freed between predictors so each gets the same
+   default budget.
+
+In the trace, every label also has a GPU-side copy (`gpu_user_annotation`) whose duration is the
+GPU time of the work launched inside it; §14b's GPU table comes from those.
 
 ### 12.8 `bench/conversations.py` (`main.py convo`)
 
@@ -843,77 +928,6 @@ for almost every turn, because short messages rarely share content words (Pearso
 routing drift). Next: subtract a per-message noise floor from routing drift, and set `w_text`
 to 0 or replace word overlap with something that works on short messages.
 
-### 12.7 `bench/profile_decode.py` (`main.py profile`)
-
-Answers "where does the time of one decode token go?":
-
-1. For each `--predictors` entry, loads an `Engine` (default budgets unless given), prefills
-   one prompt and decodes `--warmup` tokens.
-2. Times `--steps` decode steps without the profiler (the real speed).
-3. Profiles the same number of steps with `torch.profiler` (CPU + CUDA) and the hot-path labels
-   on: `Runtime.profile = True` makes `moe_block.label()` wrap spans in `record_function`
-   (`moe.block`, `moe.route`, `moe.route_sync`, `moe.prefetch_urgent`, `moe.predictor`,
-   `moe.cache_get`, `moe.expert_matmul`, `moe.shared_expert`). Off by default, so normal runs
-   pay nothing.
-4. Writes `bench/results/profile-<time>/`: `report.txt` (wall and GPU-busy ms per token, CPU
-   time per span, top ops by CPU and device time), `summary.json` and one Chrome trace per
-   predictor (open in Perfetto). Engines are freed between predictors so each gets the same
-   default budget.
-
-In the trace, every label also has a GPU-side copy (`gpu_user_annotation`) whose duration is the
-GPU time of the work launched inside it; §14b's GPU table comes from those.
-
-### 12.6 Dashboard (`bench/db.py`, `grafana/`)
-
-A free, local Grafana OSS in Docker that charts the suite's results, mainly **decode tok/s per
-prompt for the base model (`predictor=none`) next to the same store with a predictor**.
-
-```
-suite run ──(after every variant)──> bench/results/suite.db ──(read-only mount)──> Grafana :3000
-old suite-*/ folders ──(main.py dashboard import)──┘
-```
-
-* **Database** (SQLite, one file, stdlib `sqlite3`). One run = one results folder, and `run_id`
-  is the folder name.
-
-| Table | One row per | Columns |
-|---|---|---|
-| `runs` | suite run | `run_id`, `started_ts` (unix seconds, the time axis), `started`, `device`, `prompts`, `prompts_file`, `reference`, `chat_template`, `torch`, `config_json` |
-| `variants` | variant of a run | `run_id`, `position` (suite order), then every `summary.csv` column |
-| `prompt_results` | variant × prompt | `run_id`, `position`, then every `prompts.csv` column |
-
-* `record_run` deletes the run's rows and inserts them again in one transaction, so calling it
-  after every variant is safe and Grafana never sees half a run. Columns come from
-  `SUMMARY_COLS` / `PROMPT_COLS`, and `connect` adds columns that an older database lacks.
-* The default rollback journal is used, not WAL: WAL's shared-memory file doesn't work through
-  a Docker bind mount.
-* **Grafana** (`grafana/docker-compose.yml`): `grafana/grafana-oss:11.3.0` with the
-  `frser-sqlite-datasource` plugin, bound to 127.0.0.1 only, anonymous read-only viewing
-  (admin / admin to edit). `bench/results/` is mounted read-only. The datasource and the
-  dashboard are provisioned from `grafana/provisioning/` and `grafana/dashboards/moe-suite.json`.
-* **Dashboard variables:** run (newest first), variant (multi-select) and category.
-* **Panels:**
-  1. Decode tok/s per prompt, one bar per variant.
-  2. Predictor speedup per prompt, and over the whole run, in %.
-  3. The variant summary table.
-  4. Decode tok/s of each variant across runs.
-  5. Expert-cache hit rate, GB read from disk, and time to first token per prompt.
-
-The speedup pairs every variant that has a predictor with the `predictor=none` variant of the
-same store and KV setting in the same run:
-
-```
-speedup = 100 · ( tok_s(predictor) / tok_s(none) − 1 )
-```
-
-| Symbol | Meaning |
-|---|---|
-| `tok_s(predictor)` | Decode tokens per second of the variant with a predictor (e.g. `bf16`, predictor `combined`), for one prompt or the whole run. |
-| `tok_s(none)` | The same for the variant without prefetching on the same store (e.g. `bf16-noprefetch`). |
-| `speedup` | Percent faster with the predictor; below 0 means prefetching cost more than it saved. |
-
----
-
 ## 13. Tests (`tests/`)
 
 All tests use tiny random models built by `conftest.make_tiny` (4 architectures, H = 32), so no
@@ -930,7 +944,7 @@ downloads are needed.
 | `test_chat.py` | Discovery, linking (including bf16 + nf4 stores of one checkpoint), streaming stops, scripted REPL |
 | `test_compare.py` | Record → replay for both orders, saved-session replay, menus, metric helpers |
 | `test_kv.py` | KV layers return exactly what was written (across growth, all budgets, CPU/CUDA), placement math, mid-request spill, **streamed KV == HF DynamicCache and bitwise equal across budgets** for every architecture, CUDA stress under expert churn, Engine/CLI/bench/chat/compare flags |
-| `test_db.py` | Recording is idempotent and keeps NULLs/text, old databases get new columns, CSV import == direct recording, the suite writes `suite.db` (default / `--db` / `--no-db`), **every dashboard query runs** against a test database (speedup values checked), compose / provisioning / dashboard agree on paths and uid, CLI |
+| `test_db.py` | Recording is idempotent and keeps NULLs/text, old databases get new columns, CSV import == direct recording, SQLite migration (missing columns -> NULL), value coercion, the suite writes the database (default / `--db` / `--no-db`) and keeps going without Postgres, **every dashboard query runs** against a test database (speedup values checked), compose / provisioning / dashboard agree on ports, credentials and uid, CLI. Uses a throwaway schema per test in the compose Postgres (skipped if it isn't running); tests can never write to the real database |
 | `test_suite.py` | Variant parsing, scoring, a full 5-variant run on the tiny model (KV streaming / no predictor give **KL exactly 0**, transformers ≈ 0, NF4 > 0), output files, failure isolation, `--only` / overrides, CLI, CUDA `device_map` path |
 | `test_quant.py` | NF4 levels, nibbles, error bounds, the parts-never-share-a-group property, CPU vs CUDA bitwise dequant, layout and back-compat, converter, cache packing, **NF4 model == HF model with dequantized experts** (all architectures × predictors × devices, including 2-slot churn), quality bound, CLI/bench/quality smoke |
 
@@ -1097,6 +1111,18 @@ So the GPU mostly waits. **Likely causes (to confirm by profiling):**
 | C++ extension for cache/routing bookkeeping | Python out of the per-expert loop; only if profiling says so | hard |
 
 ---
+
+### Fused NF4 dequant (2026-12-16)
+
+`moeprefetch/nf4_kernel.py` (Triton) does the dequant in one pass, bitwise equal to the torch path:
+GPU busy fell from 39.7 to 14.6 ms/token, and CPU cost per call from 70 to 25 µs. But in a
+same-process A/B on Qwen NF4, decode speed didn't change (20.3 vs 20.7 tok/s), because the dequant
+GPU time was already hidden behind CPU work. **Decode is CPU-bound**: ~1,860 kernel launches
+(~20 ms) plus Python bookkeeping per token, and the GPU is now ~75% idle. On Granite with all
+experts on the GPU: bf16 17.1, NF4 fused 14.1, NF4 plain 13.0 tok/s, so NF4 is still 18% slower than
+bf16 because of the extra launch and slicing per expert. Next: #4 (fewer launches; CUDA graphs) and
+one dequant launch per layer instead of one per expert. Profiles from separate processes vary by
+~10%; compare in one process (flip `cache.dequant.fused`) for small differences.
 
 ## 15. Planned next steps
 

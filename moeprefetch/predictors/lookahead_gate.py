@@ -18,20 +18,16 @@ class LookaheadGatePredictor(Predictor):
 
     # Defaults favour precision: every wrong guess costs a read (see CLAUDE.md benchmarks).
     # Function: __init__
-    #
     # Params:
     #     extra (int): prefetch top_k + extra experts for the very next layer (more recall,
     #         more reads). Deeper layers always get top_k.
     #     depth (int): how many upcoming MoE layers to predict.
     #     min_prob (float): drop candidates whose depth-discounted score is below this.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Predicts upcoming layers by running their routers on the current residual
     #     (see ModelContext.router_scores).
-    #
     # Usage:
     #     make_predictor("lookahead:depth=2,extra=1,min_prob=0.05")
     #     CLI: --predictor "lookahead:extra=0,depth=2,min_prob=0.05"
@@ -41,20 +37,16 @@ class LookaheadGatePredictor(Predictor):
         self.min_prob = min_prob  # skip candidates the (approximate) router gives less than this
 
     # Function: on_layer
-    #
     # Params:
     #     layer (int): current MoE layer.
     #     routing: unused.
     #     residual (Tensor [tokens, H] | None): residual entering this layer's MoE block.
     #     decoding (bool): predictions are only made while decoding.
-    #
     # Returns:
     #     list[(layer, expert)]: predicted experts for the next `depth` layers, nearest first.
-    #
     # Description:
     #     Uses the last token's residual (the token being decoded) and drops the scores
     #     returned by `scored`.
-    #
     # Usage:
     #     Called by Runtime.run_experts().
     def on_layer(self, layer, routing, residual, decoding):
@@ -63,15 +55,12 @@ class LookaheadGatePredictor(Predictor):
         return [k for k, _ in self.scored(layer, residual[-1])]
 
     # Function: scored
-    #
     # Params:
     #     layer (int): current MoE layer.
     #     r (Tensor [H]): one residual-stream vector.
-    #
     # Returns:
     #     list[((layer, expert), score)]: candidates, nearest layer first, each layer's
     #     experts in descending probability.
-    #
     # Description:
     #     For each upcoming layer d = 1..depth (d = "ahead"):
     #         p^(d)  = softmax(W_router(L+d) @ RMSNorm_(L+d)(r))
@@ -79,7 +68,6 @@ class LookaheadGatePredictor(Predictor):
     #         score  = p^(d)_e / d       (farther layers are less certain)
     #         keep only candidates with p^(d)_e >= min_prob   (the filter uses the raw p)
     #     All depths are scored in one batch with a single device->host sync.
-    #
     # Usage:
     #     keys_and_scores = predictor.scored(layer, residual[-1])
     #     (used by CombinedPredictor-style callers that need the scores)

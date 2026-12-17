@@ -23,18 +23,14 @@ HERE = Path(__file__).parent
 
 
 # Function: teacher_forced_logprobs
-#
 # Params:
 #     engine (Engine): a loaded model.
 #     ids (Tensor [1, n]): the full token sequence (prompt + continuation).
 #     start (int): first position whose next-token distribution is scored (= prompt length - 1).
-#
 # Returns:
 #     Tensor float32 [n - 1 - start, V] on CPU: log p(. | x_<=t) for t = start .. n-2.
-#
 # Description:
 #     One prefill pass over the whole sequence; log_softmax in float32.
-#
 # Usage:
 #     lp = teacher_forced_logprobs(engine, ids, len(prompt_ids) - 1)
 def teacher_forced_logprobs(engine, ids, start: int):
@@ -50,19 +46,15 @@ def teacher_forced_logprobs(engine, ids, start: int):
 
 
 # Function: compare_logprobs
-#
 # Params:
 #     lp_a (Tensor [T, V]): reference log-probabilities.
 #     lp_b (Tensor [T, V]): other store's log-probabilities.
 #     targets (Tensor [T]): the actual next tokens.
-#
 # Returns:
 #     dict: kl (mean KL(A||B)), top1 (agreement fraction), nll_a, nll_b (mean negative
 #         log-likelihood of `targets`), positions (T).
-#
 # Description:
 #     KL_t = sum_v exp(lp_a) * (lp_a - lp_b);  nll = -mean_t lp[t, x_{t+1}].
-#
 # Usage:
 #     stats = compare_logprobs(lp_a, lp_b, ids[0, start + 1:])
 def compare_logprobs(lp_a, lp_b, targets) -> dict:
@@ -75,17 +67,13 @@ def compare_logprobs(lp_a, lp_b, targets) -> dict:
 
 
 # Function: load_engine
-#
 # Params:
 #     store (str): store directory.
 #     args (argparse.Namespace): device, gpu_gb, host_gb.
-#
 # Returns:
 #     Engine: the loaded model (no predictor; quality doesn't depend on it).
-#
 # Description:
 #     Prints what was loaded.
-#
 # Usage:
 #     engine = load_engine("D:/store/qwen15moe", args)
 def load_engine(store: str, args):
@@ -100,16 +88,12 @@ def load_engine(store: str, args):
 
 
 # Function: unload
-#
 # Params:
 #     engine (Engine): the model to free.
-#
 # Returns:
 #     None
-#
 # Description:
 #     Closes the engine and frees device and pinned host memory before the next load.
-#
 # Usage:
 #     unload(engine)
 def unload(engine) -> None:
@@ -121,19 +105,15 @@ def unload(engine) -> None:
 
 
 # Function: run
-#
 # Params:
 #     args (argparse.Namespace): parsed options (store, store_b, prompts, limit,
 #         gen_tokens, device, gpu_gb, host_gb).
-#
 # Returns:
 #     dict: {"prompts": [per-prompt stats], "summary": token-weighted means + perplexities}.
-#
 # Description:
 #     Phase A: generate each continuation with store A and score it. Phase B: unload A,
 #     load B, score the same sequences. Means are weighted by positions:
 #         KL = sum_p T_p * KL_p / sum_p T_p,  ppl = exp(weighted mean nll)
-#
 # Usage:
 #     result = run(parser.parse_args([...]))
 def run(args) -> dict:
@@ -172,16 +152,12 @@ def run(args) -> dict:
 
 
 # Function: main
-#
 # Params:
 #     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
-#
 # Returns:
 #     dict: the result of run().
-#
 # Description:
 #     Parses options, runs the comparison, optionally writes JSON (--out).
-#
 # Usage:
 #     python main.py quality --store A --store-b B [--limit 4] [--gen-tokens 64] [--out q.json]
 def main(argv=None) -> dict:

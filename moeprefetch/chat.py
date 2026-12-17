@@ -56,16 +56,12 @@ class _Colors:
     """ANSI colors, switched off when output isn't a terminal."""
 
     # Function: __init__
-    #
     # Params:
     #     enabled (bool): use colors.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     On Windows, os.system("") switches the console into ANSI mode.
-    #
     # Usage:
     #     C = _Colors(sys.stdout.isatty()); print(C.dim("..."))
     def __init__(self, enabled: bool):
@@ -74,97 +70,73 @@ class _Colors:
             os.system("")
 
     # Function: _wrap
-    #
     # Params:
     #     code (str): ANSI color code.
     #     text (str): text to color.
-    #
     # Returns:
     #     str: colored text (or the text unchanged when colors are off).
-    #
     # Description:
     #     Shared helper for the color methods below.
-    #
     # Usage:
     #     internal
     def _wrap(self, code: str, text: str) -> str:
         return f"\033[{code}m{text}\033[0m" if self.enabled else text
 
     # Function: dim
-    #
     # Params:
     #     text (str): text to style.
-    #
     # Returns:
     #     str: dimmed text.
-    #
     # Description:
     #     Used for status lines and statistics.
-    #
     # Usage:
     #     print(C.dim("(new conversation)"))
     def dim(self, text: str) -> str:
         return self._wrap("2", text)
 
     # Function: cyan
-    #
     # Params:
     #     text (str): text to color.
-    #
     # Returns:
     #     str: cyan text.
-    #
     # Description:
     #     Used for the user prompt.
-    #
     # Usage:
     #     C.cyan("you")
     def cyan(self, text: str) -> str:
         return self._wrap("36", text)
 
     # Function: green
-    #
     # Params:
     #     text (str): text to color.
-    #
     # Returns:
     #     str: green text.
-    #
     # Description:
     #     Used for the assistant label.
-    #
     # Usage:
     #     C.green("assistant")
     def green(self, text: str) -> str:
         return self._wrap("32", text)
 
     # Function: yellow
-    #
     # Params:
     #     text (str): text to color.
-    #
     # Returns:
     #     str: yellow text.
-    #
     # Description:
     #     Used for warnings and notices.
-    #
     # Usage:
     #     C.yellow("interrupted")
     def yellow(self, text: str) -> str:
         return self._wrap("33", text)
 
     # Function: bold
-    #
     # Params:
     #     text (str): text to style.
-    #
     # Returns:
     #     str: bold text.
-    #
     # Description:
     #     Used for headings.
-    #
     # Usage:
     #     C.bold("Models found")
     def bold(self, text: str) -> str:
@@ -174,16 +146,12 @@ class _Colors:
 # ---- finding models ---------------------------------------------------------------------------
 
 # Function: _read_json
-#
 # Params:
 #     path (Path): a JSON file.
-#
 # Returns:
 #     dict: its contents, or {} if it can't be read.
-#
 # Description:
 #     Tolerant JSON loader for scanning arbitrary folders.
-#
 # Usage:
 #     cfg = _read_json(d / "config.json")
 def _read_json(path: Path) -> dict:
@@ -194,16 +162,12 @@ def _read_json(path: Path) -> dict:
 
 
 # Function: _expert_info
-#
 # Params:
 #     cfg (dict): a Hugging Face config.json.
-#
 # Returns:
 #     (int | None, int | None): (experts per layer, experts per token), None if not MoE.
-#
 # Description:
 #     Looks at the top level and at a nested text_config (multimodal models).
-#
 # Usage:
 #     n_exp, top_k = _expert_info(cfg)
 def _expert_info(cfg: dict) -> tuple[int | None, int | None]:
@@ -215,17 +179,13 @@ def _expert_info(cfg: dict) -> tuple[int | None, int | None]:
 
 
 # Function: _dir_size_gb
-#
 # Params:
 #     d (Path): a directory.
 #     pattern (str): glob for the files to count.
-#
 # Returns:
 #     float: total size of the matching files in GiB.
-#
 # Description:
 #     Used to show model sizes and check free space before converting.
-#
 # Usage:
 #     _dir_size_gb(path, "*.safetensors")
 def _dir_size_gb(d: Path, pattern: str) -> float:
@@ -239,21 +199,17 @@ def _dir_size_gb(d: Path, pattern: str) -> float:
 
 
 # Function: classify
-#
 # Params:
 #     d (Path): a directory.
 #     names (set[str]): the names of the files in it.
-#
 # Returns:
 #     Found | None: what kind of model the directory holds, or None if it isn't an MoE model.
-#
 # Description:
 #     store       = index.json + experts.bin + config.json (made by `convert`, ready to chat;
 #                   `quant` is read from index.json)
 #     checkpoint  = config.json + *.safetensors of a supported MoE architecture
 #     unsupported = an MoE checkpoint whose architecture has no adapter yet
 #     Dense models (no experts in config.json) are ignored.
-#
 # Usage:
 #     f = classify(path, {e.name for e in os.scandir(path)})
 def classify(d: Path, names: set[str]) -> Found | None:
@@ -278,19 +234,15 @@ def classify(d: Path, names: set[str]) -> Found | None:
 
 
 # Function: _walk
-#
 # Params:
 #     root (Path): directory to search.
 #     depth (int): how many levels below root to look (0 = only root itself).
 #     out (list[Found]): results are appended here.
-#
 # Returns:
 #     None
-#
 # Description:
 #     Depth-limited directory walk. Stops descending into a directory once it is a model,
 #     and skips system folders, hidden folders and folders it can't read.
-#
 # Usage:
 #     _walk(Path("D:/"), 3, found)
 def _walk(root: Path, depth: int, out: list[Found]) -> None:
@@ -314,17 +266,13 @@ def _walk(root: Path, depth: int, out: list[Found]) -> None:
 
 
 # Function: default_roots
-#
 # Params:
 #     none
-#
 # Returns:
 #     list[(Path, int)]: (directory, search depth) pairs.
-#
 # Description:
 #     Every drive root on Windows (depth 3, e.g. D:\models\qwen\...), your home folder elsewhere,
 #     the Hugging Face hub cache (depth 4: models--*/snapshots/<hash>), and this repo's store/.
-#
 # Usage:
 #     find_models(default_roots())
 def default_roots() -> list[tuple[Path, int]]:
@@ -341,16 +289,12 @@ def default_roots() -> list[tuple[Path, int]]:
 
 
 # Function: _key
-#
 # Params:
 #     path (Path | str): a path.
-#
 # Returns:
 #     str: a normalized absolute path for comparisons (case-insensitive on Windows).
-#
 # Description:
 #     Lets the same folder reached two ways compare equal.
-#
 # Usage:
 #     _key(a) == _key(b)
 def _key(path) -> str:
@@ -358,20 +302,16 @@ def _key(path) -> str:
 
 
 # Function: link_stores
-#
 # Params:
 #     models (list[Found]): search results (modified in place).
-#
 # Returns:
 #     list[Found]: the models without checkpoints that already have a store.
-#
 # Description:
 #     A checkpoint belongs to a store when the store's source.json points at it, or (for
 #     stores made before source.json existed) when both have an identical config.json.
 #     Such checkpoints are dropped from the list and remembered as the store's `source`,
 #     so they aren't converted twice and their original name can guide chat vs raw mode.
 #     One checkpoint can own several stores (e.g. a bf16 and an nf4 one); all get linked.
-#
 # Usage:
 #     models = link_stores(models)
 def link_stores(models: list[Found]) -> list[Found]:
@@ -392,17 +332,13 @@ def link_stores(models: list[Found]) -> list[Found]:
 
 
 # Function: find_models
-#
 # Params:
 #     roots (list[(Path, int)]): (directory, depth) pairs to search.
-#
 # Returns:
 #     list[Found]: unique models, ready stores first, then checkpoints, then unsupported.
-#
 # Description:
 #     Runs _walk on every root, removes duplicates (the same folder reached twice), and
 #     folds already-converted checkpoints into their stores (link_stores).
-#
 # Usage:
 #     models = find_models([(Path("D:/"), 3)])
 def find_models(roots: list[tuple[Path, int]]) -> list[Found]:
@@ -421,17 +357,13 @@ def find_models(roots: list[tuple[Path, int]]) -> list[Found]:
 
 
 # Function: display_name
-#
 # Params:
 #     path (Path | str): a model folder.
-#
 # Returns:
 #     str: a short name; Hugging Face cache folders (models--org--name/snapshots/<hash>)
 #     become "org/name (HF cache)".
-#
 # Description:
 #     Keeps the model table readable.
-#
 # Usage:
 #     display_name(found.path)
 def display_name(path) -> str:
@@ -445,17 +377,13 @@ def display_name(path) -> str:
 # ---- picking and preparing a model ----------------------------------------------------------
 
 # Function: print_models
-#
 # Params:
 #     models (list[Found]): search results.
 #     C (_Colors): output styling.
-#
 # Returns:
 #     None
-#
 # Description:
 #     Prints a numbered table; unsupported models are listed without a number.
-#
 # Usage:
 #     print_models(models, C)
 def print_models(models: list[Found], C: _Colors) -> None:
@@ -475,17 +403,13 @@ def print_models(models: list[Found], C: _Colors) -> None:
 
 
 # Function: choose_model
-#
 # Params:
 #     models (list[Found]): search results.
 #     C (_Colors): output styling.
-#
 # Returns:
 #     Found | None: the chosen model, or None if there is nothing usable / the user quits.
-#
 # Description:
 #     Asks for a number (Enter = 1). Exits early when nothing usable was found.
-#
 # Usage:
 #     chosen = choose_model(models, C)
 def choose_model(models: list[Found], C: _Colors) -> Found | None:
@@ -512,22 +436,18 @@ def choose_model(models: list[Found], C: _Colors) -> Found | None:
 
 
 # Function: ensure_store
-#
 # Params:
 #     found (Found): the chosen model.
 #     C (_Colors): output styling.
 #     store_root (Path | None): where to put a converted store (None = D:/store if D: exists,
 #         else this repo's store/).
 #     assume_yes (bool): convert without asking.
-#
 # Returns:
 #     Path | None: a ready store directory, or None if the user declined.
-#
 # Description:
 #     Stores are returned as-is. A checkpoint is converted once (after checking free space,
 #     about 1.05 x the checkpoint size) into <store_root>/<checkpoint folder name>; if that
 #     store already exists it's reused.
-#
 # Usage:
 #     store = ensure_store(chosen, C)
 def ensure_store(found: Found, C: _Colors, store_root: Path | None = None,
@@ -560,18 +480,14 @@ def ensure_store(found: Found, C: _Colors, store_root: Path | None = None,
 
 
 # Function: auto_host_gb
-#
 # Params:
 #     store (Path): the store directory.
-#
 # Returns:
 #     float | None: RAM to use for the expert host tier, or None to use the library default.
-#
 # Description:
 #     host_gb = min(total expert size, max(0, 0.6 * available_RAM_GB - 4))
 #     i.e. at most 60% of the RAM that is free right now, keeping 4 GB spare. The more
 #     experts sit in RAM, the fewer slow disk reads (about 2x faster when all fit).
-#
 # Usage:
 #     Engine(store, host_expert_gb=auto_host_gb(store))
 def auto_host_gb(store: Path) -> float | None:
@@ -581,20 +497,16 @@ def auto_host_gb(store: Path) -> float | None:
 
 
 # Function: guess_mode
-#
 # Params:
 #     names (list[str]): names that may reveal the model variant: the store folder and the
 #         checkpoint it came from (e.g. "granite-3.1-1b-a400m-instruct").
 #     tokenizer: the model's tokenizer.
-#
 # Returns:
 #     str: "chat" (use the chat template) or "raw" (plain User/Assistant transcript).
-#
 # Description:
 #     "chat" only when the tokenizer has a chat template AND a name looks like a
 #     chat/instruct model (chat, instruct, -it, sft, dpo, rlhf). Base models often ship a
 #     chat template too, but don't follow it.
-#
 # Usage:
 #     mode = guess_mode([store.name, found.source or ""], engine.tokenizer)
 def guess_mode(names: list[str], tokenizer) -> str:
@@ -608,19 +520,15 @@ class _Stream:
     """Turns generated token ids into printed text, handling stop strings and partial characters."""
 
     # Function: __init__
-    #
     # Params:
     #     tokenizer: decodes token ids.
     #     emit (callable(str)): prints a piece of text.
     #     stop_ids (set[int]): token ids that end the reply (not printed).
     #     stop_strings (tuple[str]): strings that end the reply (not printed), e.g. "\nUser:".
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Keeps the reply so far; prints only text that can no longer turn into a stop string.
-    #
     # Usage:
     #     s = _Stream(tok, print_piece, stop_ids, RAW_STOPS); engine.generate_ids(..., on_token=s.push)
     def __init__(self, tokenizer, emit, stop_ids: set[int], stop_strings: tuple[str, ...]):
@@ -632,19 +540,15 @@ class _Stream:
         self.stopped = False
 
     # Function: push
-    #
     # Params:
     #     tok (int): the newly generated token id.
-    #
     # Returns:
     #     bool: True when the reply is finished (stop token or stop string).
-    #
     # Description:
     #     Re-decodes the whole reply (so multi-token characters come out right), cuts it at the
     #     first stop string, and prints everything except:
     #       * a tail that could still be the start of a stop string, e.g. "\nUs";
     #       * a trailing "\ufffd" (half of a character split across tokens).
-    #
     # Usage:
     #     passed as on_token
     def push(self, tok: int) -> bool:
@@ -672,33 +576,25 @@ class _Stream:
         return self.stopped
 
     # Function: flush
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Prints whatever is still held back (when the reply ends without a stop string).
-    #
     # Usage:
     #     stream.flush()   # after generation
     def flush(self) -> None:
         self._emit_to(len(self.text))
 
     # Function: _emit_to
-    #
     # Params:
     #     end (int): print the reply text up to this index.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Prints only the part not printed yet. Trailing whitespace is held back until more
     #     text follows, so a reply never ends with stray blank lines.
-    #
     # Usage:
     #     internal
     def _emit_to(self, end: int) -> None:
@@ -712,21 +608,17 @@ class ChatSession:
     """A multi-turn conversation on top of one loaded Engine."""
 
     # Function: __init__
-    #
     # Params:
     #     engine (Engine): the loaded model.
     #     mode (str): "chat" (chat template) or "raw" (User/Assistant transcript).
     #     max_new_tokens (int): reply length limit.
     #     temperature (float): 0 = greedy; > 0 samples from softmax(logits / T).
     #     system (str | None): system prompt (chat mode only).
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Collects every token id that should end a reply: the model's eos ids (config and
     #     generation_config.json) and common end-of-turn tokens such as <|im_end|>.
-    #
     # Usage:
     #     session = ChatSession(engine, "raw"); reply = session.send("hi", print_piece)
     def __init__(self, engine, mode: str = "raw", max_new_tokens: int = 512,
@@ -744,17 +636,13 @@ class ChatSession:
         self.max_context = getattr(engine.config, "max_position_embeddings", None) or 4096
 
     # Function: _stop_ids
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     set[int]: token ids that end a reply.
-    #
     # Description:
     #     eos ids from config.json, generation_config.json and the tokenizer, plus END_TOKENS
     #     that exist in this tokenizer's vocabulary.
-    #
     # Usage:
     #     internal
     def _stop_ids(self) -> set[int]:
@@ -769,18 +657,14 @@ class ChatSession:
         return ids
 
     # Function: build_ids
-    #
     # Params:
     #     none (uses self.history, which already ends with the new user message)
-    #
     # Returns:
     #     Tensor [1, n]: prompt token ids on the model's device.
-    #
     # Description:
     #     chat mode: tokenizer.apply_chat_template(history, add_generation_prompt=True)
     #     raw mode:  RAW_HEADER + "User: ...\nAssistant: ...\n" ... + "Assistant:"
     #     Drops the oldest turns while  n + max_new_tokens > max_position_embeddings.
-    #
     # Usage:
     #     ids = session.build_ids()
     def build_ids(self) -> torch.Tensor:
@@ -798,21 +682,17 @@ class ChatSession:
             self.history = self.history[2:]  # forget the oldest user/assistant pair
 
     # Function: send
-    #
     # Params:
     #     text (str): the user's message.
     #     emit (callable(str)): prints reply text as it arrives.
-    #
     # Returns:
     #     str: the assistant's full reply (also stored in the history).
-    #
     # Description:
     #     Builds the prompt from the whole conversation, generates with streaming, and stops at
     #     an end token, a stop string, max_new_tokens, or Ctrl+C (the partial reply is kept).
     #     Each turn re-reads the whole conversation (prefill); the KV cache isn't reused
     #     across turns. Fills self.last_stats with this turn's numbers:
     #         tok_s = new tokens / decode seconds,  hit_rate = device hits / expert lookups
-    #
     # Usage:
     #     reply = session.send("What is a mixture of experts?", lambda s: print(s, end=""))
     def send(self, text: str, emit) -> str:
@@ -835,7 +715,7 @@ class ChatSession:
             old = None
         try:
             self.engine.generate_ids(ids, self.max_new_tokens, self.temperature,
-                                     stop_at_eos=False, on_token=on_token)
+                                     stop_at_eos=False, on_token=on_token, user_text=text)
         finally:
             if old is not None:
                 signal.signal(signal.SIGINT, old)
@@ -849,20 +729,18 @@ class ChatSession:
         return reply
 
     # Function: clear
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Forgets the conversation (the model and its expert cache stay loaded).
-    #
+    #     Also starts a new predictor session (Engine.reset_session).
     # Usage:
     #     session.clear()
     def clear(self) -> None:
         self.history.clear()
+        self.engine.reset_session()  # predictors forget state kept across turns
 
 
 HELP = """commands:
@@ -878,16 +756,12 @@ Ctrl+C stops a reply early. End a line with \\ to continue typing on the next li
 
 
 # Function: read_message
-#
 # Params:
 #     prompt (str): the input prompt to show.
-#
 # Returns:
 #     str: one message; lines ending in "\" are joined with the next line.
-#
 # Description:
 #     Reads user input. Raises EOFError / KeyboardInterrupt like input().
-#
 # Usage:
 #     text = read_message("you > ")
 def read_message(prompt: str) -> str:
@@ -901,18 +775,14 @@ def read_message(prompt: str) -> str:
 
 
 # Function: handle_command
-#
 # Params:
 #     cmd (str): a line starting with "/".
 #     session (ChatSession): the conversation.
 #     C (_Colors): output styling.
-#
 # Returns:
 #     bool: False when the user wants to quit, True otherwise.
-#
 # Description:
 #     Runs one slash command (see HELP).
-#
 # Usage:
 #     if not handle_command(text, session, C): break
 def handle_command(cmd: str, session: ChatSession, C: _Colors) -> bool:
@@ -954,18 +824,14 @@ def handle_command(cmd: str, session: ChatSession, C: _Colors) -> bool:
 
 
 # Function: repl
-#
 # Params:
 #     session (ChatSession): the conversation to drive.
 #     C (_Colors): output styling.
-#
 # Returns:
 #     None
-#
 # Description:
 #     The read-eval-print loop: read a message, stream the reply, print a one-line summary
 #     (tokens, tok/s, expert hit rate), repeat until /exit or end of input.
-#
 # Usage:
 #     repl(ChatSession(engine, mode), C)
 def repl(session: ChatSession, C: _Colors) -> None:
@@ -990,21 +856,17 @@ def repl(session: ChatSession, C: _Colors) -> None:
 
 
 # Function: select_model
-#
 # Params:
 #     args (argparse.Namespace): needs store, root, depth, list, yes.
 #     C (_Colors): output styling.
-#
 # Returns:
 #     (Found, Path) | None: the chosen model and its ready store directory, or None when the
 #     user quits, nothing usable was found, or --list only listed the models.
-#
 # Description:
 #     --store: uses that folder (and looks up which checkpoint it came from, for the
 #     chat/raw guess). Otherwise searches the drives (or --root folders), shows the list and
 #     asks. A checkpoint is converted once (ensure_store). Exits with an error for a folder
 #     that isn't a supported MoE model.
-#
 # Usage:
 #     picked = select_model(args, C)   # shared by chat.py and abtest.py
 def select_model(args, C: _Colors) -> tuple[Found, Path] | None:
@@ -1033,17 +895,13 @@ def select_model(args, C: _Colors) -> tuple[Found, Path] | None:
 
 
 # Function: main
-#
 # Params:
 #     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
-#
 # Returns:
 #     None
-#
 # Description:
 #     Finds MoE models (or uses --store), converts a checkpoint if needed, loads the model
 #     once with RAM/VRAM budgets sized to this machine, then runs the chat loop.
-#
 # Usage:
 #     python chat.py
 #     python chat.py --store D:/store/qwen15moe --predictor combined --temperature 0.5

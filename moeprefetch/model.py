@@ -24,18 +24,14 @@ HOST_FALLBACK_GB = 8.0  # host tier when free RAM can't be measured (no psutil)
 
 
 # Function: auto_host_gb
-#
 # Params:
 #     total_gb (float): size of all experts in GiB.
-#
 # Returns:
 #     float | None: RAM to use for the expert host tier, or None if psutil isn't installed.
-#
 # Description:
 #     host_gb = min(total_gb, max(0, 0.6 * available_RAM_GB - 4))
 #     i.e. at most 60% of the RAM that is free right now, keeping 4 GB spare. The more
 #     experts sit in RAM, the fewer slow disk reads.
-#
 # Usage:
 #     host_gb = auto_host_gb(store.layout.total_bytes / 2**30)
 def auto_host_gb(total_gb: float) -> float | None:
@@ -49,15 +45,12 @@ def auto_host_gb(total_gb: float) -> float | None:
 
 
 # Function: default_budgets
-#
 # Params:
 #     device (torch.device): the compute device.
 #     store (ExpertStore): the expert store (gives the expert and resident sizes).
 #     kv_gpu_gb (float | None): VRAM budget of a StreamingKVCache, if one is used.
-#
 # Returns:
 #     (float, float): (device GB, host GB) for expert caching when the user doesn't specify.
-#
 # Description:
 #     Called before the resident weights are loaded, so free VRAM still includes them.
 #     CUDA/ROCm:
@@ -65,7 +58,6 @@ def auto_host_gb(total_gb: float) -> float | None:
 #         host   = auto_host_gb(total)   (HOST_FALLBACK_GB without psutil)
 #     MPS/CPU (memory shared with the host): device = 4 GB, host = 1 GB.
 #     Both are capped at the total expert size.
-#
 # Usage:
 #     dev_gb, host_gb = default_budgets(device, store)
 def default_budgets(device: torch.device, store: ExpertStore,
@@ -83,7 +75,6 @@ def default_budgets(device: torch.device, store: ExpertStore,
 
 
 # Function: load_offloaded_model
-#
 # Params:
 #     store_dir (str | Path): a store made by `convert`.
 #     device (torch.device | str | None): "auto"/None, "cuda", "mps", "cpu", ...
@@ -95,11 +86,9 @@ def default_budgets(device: torch.device, store: ExpertStore,
 #     workers (int): disk reader threads.
 #     bypass_page_cache (bool): skip the OS file cache (benchmarks).
 #     kv_gpu_gb (float | None): VRAM of a StreamingKVCache; taken off the default device budget.
-#
 # Returns:
 #     (model, runtime, config): the HF causal LM (experts offloaded), the shared Runtime
 #     (holds the cache and predictor), and the HF config.
-#
 # Description:
 #     1. Builds the HF model on the meta device (no memory) and replaces each MoE block
 #        with an OffloadedMoEBlock.
@@ -108,7 +97,6 @@ def default_budgets(device: torch.device, store: ExpertStore,
 #     3. Rebuilds RoPE buffers (not stored in the checkpoint).
 #     4. Gives the predictor each layer's router and norm, and hooks post_attention_layernorm
 #        to capture the residual stream for lookahead.
-#
 # Usage:
 #     model, runtime, config = load_offloaded_model("store/granite", predictor="combined",
 #                                                   gpu_expert_gb=3)
@@ -188,34 +176,26 @@ def load_offloaded_model(
 
 
 # Function: _residual_hook
-#
 # Params:
 #     runtime (Runtime): where to store the captured residual.
 #     layer (int): the MoE layer this hook belongs to.
-#
 # Returns:
 #     callable: a forward pre-hook for that layer's post_attention_layernorm.
-#
 # Description:
 #     The input to post_attention_layernorm is the residual stream entering the MoE block.
 #     The hook stores it, flattened to [tokens, H], in runtime.residuals[layer] for the
 #     lookahead predictors.
-#
 # Usage:
 #     norm.register_forward_pre_hook(_residual_hook(runtime, i))
 def _residual_hook(runtime: Runtime, layer: int):
     # Function: hook
-    #
     # Params:
     #     module: the norm module (unused).
     #     args (tuple): the norm's positional inputs; args[0] is the residual [..., H].
-    #
     # Returns:
     #     None (inputs are left unchanged).
-    #
     # Description:
     #     Saves the residual as [tokens, H].
-    #
     # Usage:
     #     called by PyTorch before the norm runs.
     def hook(module, args):

@@ -17,17 +17,13 @@ GRAFANA = ROOT / "grafana"
 
 
 # Function: fake_run
-#
 # Params:
 #     tok_s (dict): variant name -> decode tok/s for every prompt.
-#
 # Returns:
 #     (dict, list[dict], list[dict]): meta, summary rows, per-prompt rows shaped like the suite's:
 #         "base" (predictor none) and "pred" (combined) on the same store, plus an hf variant.
-#
 # Description:
 #     Suite-shaped results without running a model.
-#
 # Usage:
 #     meta, summary, rows = fake_run({"base": 10, "pred": 12, "hf": 1})
 def fake_run(tok_s):
@@ -48,16 +44,12 @@ def fake_run(tok_s):
 
 
 # Function: dump
-#
 # Params:
 #     path (Path): a dashboard database.
-#
 # Returns:
 #     dict: table -> sorted list of row tuples.
-#
 # Description:
 #     Whole-database snapshot for equality checks.
-#
 # Usage:
 #     assert dump(a) == dump(b)
 def dump(path):
@@ -136,17 +128,13 @@ def test_cli_import(tmp_path):
 # ---- the Grafana dashboard ------------------------------------------------------------------------
 
 # Function: grafana_sql
-#
 # Params:
 #     sql (str): a query from the dashboard JSON.
 #     variants (list[str]): what the multi-value $variant expands to.
-#
 # Returns:
 #     str: the query with the dashboard variables replaced the way Grafana does.
-#
 # Description:
 #     $run -> the run id, ${variant:sqlstring} -> 'a','b', $category -> the "All" value.
-#
 # Usage:
 #     con.execute(grafana_sql(panel_sql, ["base", "pred"]))
 def grafana_sql(sql, variants, category="__all"):

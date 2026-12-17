@@ -8,6 +8,7 @@
   python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4
   python main.py dashboard import      # suite results -> SQLite for Grafana (grafana/)
   python main.py profile --store D:/store/qwen15moe-nf4   # torch.profiler over decode steps
+  python main.py convo --store D:/store/qwen15moe --host-expert-gb 12   # multi-turn chats per predictor
 """
 
 from __future__ import annotations
@@ -18,17 +19,13 @@ import sys
 
 
 # Function: cmd_convert
-#
 # Params:
 #     args (argparse.Namespace): parsed `convert` options (source, out, dtype, quant, group_size).
-#
 # Returns:
 #     None
-#
 # Description:
 #     Packs a Hugging Face checkpoint into an expert store (see moeprefetch.convert.convert),
 #     optionally with NF4-quantized experts.
-#
 # Usage:
 #     python main.py convert <hf-repo-or-dir> --out store/<name> [--dtype bfloat16] [--quant nf4]
 def cmd_convert(args) -> None:
@@ -39,17 +36,13 @@ def cmd_convert(args) -> None:
 
 
 # Function: cmd_generate
-#
 # Params:
 #     args (argparse.Namespace): parsed `generate` options.
-#
 # Returns:
 #     None
-#
 # Description:
 #     Loads the store, prints the device and slot counts to stderr, streams the generated
 #     text to stdout, and with --stats prints the metrics as JSON to stderr.
-#
 # Usage:
 #     python main.py generate --store store/granite --predictor combined --gpu-expert-gb 3 \
 #         --stats -p "Write a quicksort in Python"
@@ -73,19 +66,15 @@ def cmd_generate(args) -> None:
 
 
 # Function: main
-#
 # Params:
 #     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
-#
 # Returns:
 #     None
-#
 # Description:
 #     Dispatches to the `convert`, `generate`, `bench`, `chat`, `compare`, `quality`, `suite`
 #     or `dashboard` subcommand. The last six are handed to bench.run_bench.main /
 #     moeprefetch.chat.main / moeprefetch.compare.main / bench.quant_quality.main /
 #     bench.suite.main / bench.db.main, which have their own parsers.
-#
 # Usage:
 #     python main.py <convert|generate|bench|chat|compare|quality|suite|dashboard> --help
 #     main(["generate", "--store", "store/granite", "-p", "hi"])   # from Python
@@ -126,6 +115,7 @@ def main(argv=None) -> None:
     sub.add_parser("compare", help="chat with one variant, replay the prompts on the other, compare")
     sub.add_parser("quality", help="compare two stores' outputs (e.g. bf16 vs nf4): KL, top-1, perplexity")
     sub.add_parser("dashboard", help="dashboard import: load suite results into SQLite for the Grafana dashboard")
+    sub.add_parser("convo", help="replay scripted multi-turn conversations per predictor (focused vs topic-switching users)")
     sub.add_parser("profile", help="torch.profiler over a few decode steps: where the time per token goes")
     sub.add_parser("suite", help="run a prompt set through every variant (bf16, nf4, KV streaming, plain transformers); speed + quality CSVs")
 
@@ -158,6 +148,10 @@ def main(argv=None) -> None:
         from bench.profile_decode import main as profile_main
 
         return profile_main(argv[1:])
+    if argv[:1] == ["convo"]:  # and convo
+        from bench.conversations import main as convo_main
+
+        return convo_main(argv[1:])
     args = p.parse_args(argv)
     args.fn(args)
 

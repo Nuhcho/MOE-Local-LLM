@@ -33,17 +33,13 @@ class KVLayer(DynamicLayer):
     """One decoder layer's view of a StreamingKVCache (HF's attention calls update on it)."""
 
     # Function: __init__
-    #
     # Params:
     #     owner (StreamingKVCache): the cache that holds the buffers.
     #     idx (int): this layer's index.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Tracks only the number of cached tokens; all storage lives in the owner.
-    #
     # Usage:
     #     created by StreamingKVCache
     def __init__(self, owner: "StreamingKVCache", idx: int):
@@ -52,16 +48,12 @@ class KVLayer(DynamicLayer):
         self.length = 0
 
     # Function: lazy_initialization
-    #
     # Params:
     #     key_states, value_states (Tensor [B, Hkv, t, D]): the first tokens written.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Records dtype/device like DynamicLayer, without allocating (the owner allocates).
-    #
     # Usage:
     #     called by update
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
@@ -69,16 +61,12 @@ class KVLayer(DynamicLayer):
         self.is_initialized = True
 
     # Function: update
-    #
     # Params:
     #     key_states, value_states (Tensor [B, Hkv, t, D]): this step's new keys and values.
-    #
     # Returns:
     #     (keys, values) (Tensor [B, Hkv, n + t, D]): everything cached for this layer.
-    #
     # Description:
     #     Delegates to StreamingKVCache.update_layer.
-    #
     # Usage:
     #     called by HF attention through Cache.update
     def update(self, key_states, value_states, *args, **kwargs):
@@ -87,32 +75,24 @@ class KVLayer(DynamicLayer):
         return self.owner.update_layer(self.idx, key_states, value_states)
 
     # Function: get_seq_length
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     int: tokens cached so far for this layer (n).
-    #
     # Description:
     #     Used by HF for cache positions and the attention mask (kv_length = n + query_length).
-    #
     # Usage:
     #     cache.get_seq_length()
     def get_seq_length(self) -> int:
         return self.length
 
     # Function: reset
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Forgets the cached tokens (buffers stay allocated in the owner).
-    #
     # Usage:
     #     cache.reset()
     def reset(self) -> None:
@@ -120,16 +100,12 @@ class KVLayer(DynamicLayer):
         self.is_initialized = False
 
     # Function: crop
-    #
     # Params:
     #     tokens_to_remove (int): unused.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Not supported (no beam search / assisted decoding here).
-    #
     # Usage:
     #     -
     def crop(self, tokens_to_remove: int) -> None:
@@ -137,20 +113,16 @@ class KVLayer(DynamicLayer):
 
 
 # Function: plan_gpu_layers
-#
 # Params:
 #     num_layers (int): L.
 #     per_layer (int): bytes of one layer's K+V at the current capacity: 2·B·Hkv·cap·D·s.
 #     budget (float): device bytes allowed for KV (math.inf = no limit).
-#
 # Returns:
 #     int: n_gpu, how many leading layers stay on the device.
-#
 # Description:
 #     Everything fits:  L · per_layer <= budget  ->  n_gpu = L.
 #     Otherwise two staging buffers (2 · per_layer) are reserved for streaming and
 #         n_gpu = clamp(floor((budget - 2 · per_layer) / per_layer), 0, L).
-#
 # Usage:
 #     n_gpu = plan_gpu_layers(24, per_layer, 0.5 * 2**30)
 def plan_gpu_layers(num_layers: int, per_layer: int, budget: float) -> int:
@@ -163,20 +135,16 @@ class StreamingKVCache(Cache):
     """KV cache with a device budget; layers past the budget live in pinned RAM and are streamed."""
 
     # Function: __init__
-    #
     # Params:
     #     num_layers (int): decoder layers (config.num_hidden_layers).
     #     device (torch.device): compute device.
     #     budget_gb (float | None): device memory for KV in GiB (None = unlimited).
     #     chunk (int): capacity grows in multiples of this many tokens.
     #     metrics (Metrics | None): where to count KV traffic.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Nothing is allocated until the first update (shapes come from the model).
-    #
     # Usage:
     #     kv = StreamingKVCache(config.num_hidden_layers, device, budget_gb=0.5)
     #     model(input_ids=ids, past_key_values=kv, use_cache=True)
@@ -199,16 +167,12 @@ class StreamingKVCache(Cache):
         self.staged = [None, None]  # which layer each staging buffer currently holds in full
 
     # Function: _alloc
-    #
     # Params:
     #     host (bool): pinned host memory (True) or device memory (False).
-    #
     # Returns:
     #     (K, V) Tensors [B, Hkv, cap, D].
-    #
     # Description:
     #     Allocates one layer's K/V buffers at the current capacity.
-    #
     # Usage:
     #     self.dev[l] = self._alloc(host=False)
     def _alloc(self, host: bool):
@@ -220,16 +184,12 @@ class StreamingKVCache(Cache):
         return mk(), mk()
 
     # Function: per_layer_bytes
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     int: bytes of one layer's K+V buffers = 2 · B · Hkv · cap · D · s.
-    #
     # Description:
     #     The unit the budget is measured in.
-    #
     # Usage:
     #     kv.per_layer_bytes()
     def per_layer_bytes(self) -> int:
@@ -239,19 +199,15 @@ class StreamingKVCache(Cache):
         return 2 * B * H * self.cap * D * torch.empty((), dtype=dtype).element_size()
 
     # Function: _grow
-    #
     # Params:
     #     need (int): tokens the buffers must hold after this step.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     cap = ceil(need / chunk) · chunk. Recomputes n_gpu = min(old n_gpu, plan_gpu_layers(...))
     #     for the new cap, moves newly spilled layers device -> host, and reallocates every
     #     buffer at the new cap, keeping the first `length` tokens. Waits for all pending
     #     copies first; growth happens once per `chunk` tokens.
-    #
     # Usage:
     #     internal; from begin_step
     def _grow(self, need: int) -> None:
@@ -283,19 +239,15 @@ class StreamingKVCache(Cache):
             self.streams.synchronize()  # host copies above were plain; make them visible
 
     # Function: begin_step
-    #
     # Params:
     #     t (int): tokens in this forward step.
     #     k (Tensor [B, Hkv, t, D]): layer 0's new keys (gives shapes on the first step).
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Called when layer 0 updates. Grows the buffers if n + t > cap, counts the step in
     #     the metrics, and starts streaming the first spilled layer so it is ready by the time
     #     its attention runs.
-    #
     # Usage:
     #     internal; from update_layer(0, ...)
     def begin_step(self, t: int, k: torch.Tensor) -> None:
@@ -312,35 +264,27 @@ class StreamingKVCache(Cache):
             self._prefetch(self.n_gpu)
 
     # Function: _slot
-    #
     # Params:
     #     layer (int): a spilled layer.
-    #
     # Returns:
     #     int: its staging buffer, (layer - n_gpu) mod 2.
-    #
     # Description:
     #     Consecutive spilled layers alternate between the two staging buffers.
-    #
     # Usage:
     #     internal
     def _slot(self, layer: int) -> int:
         return (layer - self.n_gpu) % 2
 
     # Function: _prefetch
-    #
     # Params:
     #     layer (int): a spilled layer.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Copies host[layer][..., :n, :] into its staging buffer on the copy stream, after
     #     everything already queued on the compute stream (the buffer's previous user, two
     #     spilled layers back, must be done reading it). Skipped if the buffer already holds
     #     that layer in full. Counts 2 · B · Hkv · n · D · s bytes.
-    #
     # Usage:
     #     internal
     def _prefetch(self, layer: int) -> None:
@@ -359,20 +303,16 @@ class StreamingKVCache(Cache):
         self.metrics.kv_bytes_h2d += 2 * self.host[layer][0][..., :n, :].numel() * self.host[layer][0].element_size()
 
     # Function: update_layer
-    #
     # Params:
     #     layer (int): decoder layer index.
     #     k, v (Tensor [B, Hkv, t, D]): new keys and values.
-    #
     # Returns:
     #     (keys, values) (Tensor [B, Hkv, n + t, D]): views of the layer's (or staging) buffers.
-    #
     # Description:
     #     Resident layer: write [n, n+t) into its device buffers.
     #     Spilled layer: wait for its staging copy, write [n, n+t) into the staging buffers,
     #     queue the same tokens staging -> host on the copy stream (so the host copy stays
     #     complete), and start streaming the next spilled layer into the other buffer.
-    #
     # Usage:
     #     called by KVLayer.update
     def update_layer(self, layer: int, k: torch.Tensor, v: torch.Tensor):
@@ -404,16 +344,12 @@ class StreamingKVCache(Cache):
         return K[..., : n + t, :], V[..., : n + t, :]
 
     # Function: close
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Waits for pending copies and drops every buffer (frees VRAM and pinned RAM).
-    #
     # Usage:
     #     kv.close()
     def close(self) -> None:

@@ -39,16 +39,12 @@ class Metrics:
     decode_s: float = 0.0
 
     # Function: reset
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Sets every counter back to its default (0).
-    #
     # Usage:
     #     engine.metrics.reset()   # between benchmark runs on the same engine
     def reset(self) -> None:
@@ -56,16 +52,12 @@ class Metrics:
             setattr(self, f.name, f.default)
 
     # Function: lookups
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     int: total demand lookups = device_hits + late_prefetch + host_hits + misses.
-    #
     # Description:
     #     Number of times compute asked for an expert.
-    #
     # Usage:
     #     metrics.lookups
     @property
@@ -73,17 +65,13 @@ class Metrics:
         return self.device_hits + self.late_prefetch + self.host_hits + self.misses
 
     # Function: hit_rate
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     float: device_hits / lookups (0 if there were no lookups).
-    #
     # Description:
     #     Fraction of lookups that found the expert already on the device. Depends on the
     #     cache budget as well as on the predictor.
-    #
     # Usage:
     #     metrics.hit_rate
     @property
@@ -91,17 +79,13 @@ class Metrics:
         return self.device_hits / self.lookups if self.lookups else 0.0
 
     # Function: prefetch_precision
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     float: prefetch_used / (prefetch_used + prefetch_wasted).
-    #
     # Description:
     #     Of the prefetches whose fate is known, the fraction that were used.
     #     Prefetches still waiting on the device aren't counted.
-    #
     # Usage:
     #     metrics.prefetch_precision
     @property
@@ -110,17 +94,13 @@ class Metrics:
         return self.prefetch_used / done if done else 0.0
 
     # Function: pred_recall
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     float: pred_hits / pred_demand.
-    #
     # Description:
     #     Of the experts each layer needed while decoding, the fraction the predictor had
     #     named in advance. Independent of cache size: measures the predictor alone.
-    #
     # Usage:
     #     metrics.pred_recall
     @property
@@ -128,16 +108,12 @@ class Metrics:
         return self.pred_hits / self.pred_demand if self.pred_demand else 0.0
 
     # Function: decode_tps
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     float: generated tokens / decode seconds (prefill excluded).
-    #
     # Description:
     #     Decode throughput in tokens per second.
-    #
     # Usage:
     #     metrics.decode_tps
     @property
@@ -145,17 +121,13 @@ class Metrics:
         return self.tokens / self.decode_s if self.decode_s else 0.0
 
     # Function: summary
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     dict: the main counters and derived rates, rounded, ready to print as JSON.
     #     gb_read = bytes_read / 1e9.
-    #
     # Description:
     #     What `generate --stats` prints and what `bench` puts in each row.
-    #
     # Usage:
     #     print(json.dumps(engine.metrics.summary(), indent=2))
     def summary(self) -> dict:
@@ -179,17 +151,13 @@ class Metrics:
         }
 
     # Function: kv_spilled_layers
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     float: average layers whose KV lived in RAM per forward step
     #         = kv_spilled_layer_steps / kv_steps   (0 if there were no steps).
-    #
     # Description:
     #     0 means the whole KV cache fit in its VRAM budget.
-    #
     # Usage:
     #     engine.metrics.kv_spilled_layers
     @property

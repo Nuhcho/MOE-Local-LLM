@@ -56,19 +56,15 @@ REPORT_COLS = ["variant", "format", "decode_tok_s", "prefill_tok_s", "ttft_s", "
 
 
 # Function: parse_variant
-#
 # Params:
 #     spec (str): "name:key=value,key=value", e.g. "nf4-kv0:store=D:/store/q-nf4,kv=0".
-#
 # Returns:
 #     dict: {"name": ..., "kind": "offload" | "hf", plus the parsed options}.
-#
 # Description:
 #     Keys: store (offloaded store dir) or hf (checkpoint dir for plain transformers) -
 #     exactly one of them - and predictor, kv (KV VRAM budget GB), gpu (expert / model
 #     VRAM GB), host (expert RAM tier GB). hf variants only take gpu. Only the first ':'
 #     separates the name, so Windows paths like D:/x work.
-#
 # Usage:
 #     parse_variant("bf16:store=D:/store/qwen15moe,predictor=none")
 def parse_variant(spec: str) -> dict:
@@ -91,16 +87,12 @@ def parse_variant(spec: str) -> dict:
 
 
 # Function: source_checkpoint
-#
 # Params:
 #     stores (list[str | None]): store directories (None entries are skipped).
-#
 # Returns:
 #     str | None: the first recorded source checkpoint (source.json "source") that exists.
-#
 # Description:
 #     Finds the original HF checkpoint for the "out of the box" variant.
-#
 # Usage:
 #     hf = source_checkpoint([args.store, args.store_nf4])
 def source_checkpoint(stores) -> str | None:
@@ -114,19 +106,15 @@ def source_checkpoint(stores) -> str | None:
 
 
 # Function: default_variants
-#
 # Params:
 #     store (str | None): bf16 (or any full-precision) store.
 #     store_nf4 (str | None): NF4 store.
 #     hf (str | None): original checkpoint for the out-of-the-box run.
-#
 # Returns:
 #     list[str]: variant specs; the first one is the reference.
-#
 # Description:
 #     bf16 + combined (reference), bf16 without prefetching, nf4 + combined, nf4 with the
 #     whole KV cache streamed from RAM, and plain transformers last (slowest).
-#
 # Usage:
 #     specs = default_variants("D:/store/q", "D:/store/q-nf4", "D:/Qwen1.5-MoE-A2.7B")
 def default_variants(store, store_nf4, hf) -> list[str]:
@@ -141,18 +129,14 @@ def default_variants(store, store_nf4, hf) -> list[str]:
 
 
 # Function: load_items
-#
 # Params:
 #     path (Path): JSONL, one {"id", "category", "prompt", "expect"?, "max_tokens"?} per line.
 #     limit (int | None): keep the first N (None/0 = all).
 #     categories (list[str] | None): keep only these categories.
-#
 # Returns:
 #     list[dict]: the prompts (missing ids become "p<i>", missing categories "misc").
-#
 # Description:
 #     Loads the suite prompts.
-#
 # Usage:
 #     items = load_items(HERE / "suite_prompts.jsonl", None, ["math"])
 def load_items(path: Path, limit=None, categories=None) -> list[dict]:
@@ -166,17 +150,13 @@ def load_items(path: Path, limit=None, categories=None) -> list[dict]:
 
 
 # Function: answer_region
-#
 # Params:
 #     text (str): generated text.
-#
 # Returns:
 #     str: the text up to the first blank line or new "Q:" line (the model's answer, before
 #         it starts inventing more questions).
-#
 # Description:
 #     Base models continue a Q/A pattern; only the first answer is scored.
-#
 # Usage:
 #     answer_region(" Canberra.\n\nQ: ...")  -> " Canberra."
 def answer_region(text: str) -> str:
@@ -185,18 +165,14 @@ def answer_region(text: str) -> str:
 
 
 # Function: score
-#
 # Params:
 #     text (str): generated text.
 #     expect (list[str] | None): accepted answers.
-#
 # Returns:
 #     int | None: 1 if any expected string occurs (case-insensitive) in answer_region(text),
 #         0 if none does, None if the prompt isn't scored.
-#
 # Description:
 #     Simple exact-substring accuracy.
-#
 # Usage:
 #     score(" 391.", ["391"])  -> 1
 def score(text: str, expect) -> int | None:
@@ -207,18 +183,14 @@ def score(text: str, expect) -> int | None:
 
 
 # Function: encode
-#
 # Params:
 #     tokenizer: the model's tokenizer.
 #     prompt (str): the prompt text.
 #     chat (bool): wrap it as one user message with the chat template.
-#
 # Returns:
 #     Tensor [1, n] (CPU): token ids.
-#
 # Description:
 #     Same as Engine.encode, without a device; every variant gets identical ids.
-#
 # Usage:
 #     ids = encode(tok, "Q: ...\nA:", chat=False)
 def encode(tokenizer, prompt: str, chat: bool):
@@ -233,16 +205,12 @@ def encode(tokenizer, prompt: str, chat: bool):
 
 
 # Function: _sync
-#
 # Params:
 #     device (torch.device): the compute device.
-#
 # Returns:
 #     None
-#
 # Description:
 #     Waits for queued GPU work so wall-clock timings are real.
-#
 # Usage:
 #     _sync(device); t = time.perf_counter()
 def _sync(device) -> None:
@@ -258,18 +226,14 @@ class OffloadRunner:
     """A moeprefetch Engine behind the suite's runner interface."""
 
     # Function: __init__
-    #
     # Params:
     #     v (dict): parsed variant (store, predictor, kv, gpu, host).
     #     args (argparse.Namespace): device, workers, gpu_gb, host_gb, page_cache.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Loads the store. Variant options override the suite-wide budgets; the default
     #     predictor is "combined". The OS page cache is bypassed unless --page-cache.
-    #
     # Usage:
     #     runner = OffloadRunner(parse_variant("nf4:store=D:/store/q-nf4"), args)
     def __init__(self, v: dict, args):
@@ -289,18 +253,14 @@ class OffloadRunner:
                                    f"({cache.device_slots * layout.payload_bytes / 2**30:.2f} GB)"}
 
     # Function: generate
-    #
     # Params:
     #     ids (Tensor [1, n]): prompt ids (any device).
     #     n (int): tokens to generate (never stops early at EOS, so variants are comparable).
-    #
     # Returns:
     #     (list[int], dict): generated ids and this prompt's stats (prefill_s, decode_s and
     #         the raw cache/KV counters).
-    #
     # Description:
     #     Resets the metrics, runs Engine.generate_ids, and snapshots the counters.
-    #
     # Usage:
     #     out, st = runner.generate(ids, 64)
     def generate(self, ids, n: int):
@@ -313,18 +273,14 @@ class OffloadRunner:
                      "kv_spilled_layer_steps": m.kv_spilled_layer_steps, "kv_bytes_h2d": m.kv_bytes_h2d}
 
     # Function: logprobs
-    #
     # Params:
     #     full (Tensor [1, n]): prompt + continuation.
     #     start (int): first scored position (= prompt length - 1).
-    #
     # Returns:
     #     Tensor float32 [n - 1 - start, V] (CPU): log p(. | x_<=t) for t = start .. n-2.
-    #
     # Description:
     #     One teacher-forced pass with this variant's KV cache; only the needed positions'
     #     logits are computed (logits_to_keep = n - start). log_softmax in float32.
-    #
     # Usage:
     #     lp = runner.logprobs(full, len(prompt) - 1)
     def logprobs(self, full, start: int):
@@ -341,16 +297,12 @@ class OffloadRunner:
         return lp
 
     # Function: close
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Frees the engine (reader threads, expert and KV buffers).
-    #
     # Usage:
     #     runner.close()
     def close(self) -> None:
@@ -362,21 +314,17 @@ class HfRunner:
     """Plain transformers, as you'd run it out of the box (device_map="auto" on a GPU)."""
 
     # Function: __init__
-    #
     # Params:
     #     v (dict): parsed variant (hf checkpoint dir, optional gpu = VRAM GB for weights).
     #     args (argparse.Namespace): device.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     On CUDA: from_pretrained(dtype="auto", device_map="auto", max_memory) - layers
     #     that don't fit in `gpu` GB stay in RAM and accelerate copies them to the GPU for
     #     every forward pass. Default gpu = max(1, 0.8 * free VRAM - 1.5) GB (the same headroom
     #     rule as the offloaded engine); RAM limit = 0.9 * available RAM. Elsewhere the whole
     #     model is moved to the device.
-    #
     # Usage:
     #     runner = HfRunner(parse_variant("hf:hf=D:/Qwen1.5-MoE-A2.7B"), args)
     def __init__(self, v: dict, args):
@@ -408,17 +356,13 @@ class HfRunner:
                                     if kw else "whole model on device")}
 
     # Function: generate
-    #
     # Params:
     #     ids (Tensor [1, n]): prompt ids.
     #     n (int): tokens to generate (no EOS stop).
-    #
     # Returns:
     #     (list[int], dict): generated ids and {"prefill_s", "decode_s"}.
-    #
     # Description:
     #     The same greedy loop as Engine.generate_ids, with HF's DynamicCache.
-    #
     # Usage:
     #     out, st = runner.generate(ids, 64)
     def generate(self, ids, n: int):
@@ -446,17 +390,13 @@ class HfRunner:
             return out, {"prefill_s": prefill, "decode_s": time.perf_counter() - t0}
 
     # Function: logprobs
-    #
     # Params:
     #     full (Tensor [1, n]): prompt + continuation.
     #     start (int): first scored position.
-    #
     # Returns:
     #     Tensor float32 [n - 1 - start, V] (CPU).
-    #
     # Description:
     #     See OffloadRunner.logprobs.
-    #
     # Usage:
     #     lp = runner.logprobs(full, start)
     def logprobs(self, full, start: int):
@@ -468,16 +408,12 @@ class HfRunner:
             return torch.log_softmax(logits.float(), dim=-1).cpu()
 
     # Function: close
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Drops the model so the next variant can use the memory.
-    #
     # Usage:
     #     runner.close()
     def close(self) -> None:
@@ -485,17 +421,13 @@ class HfRunner:
 
 
 # Function: match_fraction
-#
 # Params:
 #     out (list[int]): a variant's generated ids.
 #     ref (list[int]): the reference's generated ids.
-#
 # Returns:
 #     float: (tokens before the first difference) / len(ref).
-#
 # Description:
 #     1.0 = the variant wrote exactly the reference's text.
-#
 # Usage:
 #     match_fraction([5, 6, 9], [5, 6, 7])  -> 0.667
 def match_fraction(out, ref) -> float:
@@ -506,24 +438,20 @@ def match_fraction(out, ref) -> float:
 
 
 # Function: summarize
-#
 # Params:
 #     name (str): variant name.
 #     v (dict): parsed variant.
 #     info (dict): runner info (format, predictor, kv_gpu_gb, gpu_budget) plus load_s,
 #         peak_vram_gb, ram_gb.
 #     rows (list[dict]): this variant's per-prompt rows (with raw counters under "_raw").
-#
 # Returns:
 #     dict: one summary row (SUMMARY_COLS). Rates are totals over all prompts:
 #         decode_tok_s = sum tokens / sum decode_s,  prefill_tok_s = sum prompt tokens / sum prefill_s
 #         hit_rate = sum device_hits / sum lookups,  kv_spilled_layers = sum spilled steps / sum steps
 #         kl, top1 = position-weighted means,  ppl = exp(position-weighted mean nll)
 #         accuracy = correct / scored prompts
-#
 # Description:
 #     Aggregates a variant's prompts into its summary row.
-#
 # Usage:
 #     summary.append(summarize("nf4", v, info, rows))
 def summarize(name, v, info, rows) -> dict:
@@ -557,17 +485,13 @@ def summarize(name, v, info, rows) -> dict:
 
 
 # Function: _r
-#
 # Params:
 #     x (float | None): a value.
 #     d (int): decimals.
-#
 # Returns:
 #     float | None: round(x, d), or None for None.
-#
 # Description:
 #     Rounding that passes None through.
-#
 # Usage:
 #     _r(3.14159, 2)  -> 3.14
 def _r(x, d: int = 2):
@@ -575,17 +499,13 @@ def _r(x, d: int = 2):
 
 
 # Function: _sig
-#
 # Params:
 #     x (float | None): a value.
 #     digits (int): significant digits.
-#
 # Returns:
 #     float | None: x rounded to `digits` significant digits (None passes through).
-#
 # Description:
 #     For KL, which ranges from ~1e-9 (rounding noise) to ~1 (a different model).
-#
 # Usage:
 #     _sig(0.000012345)  -> 1.234e-05
 def _sig(x, digits: int = 4):
@@ -593,7 +513,6 @@ def _sig(x, digits: int = 4):
 
 
 # Function: run_variant
-#
 # Params:
 #     v (dict): parsed variant.
 #     items (list[dict]): prompts (with "ids" and "n" filled in).
@@ -602,16 +521,13 @@ def _sig(x, digits: int = 4):
 #     args (argparse.Namespace): suite options.
 #     ref_out (dict | None): filled with the reference results when ref is None.
 #     log (callable): progress printer.
-#
 # Returns:
 #     (info dict, list of per-prompt rows)
-#
 # Description:
 #     Loads the variant, optionally warms it up (args.warmup_tokens on the first prompt,
 #     untimed), then for each prompt: generate, score, compare with the reference
 #     (match, teacher-forced KL / top-1 / nll on the reference text), and frees the model.
 #     The reference's own KL/top-1 are 0/1 by definition; its nll comes from its own pass.
-#
 # Usage:
 #     info, rows = run_variant(v, items, ref, args, None, print)
 def run_variant(v, items, ref, args, ref_out, log):
@@ -676,7 +592,6 @@ def run_variant(v, items, ref, args, ref_out, log):
 
 
 # Function: write_results
-#
 # Params:
 #     out (Path): results directory.
 #     summary (list[dict]): summary rows so far.
@@ -684,14 +599,11 @@ def run_variant(v, items, ref, args, ref_out, log):
 #     items (list[dict]): the prompts (for outputs.md).
 #     meta (dict): run settings, written to config.json.
 #     db (str | Path | None): SQLite file for the dashboard (bench/db.py); None = don't write.
-#
 # Returns:
 #     None
-#
 # Description:
 #     (Re)writes summary.csv, prompts.csv, outputs.md, report.txt and config.json, and
 #     replaces this run's rows in the dashboard database (run id = the folder name).
-#
 # Usage:
 #     write_results(Path("bench/results/suite-x"), summary, rows, items, meta, db="bench/results/suite.db")
 def write_results(out: Path, summary, prompt_rows, items, meta, db=None) -> None:
@@ -726,19 +638,15 @@ def write_results(out: Path, summary, prompt_rows, items, meta, db=None) -> None
 
 
 # Function: report
-#
 # Params:
 #     summary (list[dict]): summary rows.
 #     prompt_rows (list[dict]): per-prompt rows.
 #     meta (dict): run settings.
-#
 # Returns:
 #     str: a plain-text report: settings, the summary table (REPORT_COLS), failed variants,
 #         and accuracy per category per variant.
-#
 # Description:
 #     The human-readable version of summary.csv.
-#
 # Usage:
 #     print(report(summary, rows, meta))
 def report(summary, prompt_rows, meta) -> str:
@@ -767,17 +675,13 @@ def report(summary, prompt_rows, meta) -> str:
 
 
 # Function: _table
-#
 # Params:
 #     rows (list[dict]): table rows.
 #     cols (list[str]): columns to show.
-#
 # Returns:
 #     list[str]: aligned text lines (header, rule, rows); None shows as "-".
-#
 # Description:
 #     Fixed-width text table.
-#
 # Usage:
 #     print("\n".join(_table(rows, ["variant", "kl"])))
 def _table(rows, cols) -> list[str]:
@@ -789,14 +693,11 @@ def _table(rows, cols) -> list[str]:
 
 
 # Function: run
-#
 # Params:
 #     args (argparse.Namespace): parsed suite options.
 #     log (callable): progress printer.
-#
 # Returns:
 #     (Path, list[dict], list[dict]): results directory, summary rows, per-prompt rows.
-#
 # Description:
 #     Resolves the variants (explicit --variant specs, or the defaults from --store,
 #     --store-nf4 and the source checkpoint), loads the tokenizer from the first variant,
@@ -806,7 +707,6 @@ def _table(rows, cols) -> list[str]:
 #     if the reference fails the suite stops. Results are rewritten after each variant, and
 #     go into the dashboard database args.db (default: suite.db next to the results folder;
 #     --no-db: none).
-#
 # Usage:
 #     out, summary, rows = run(parser.parse_args([...]))
 def run(args, log=print):
@@ -875,16 +775,12 @@ def run(args, log=print):
 
 
 # Function: main
-#
 # Params:
 #     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
-#
 # Returns:
 #     (Path, list[dict], list[dict]): see run().
-#
 # Description:
 #     Parses the suite options and runs it.
-#
 # Usage:
 #     python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4 --limit 4
 def main(argv=None):

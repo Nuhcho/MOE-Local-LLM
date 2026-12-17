@@ -21,17 +21,13 @@ _COPY_FILES = ("config.json", "generation_config.json", "tokenizer.json", "token
 
 
 # Function: resolve_source
-#
 # Params:
 #     source (str): a local checkpoint directory or a Hugging Face repo id.
-#
 # Returns:
 #     Path: a local directory containing the checkpoint.
-#
 # Description:
 #     Uses the directory if it exists; otherwise downloads the repo's weights, configs and
 #     tokenizer files (safetensors/json/model/txt/jinja only) into the HF cache.
-#
 # Usage:
 #     src = resolve_source("allenai/OLMoE-1B-7B-0924")
 def resolve_source(source: str) -> Path:
@@ -46,7 +42,6 @@ def resolve_source(source: str) -> Path:
 
 
 # Function: convert
-#
 # Params:
 #     source (str): local checkpoint directory or Hugging Face repo id.
 #     out (str | Path): store directory to create (or overwrite).
@@ -57,10 +52,8 @@ def resolve_source(source: str) -> Path:
 #         (see moeprefetch/quant.py). Resident weights always stay in `dtype`, which is also
 #         the compute dtype experts are dequantized to.
 #     group_size (int): weights per NF4 scale (G); every part's size I*H must divide by it.
-#
 # Returns:
 #     StoreLayout: the layout written to out/index.json.
-#
 # Description:
 #     Streams every checkpoint shard once:
 #       * expert tensors are written into experts.bin at
@@ -75,7 +68,6 @@ def resolve_source(source: str) -> Path:
 #         with record_bytes = round_up(numel / 2 + 4 * numel / G, 4096).
 #     Then checks that every expert got all three parts, copies config/tokenizer files, and
 #     writes source.json (where the store was converted from).
-#
 # Usage:
 #     python main.py convert D:/Qwen1.5-MoE-A2.7B --out D:/store/qwen15moe --dtype bfloat16
 #     convert("ibm-granite/granite-3.1-1b-a400m-instruct", "store/granite")
@@ -170,18 +162,14 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
 
 
 # Function: _write
-#
 # Params:
 #     f (file): experts.bin opened "r+b".
 #     pos (int): byte offset.
 #     t (Tensor): data to write (its raw bytes, in memory order).
-#
 # Returns:
 #     None
-#
 # Description:
 #     Writes a tensor's bytes at a file position.
-#
 # Usage:
 #     _write(f, layout.offset(l, e) + part_offset, weight)
 def _write(f, pos: int, t: torch.Tensor) -> None:

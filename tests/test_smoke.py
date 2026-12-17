@@ -182,3 +182,26 @@ def test_profile_decode_runs(stores, tmp_path):
         assert (tmp_path / r["trace"]).stat().st_size > 0
     assert "moe.predictor" in rows[1]["labels"]
     assert "predictor=combined" in (tmp_path / "report.txt").read_text(encoding="utf-8")
+
+
+def test_convo_replay_runs(stores, tmp_path):
+    import json
+
+    from bench.conversations import main as convo_main
+
+    convos = tmp_path / "c.jsonl"
+    convos.write_text("\n".join(json.dumps(c) for c in [
+        {"id": "a", "persona": "focused", "style": "x", "turns": ["w10 w11 w12", "w10 w11 w13", "w10 w12"]},
+        {"id": "b", "persona": "switcher", "style": "y", "turns": ["w20 w21", "w40 w41 w42"]},
+    ]))
+    rows = convo_main(["--store", str(stores["olmoe"]), "--device", "cpu", "--workers", "2",
+                       "--predictors", "none", "semantic", "--conversations", str(convos),
+                       "--max-new-tokens", "3", "--out", str(tmp_path / "out")])
+    assert len(rows) == 2 * 5
+    by_pred = {p: [r["tokens"] for r in rows if r["predictor"] == p] for p in ("none", "semantic")}
+    assert by_pred["none"] == by_pred["semantic"]  # same text, only loading differs
+    sem = [r for r in rows if r["predictor"] == "semantic"]
+    assert all(r["drift"] is not None for r in sem)
+    assert sem[0]["text_drift"] is None and sem[1]["text_drift"] is not None  # 1st turn has no previous
+    report = (tmp_path / "out" / "report.txt").read_text(encoding="utf-8")
+    assert "semantic predictor, per turn" in report and "switcher" in report

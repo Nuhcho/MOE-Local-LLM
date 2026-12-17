@@ -489,8 +489,41 @@ layer's router and norm. `next_layers(layer, depth)` returns the following `dept
 | `prompt_profile` | Routing counts from the prompt (prefill) plus recent decode tokens with decay. Prefetches each upcoming layer's top experts |
 | `lookahead` | Runs the **next layers' routers on the current residual** (formula below), depth 2 by default. The residual stream changes slowly between layers, so this is accurate |
 | `combined` | Lookahead scores blended with the prompt profile |
+| `semantic` | `combined` whose profile memory `d` and weight `λ` adapt to the user's measured topic drift (below) |
 
 Parameters come from the CLI: `--predictor "lookahead:depth=2,min_prob=0.05,extra=0"`.
+
+**Request and session hooks.** `Runtime.begin_request(prompt)` passes a `PromptInfo(n_tokens,
+text, n_user_tokens)` to `Predictor.begin_request`: the prompt length, and the newest user
+message with its token count. Chat front-ends re-send the whole conversation each turn, so
+`text` is only the latest turn and `n_user_tokens` marks it as the tail of the prompt.
+`Engine.generate_ids(..., user_text=)` builds it (`Engine.generate` and `ChatSession.send`
+pass their message). `Predictor.reset_session()` (via `Engine.reset_session()`, called by
+`ChatSession.clear()`) forgets state kept across requests. Only `semantic` uses either.
+
+**`semantic`** (`predictors/semantic.py`, `predictors/style.py`). A user who stays on one topic
+keeps needing the same experts, so history predicts well; a topic-switcher makes it misleading.
+It estimates a running topic drift `δ ∈ [0, 1]` per session and sets
+
+```
+d = d_min + (d_max − d_min) · (1 − δ)        (0.8 … 0.97)
+λ = λ_max · (1 − δ)                          (0 … 1; δ = 0.5 ≈ combined's d = 0.9, λ = 0.5)
+```
+
+| Symbol | Meaning |
+|---|---|
+| `js(q, q')` | Jensen–Shannon divergence of two expert distributions, divided by ln 2: 0 = same experts, 1 = none shared. |
+| turn drift | `js` between the newest user message's routing (the last `n_user_tokens` prompt tokens) and the previous message's, averaged over layers. |
+| prompt drift | For a first message: `js` between neighbouring 32-token chunks of the prompt. |
+| text drift | `0.7 · (1 − Jaccard of content words) + 0.3 · mean change of (length, code share, question rate, non-ASCII share)` between consecutive messages. |
+| obs | `0.75 · routing drift + 0.25 · text drift` (whichever exist). |
+| `δ` | `δ ← 0.5 · δ + 0.5 · obs` after each prompt; a first message starts from a style prior `clamp(0.5 + 0.2 · question − 0.2 · code, 0.2, 0.8)`. |
+
+The prompt profile weights 32-token chunks by `ρ^(m−j)` with `ρ = 1 − δ` (recent chunks count
+more for a topic-switcher), and adds the previous request's final profile weighted by
+`0.5 · (1 − turn drift)`. Decoding is `combined`'s update and score with the adapted `d`, `λ`.
+The style weights are starting guesses; `main.py convo` (§12.8) reports text drift next to
+routing drift to check them.
 
 The lookahead prediction for a later layer ℓ2:
 
@@ -779,6 +812,37 @@ the earlier results.
 * **Database:** after every variant the run also goes into `suite.db` next to the results
   folder (`--db FILE`, `--no-db`), for the dashboard (12.6).
 
+### 12.8 `bench/conversations.py` (`main.py convo`)
+
+Replays scripted multi-turn conversations (`bench/conversations.jsonl`: 7 simulated users, 3
+focused, 3 topic-switchers, 1 mixed, each with its own writing style) through each predictor:
+
+* Turns go through `ChatSession` exactly as in chat.py: the whole history is re-sent each
+  turn, greedy decoding, the session (and predictor session) cleared between conversations.
+  Every predictor therefore generates the same text.
+* The page cache is bypassed and in-flight reads are drained after every turn.
+* Give the RAM tier less than all experts (`--host-expert-gb 12` for Qwen bf16), or prediction
+  can't pay off.
+* Writes `bench/results/convo-<time>/`: `turns.csv` (per predictor × turn, with `semantic`'s
+  drift values), `summary.csv` (per predictor × persona: tok/s, recall, hit rate, GB read) and
+  `report.txt`, which also shows each turn's routing and text drift and their correlation.
+
+First result (2026-12-16, Qwen bf16, 12 GiB of 23.2 in RAM, 48 tokens/turn, 35 turns, `convo-20261216-174802`):
+
+| predictor | tok/s | recall | device hit rate | GB read |
+|---|---|---|---|---|
+| none | 5.52 | 0 | 0.27 | 1,589 |
+| combined | 8.19 | 0.693 | 0.52 | 1,632 |
+| semantic | 8.54 | 0.679 | 0.50 | 1,624 |
+
+Both predictors are ~50% faster than `none`. `semantic` is 4% faster than `combined` but has
+slightly lower recall, so the gap is within run-to-run noise (±5%): no clear win yet. The drift
+estimate barely separates users: focused users end at δ 0.32–0.49, topic-switchers at 0.50–0.52.
+Routing drift between short messages is noisy (0.15–0.50 for everyone), and text drift is ~0.7
+for almost every turn, because short messages rarely share content words (Pearson r = 0.30 with
+routing drift). Next: subtract a per-message noise floor from routing drift, and set `w_text`
+to 0 or replace word overlap with something that works on short messages.
+
 ### 12.7 `bench/profile_decode.py` (`main.py profile`)
 
 Answers "where does the time of one decode token go?":
@@ -860,7 +924,8 @@ downloads are needed.
 | `test_equivalence.py` | Offloaded == HF reference for every architecture × predictor × CPU/CUDA, with 3 device slots |
 | `test_cache.py`, `test_store.py` | Tier logic, eviction, events and copy-stream stress; record reads, alignment, bypass |
 | `test_predictors.py` | `next_layers` and other predictor units |
-| `test_smoke.py` | Predictors really predict; Engine, bench, generate CLI and `main.py profile` end to end |
+| `test_smoke.py` | Predictors really predict; Engine, bench, generate CLI, `main.py profile` and `main.py convo` (same tokens for every predictor) end to end |
+| `test_semantic.py` | Drift math (`js_drift`), style features and text drift, `d`/`λ` range, focused vs topic-switching users, session carry-over and reset, chunked prompt drift, Engine passing `user_text` |
 | `test_budgets.py` | `default_budgets` / `auto_host_gb` with faked VRAM and RAM: resident + reserve + KV subtracted, floor, cap, psutil fallback |
 | `test_chat.py` | Discovery, linking (including bf16 + nf4 stores of one checkpoint), streaming stops, scripted REPL |
 | `test_compare.py` | Record → replay for both orders, saved-session replay, menus, metric helpers |

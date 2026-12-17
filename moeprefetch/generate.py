@@ -10,13 +10,13 @@ from transformers import AutoTokenizer, DynamicCache
 
 from .kv import StreamingKVCache
 from .model import load_offloaded_model
+from .predictors import PromptInfo
 
 
 class Engine:
     """Model + tokenizer + cache in one object: the easiest way to generate text."""
 
     # Function: __init__
-    #
     # Params:
     #     store_dir (str | Path): a store made by `convert` (must include tokenizer files).
     #     kv_gpu_gb (float | None): VRAM budget for the KV cache in GiB. None = HF's plain
@@ -25,13 +25,10 @@ class Engine:
     #     kv_chunk (int): StreamingKVCache capacity step in tokens.
     #     **kwargs: passed to load_offloaded_model (device, predictor, gpu_expert_gb,
     #         host_expert_gb, device_slots, host_slots, workers, bypass_page_cache).
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Loads the offloaded model and the tokenizer, and exposes the cache and metrics.
-    #
     # Usage:
     #     engine = Engine("store/granite", predictor="combined", gpu_expert_gb=3)
     #     engine = Engine("D:/store/qwen15moe-nf4", kv_gpu_gb=0.5)   # KV streamed past 0.5 GB
@@ -46,17 +43,13 @@ class Engine:
         self.tokenizer = AutoTokenizer.from_pretrained(store_dir)
 
     # Function: encode
-    #
     # Params:
     #     prompt (str): user text.
     #     chat (bool): wrap it in the model's chat template if it has one.
-    #
     # Returns:
     #     Tensor [1, n]: token ids on the model's device.
-    #
     # Description:
     #     Tokenizes the prompt (as a single user message when chat=True).
-    #
     # Usage:
     #     ids = engine.encode("Write a haiku", chat=False)
     def encode(self, prompt: str, chat: bool = True) -> torch.Tensor:
@@ -69,17 +62,13 @@ class Engine:
         return torch.tensor([ids], device=self.device)
 
     # Function: new_kv
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     Cache: an empty KV cache for one request (DynamicCache, or StreamingKVCache when
     #         kv_gpu_gb is set). The previous request's cache is freed first.
-    #
     # Description:
     #     One place that decides how the KV cache is stored.
-    #
     # Usage:
     #     kv = engine.new_kv(); engine.model(input_ids=ids, past_key_values=kv, use_cache=True)
     def new_kv(self):
@@ -92,16 +81,12 @@ class Engine:
         return self.kv
 
     # Function: close_kv
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Frees the current KV cache (VRAM and pinned RAM) if there is one.
-    #
     # Usage:
     #     engine.close_kv()
     def close_kv(self) -> None:
@@ -110,7 +95,6 @@ class Engine:
         self.kv = None
 
     # Function: generate_ids
-    #
     # Params:
     #     input_ids (Tensor [1, n]): the prompt's token ids.
     #     max_new_tokens (int): stop after this many generated tokens.
@@ -119,24 +103,26 @@ class Engine:
     #     stop_at_eos (bool): stop at an end-of-sequence token.
     #     on_token (callable | None): called with each new token id (for streaming); if it
     #         returns True, generation stops after that token.
-    #
+    #     user_text (str | None): the newest user message, for predictors that read it
+    #         (SemanticPredictor). Chat front-ends pass the latest turn, not the whole history.
     # Returns:
     #     list[int]: the generated token ids (including the EOS token if one was produced).
-    #
     # Description:
     #     Runs prefill on the whole prompt, then decodes one token at a time with a KV cache.
     #     Records prefill_s, decode_s and tokens in the metrics; decode_tok_s = tokens / decode_s.
-    #
     # Usage:
     #     out = engine.generate_ids(engine.encode(prompt), 64, stop_at_eos=False)
     @torch.inference_mode()
     def generate_ids(self, input_ids: torch.Tensor, max_new_tokens: int = 128,
-                     temperature: float = 0.0, stop_at_eos: bool = True, on_token=None) -> list[int]:
+                     temperature: float = 0.0, stop_at_eos: bool = True, on_token=None,
+                     user_text: str | None = None) -> list[int]:
         m = self.metrics
         eos = self.config.eos_token_id
         eos = set(eos if isinstance(eos, list) else [eos]) if stop_at_eos and eos is not None else set()
         kv = self.new_kv()
-        self.runtime.begin_request()
+        n_user = (len(self.tokenizer(user_text, add_special_tokens=False).input_ids)
+                  if user_text else None)
+        self.runtime.begin_request(PromptInfo(input_ids.shape[-1], user_text, n_user))
 
         t0 = time.perf_counter()
         logits = self.model(input_ids=input_ids, past_key_values=kv, use_cache=True,
@@ -166,21 +152,17 @@ class Engine:
         return out
 
     # Function: generate
-    #
     # Params:
     #     prompt (str): user text.
     #     max_new_tokens (int): stop after this many tokens.
     #     temperature (float): 0 = greedy, > 0 = sampling (see generate_ids).
     #     chat (bool): apply the chat template.
     #     stream (bool): print text as it is generated.
-    #
     # Returns:
     #     str: the generated text (special tokens removed).
-    #
     # Description:
     #     encode -> generate_ids -> decode. When streaming, re-decodes the whole output each
     #     step and prints only the new part, so multi-token characters print correctly.
-    #
     # Usage:
     #     print(engine.generate("The capital of France is", 20, chat=False))
     def generate(self, prompt: str, max_new_tokens: int = 128, temperature: float = 0.0,
@@ -190,16 +172,12 @@ class Engine:
         out: list[int] = []
 
         # Function: on_token
-        #
         # Params:
         #     tok (int): the newly generated token id.
-        #
         # Returns:
         #     None
-        #
         # Description:
         #     Collects the token and, when streaming, prints the newly decoded text.
-        #
         # Usage:
         #     passed to generate_ids(on_token=on_token)
         def on_token(tok):
@@ -210,22 +188,31 @@ class Engine:
                 print(text[len(printed):], end="", flush=True)
                 printed = text
 
-        self.generate_ids(ids, max_new_tokens, temperature, on_token=on_token)
+        self.generate_ids(ids, max_new_tokens, temperature, on_token=on_token, user_text=prompt)
         if stream:
             print()
         return self.tokenizer.decode(out, skip_special_tokens=True)
 
-    # Function: close
-    #
+    # Function: reset_session
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
+    # Description:
+    #     A new conversation starts: predictors forget what they kept across requests
+    #     (SemanticPredictor's topic-drift estimate and session profile).
+    # Usage:
+    #     engine.reset_session()   # e.g. when a chat is cleared
+    def reset_session(self) -> None:
+        self.runtime.reset_session()
+
+    # Function: close
+    # Params:
+    #     none
+    # Returns:
+    #     None
     # Description:
     #     Stops the reader threads and frees the expert and KV buffers (see ExpertCache.close).
-    #
     # Usage:
     #     engine.close()   # when done
     def close(self) -> None:

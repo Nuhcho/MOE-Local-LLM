@@ -63,18 +63,14 @@ ROWS = [
 # ---- small helpers ----------------------------------------------------------------------------
 
 # Function: metrics_diff
-#
 # Params:
 #     after (Metrics): counters now.
 #     before (Metrics): a copy taken earlier.
-#
 # Returns:
 #     Metrics: after - before, field by field, so rates (hit_rate, decode_tps, ...) describe
 #     just that span.
-#
 # Description:
 #     Turns cumulative counters into per-turn numbers.
-#
 # Usage:
 #     before = copy.copy(engine.metrics); ...; turn = metrics_diff(engine.metrics, before)
 def metrics_diff(after: Metrics, before: Metrics) -> Metrics:
@@ -82,16 +78,12 @@ def metrics_diff(after: Metrics, before: Metrics) -> Metrics:
 
 
 # Function: metrics_sum
-#
 # Params:
 #     items (list[Metrics]): per-turn numbers.
-#
 # Returns:
 #     Metrics: the field-by-field sum (totals over all turns).
-#
 # Description:
 #     Rates computed on the sum are overall rates, e.g. total tokens / total decode seconds.
-#
 # Usage:
 #     total = metrics_sum([r["metrics"] for r in results])
 def metrics_sum(items: list[Metrics]) -> Metrics:
@@ -103,18 +95,14 @@ def metrics_sum(items: list[Metrics]) -> Metrics:
 
 
 # Function: free_memory
-#
 # Params:
 #     none
-#
 # Returns:
 #     None
-#
 # Description:
 #     After an engine is closed: runs the garbage collector (the model, runtime and cache
 #     reference each other) and empties PyTorch's VRAM and pinned-RAM caches, so the next
 #     model gets the same memory the first one had.
-#
 # Usage:
 #     engine.close(); del engine; free_memory()
 def free_memory() -> None:
@@ -125,17 +113,13 @@ def free_memory() -> None:
 
 
 # Function: variant_spec
-#
 # Params:
 #     variant (str): "model" or "predictor".
 #     predictor (str): the predictor spec used by the "predictor" variant.
-#
 # Returns:
 #     (str, str): (predictor spec to load, display label), e.g. ("none", "model only").
-#
 # Description:
 #     Maps the two variants onto predictor specs.
-#
 # Usage:
 #     spec, label = variant_spec("predictor", "combined")
 def variant_spec(variant: str, predictor: str) -> tuple[str, str]:
@@ -148,19 +132,15 @@ class Recorder:
     """The recorded session: prompts, /clear points and settings, in order, mirrored to a file."""
 
     # Function: __init__
-    #
     # Params:
     #     path (Path | None): JSONL file to append events to (None = keep in memory only).
     #     events (list[dict] | None): events to start with (when replaying a saved session).
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Events are {"type": "prompt", "text", "max_new_tokens", "mode", "system", "tokens",
     #     "interrupted"} or {"type": "clear"}. "tokens" is how many tokens the first run
     #     generated, which caps the replay.
-    #
     # Usage:
     #     rec = Recorder(SESSIONS / "20261112-153000.jsonl")
     def __init__(self, path: Path | None, events: list[dict] | None = None):
@@ -171,16 +151,12 @@ class Recorder:
             path.write_text("", encoding="utf-8")
 
     # Function: add
-    #
     # Params:
     #     event (dict): one event.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Appends the event in memory and to the file (flushed right away, so a crash keeps it).
-    #
     # Usage:
     #     rec.add({"type": "clear"})
     def add(self, event: dict) -> None:
@@ -190,32 +166,24 @@ class Recorder:
                 f.write(json.dumps(event) + "\n")
 
     # Function: prompts
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     list[dict]: just the prompt events, in order.
-    #
     # Description:
     #     Used for counting and for the report.
-    #
     # Usage:
     #     len(rec.prompts())
     def prompts(self) -> list[dict]:
         return [e for e in self.events if e["type"] == "prompt"]
 
     # Function: load
-    #
     # Params:
     #     path (Path): a session file written earlier.
-    #
     # Returns:
     #     Recorder: holding that session's events (the file isn't modified).
-    #
     # Description:
     #     For --replay.
-    #
     # Usage:
     #     rec = Recorder.load(Path("sessions/20261112-153000.jsonl"))
     @classmethod
@@ -227,21 +195,17 @@ class Recorder:
 # ---- running prompts --------------------------------------------------------------------------
 
 # Function: run_prompt
-#
 # Params:
 #     session (ChatSession): the loaded variant's conversation.
 #     event (dict): a prompt event (text and the settings to use).
 #     emit (callable(str)): prints the reply as it streams.
 #     cap (int | None): at most this many tokens (the first run's count, when replaying).
-#
 # Returns:
 #     dict: {"reply", "metrics" (this turn only), "interrupted", "tokens"}.
-#
 # Description:
 #     Applies the event's settings, sends the prompt greedily, then waits for every background
 #     read to finish (cache.drain) so the next turn starts from the same state whether or not
 #     there was a pause before it. The wait isn't counted in the statistics.
-#
 # Usage:
 #     r = run_prompt(session, event, print_piece)
 def run_prompt(session: ChatSession, event: dict, emit, cap: int | None = None) -> dict:
@@ -258,7 +222,6 @@ def run_prompt(session: ChatSession, event: dict, emit, cap: int | None = None) 
 
 
 # Function: load_variant
-#
 # Params:
 #     store (Path): the store directory.
 #     spec (str): predictor spec ("none" for the model alone).
@@ -267,13 +230,10 @@ def run_prompt(session: ChatSession, event: dict, emit, cap: int | None = None) 
 #     host_gb (float): RAM for experts.
 #     page_cache (bool): allow the OS page cache (unfair: off by default).
 #     kv_gpu_gb (float | None): VRAM budget for the KV cache (None = no limit).
-#
 # Returns:
 #     Engine: the loaded model.
-#
 # Description:
 #     Both phases call this with the same budgets; only `spec` differs.
-#
 # Usage:
 #     engine = load_variant(store, "combined", "auto", 6.0, 10.0, False)
 def load_variant(store: Path, spec: str, device: str, gpu_gb: float, host_gb: float,
@@ -285,19 +245,15 @@ def load_variant(store: Path, spec: str, device: str, gpu_gb: float, host_gb: fl
 
 
 # Function: plan_budgets
-#
 # Params:
 #     store (Path): the store directory.
 #     device (torch.device): where the model runs.
 #     gpu_gb (float | None): VRAM for experts (None = from free VRAM, as chat.py does).
 #     host_gb (float | None): RAM for experts (None = from free RAM, as chat.py does).
-#
 # Returns:
 #     (float, float): (VRAM GB, RAM GB) for experts, used for BOTH phases.
-#
 # Description:
 #     Fixed once before phase 1 so phase 2 can't end up with a different budget.
-#
 # Usage:
 #     gpu_gb, host_gb = plan_budgets(store, device, None, None)
 def plan_budgets(store: Path, device: torch.device, gpu_gb: float | None,
@@ -315,20 +271,16 @@ def plan_budgets(store: Path, device: torch.device, gpu_gb: float | None,
 
 
 # Function: replay
-#
 # Params:
 #     session (ChatSession): the loaded variant.
 #     rec (Recorder): the recorded session.
 #     C (_Colors): output styling.
 #     first (list[dict] | None): the first run's results, to cap lengths and compare progress.
-#
 # Returns:
 #     list[dict]: one result per prompt (see run_prompt), in order. Stops early on Ctrl+C.
-#
 # Description:
 #     Re-applies every event in order: /clear resets the conversation, prompts run with the
 #     settings they were recorded with. Prints one progress line per prompt.
-#
 # Usage:
 #     results = replay(session, rec, C, first_results)
 def replay(session: ChatSession, rec: Recorder, C: _Colors, first: list[dict] | None = None) -> list[dict]:
@@ -374,21 +326,17 @@ Ctrl+C stops a reply early; the replay stops at the same length."""
 
 
 # Function: record
-#
 # Params:
 #     session (ChatSession): the first variant's conversation.
 #     rec (Recorder): where prompts are recorded.
 #     C (_Colors): output styling.
 #     label (str): the first variant's name, for the prompt line.
-#
 # Returns:
 #     (list[dict], bool): the per-prompt results, and whether to replay (False after /discard).
-#
 # Description:
 #     The interactive chat. Each prompt is recorded (with the settings in force and how many
 #     tokens the reply had) once its turn finishes. End of input or Ctrl+C at the prompt
 #     counts as /exit.
-#
 # Usage:
 #     results, go = record(session, rec, C, "model only")
 def record(session: ChatSession, rec: Recorder, C: _Colors, label: str) -> tuple[list[dict], bool]:
@@ -450,22 +398,18 @@ def record(session: ChatSession, rec: Recorder, C: _Colors, label: str) -> tuple
 # ---- the report -------------------------------------------------------------------------------
 
 # Function: table
-#
 # Params:
 #     base (Metrics): the model-only numbers.
 #     pred (Metrics): the model + predictor numbers.
 #     labels ((str, str)): column names for (base, pred).
 #     C (_Colors): output styling.
-#
 # Returns:
 #     str: one row per ROWS entry with a difference column
 #         diff = (predictor - model only) / model only * 100%
 #     green when the predictor is better, yellow when worse; "-" for predictor-only rows on
 #     the model-only side.
-#
 # Description:
 #     Used for the totals.
-#
 # Usage:
 #     print(table(base_total, pred_total, ("model only", "model + combined"), C))
 def table(base: Metrics, pred: Metrics, labels: tuple[str, str], C: _Colors) -> str:
@@ -487,7 +431,6 @@ def table(base: Metrics, pred: Metrics, labels: tuple[str, str], C: _Colors) -> 
 
 
 # Function: report
-#
 # Params:
 #     rec (Recorder): the session (for the prompt texts).
 #     base (list[dict]): model-only results, one per prompt.
@@ -495,15 +438,12 @@ def table(base: Metrics, pred: Metrics, labels: tuple[str, str], C: _Colors) -> 
 #     labels ((str, str)): names for (base, pred).
 #     first (str): label of the variant that ran first.
 #     C (_Colors): output styling.
-#
 # Returns:
 #     dict: the totals and verdict (also printed), for the results file.
-#
 # Description:
 #     Prints a per-prompt table (tok/s for both and the speedup = predictor tok/s / model-only
 #     tok/s, hit rates, whether the replies matched), then the totals table and a verdict.
 #     Only prompts that ran on both variants are compared.
-#
 # Usage:
 #     summary = report(rec, base_results, pred_results, labels, "model only", C)
 def report(rec: Recorder, base: list[dict], pred: list[dict], labels: tuple[str, str],
@@ -540,20 +480,16 @@ def report(rec: Recorder, base: list[dict], pred: list[dict], labels: tuple[str,
 
 
 # Function: save_results
-#
 # Params:
 #     path (Path): where to write the JSON.
 #     store (Path): the store used.
 #     rec (Recorder): the session.
 #     runs (dict): label -> list of results.
 #     summary (dict): from report().
-#
 # Returns:
 #     None
-#
 # Description:
 #     Writes every prompt with both variants' statistics and replies, plus the totals.
-#
 # Usage:
 #     save_results(rec.path.with_suffix(".results.json"), store, rec, runs, summary)
 def save_results(path: Path, store: Path, rec: Recorder, runs: dict, summary: dict) -> None:
@@ -571,16 +507,12 @@ def save_results(path: Path, store: Path, rec: Recorder, runs: dict, summary: di
 # ---- main -------------------------------------------------------------------------------------
 
 # Function: choose_first
-#
 # Params:
 #     predictor (str): the predictor spec, for the menu text.
-#
 # Returns:
 #     str | None: "model" or "predictor", or None if the user quits.
-#
 # Description:
 #     Asks which variant to chat with first (Enter = model only).
-#
 # Usage:
 #     first = choose_first("combined")
 def choose_first(predictor: str) -> str | None:
@@ -601,17 +533,13 @@ def choose_first(predictor: str) -> str | None:
 
 
 # Function: main
-#
 # Params:
 #     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
-#
 # Returns:
 #     None
-#
 # Description:
 #     Picks the model and the first variant, fixes the budgets, records a chat (or loads
 #     --replay), unloads, replays on the other variant, and prints and saves the comparison.
-#
 # Usage:
 #     python compare.py
 #     python compare.py --store D:/store/qwen15moe --first predictor --predictor lookahead

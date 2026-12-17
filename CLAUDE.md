@@ -7,11 +7,12 @@ The README explains how it works and how to use it. Read it first.
 
 ## Where we left off
 - **Done:** the full code template (converter, disk store, two-tier cache, replacement MoE block, 5 predictors, CLI, benchmark).
-- **Tests pass:** `pytest` (193 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
+- **Tests pass:** `pytest` (215 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
 - **Real model checked on the Mac (MPS):** `ibm-granite/granite-3.1-1b-a400m-instruct` matched the reference's top-5 logits and generated correct text.
 - **CUDA verified** (Windows 11, RTX 4070 SUPER 12 GB, 64 GB RAM, torch 2.11+cu128): all tests pass, including CUDA equivalence for every architecture/predictor and a copy-stream/event stress test (`test_cuda_copy_stream_under_churn`). Granite bf16 on CUDA is as close to the fp32 reference as HF's own bf16 model (KL 0.099 vs 0.094). ROCm still untested.
 - **Open work is tracked on the GitHub project board** (MOE-Kanban, issues in Nuhcho/MOE-Local-LLM) with P0/P1/P2 priorities. Quantization work is deprioritized (P2): most models already ship quantized.
-- **Done 2026-12-16:** issue #2 (`default_budgets` now subtracts resident weights + a 2 GiB reserve, and sizes the RAM tier from free RAM) and issue #3 (`main.py profile`, see below). Committed on branch `budgets-and-profiler` (not pushed); both issues closed. #13 (fused NF4 dequant) moved to P0 / Ready.
+- **Done 2026-12-16:** issue #2 (`default_budgets` now subtracts resident weights + a 2 GiB reserve, and sizes the RAM tier from free RAM) and issue #3 (`main.py profile`, see below). Merged to main (a8723e0); both issues closed. #13 (fused NF4 dequant) moved to P0 / Ready.
+- **Semantic predictor (2026-12-16):** `semantic` adapts the profile memory `d` and weight `λ` to each user's measured topic drift (routing JS divergence between messages + text style features). New hooks: `PromptInfo` via `Runtime.begin_request(prompt)` / `Engine.generate_ids(user_text=)`, and `reset_session()`. Benchmark: `main.py convo` on 7 scripted multi-turn users. First result (Qwen bf16, half the experts in RAM): none 5.52, combined 8.19, semantic 8.54 tok/s, but recall 0.679 vs 0.693, so no clear win yet; the drift estimate barely separates focused from switching users (details: ARCHITECTURE.md §12.8). Math: ARCHITECTURE.md §9 and the vault note "Predictor Math".
 - **Prefetch fixes 1–4 below are done** (2026-11): stale-only eviction for prefetches, lower-volume predictor defaults, one sync per layer in `run_experts`, one sync per layer in the lookahead predictors, `--host-gb` in bench.
 
 ## Current results (CUDA, Granite, 199 of 768 experts on GPU, page cache bypassed, store on a SATA SSD)
@@ -52,6 +53,7 @@ python chat.py            # terminal chat;  python compare.py  # record-and-repl
 python main.py suite --store D:/store/qwen15moe --store-nf4 D:/store/qwen15moe-nf4   # all variants -> bench/results/suite-*/ + suite.db
 python main.py dashboard import                      # backfill old suite-* folders into bench/results/suite.db
 python main.py profile --store D:/store/qwen15moe-nf4 [--predictors none combined]   # where decode time goes -> bench/results/profile-*/
+python main.py convo --store D:/store/qwen15moe --host-expert-gb 12   # scripted multi-turn users per predictor -> bench/results/convo-*/
 docker compose -f grafana/docker-compose.yml up -d   # Grafana dashboard at http://localhost:3000 (start Docker Desktop first)
 ```
 On the Windows dev machine, use `.venv\Scripts\python` (CUDA torch is only in the venv). C: is nearly full, so put new big models/stores on D: (the 2 TB 990 PRO NVMe).
@@ -67,7 +69,7 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
   3. compute the experts already on the device first
   4. add up the results in expert order, which keeps them bitwise identical to HF
 - `moeprefetch/model.py`: builds the HF model on the meta device and swaps in the offloaded blocks. RoPE buffers are rebuilt after loading. A forward pre-hook on `post_attention_layernorm` captures the residual stream for lookahead.
-- `moeprefetch/predictors/`: subclass `Predictor`, implement `on_layer` / `on_prefill_end`, and register it in `predictors/__init__.py`.
+- `moeprefetch/predictors/`: subclass `Predictor`, implement `on_layer` / `on_prefill_end` (optionally `begin_request(prompt: PromptInfo)` / `reset_session()`), and register it in `predictors/__init__.py`. `semantic.py` + `style.py`: the style-aware predictor.
 - `moeprefetch/metrics.py`: `hit_rate`, `pred_recall` (predictor accuracy, independent of budget), `prefetch_precision`, `late_prefetch`, `stall_s`, `gb_read`, `decode_tok_s`.
 
 - `moeprefetch/quant.py`: NF4. Record = `[codes numel/2 bytes | float32 absmax numel/G]`, element order unchanged (gate | up | down), groups never cross parts. `StoreLayout.quant/group_size/slot_dtype/slot_numel`; the device tier holds packed uint8 records and `ExpertCache.get()` dequantizes into one scratch buffer on the compute stream.

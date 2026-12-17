@@ -13,20 +13,16 @@ class CombinedPredictor(Predictor):
     name = "combined"
 
     # Function: __init__
-    #
     # Params:
     #     extra (int): prefetch top_k + extra experts for the very next layer.
     #     depth (int): how many upcoming MoE layers to predict.
     #     profile_weight (float): weight w of the request profile in the blended score.
     #     min_prob (float): drop candidates whose blended score is below this.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Combines lookahead router probabilities (what the hidden state says now) with
     #     the request's routing profile (what this request has used so far).
-    #
     # Usage:
     #     make_predictor("combined:depth=2,profile_weight=0.3")
     #     CLI: --predictor combined   (the default for `generate`)
@@ -40,16 +36,12 @@ class CombinedPredictor(Predictor):
         self.min_prob = min_prob  # skip candidates whose blended score is below this
 
     # Function: bind
-    #
     # Params:
     #     ctx (ModelContext): model info.
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Binds this predictor and both of its parts to the model.
-    #
     # Usage:
     #     Called by load_offloaded_model.
     def bind(self, ctx) -> None:
@@ -58,48 +50,37 @@ class CombinedPredictor(Predictor):
         self.profile.bind(ctx)
 
     # Function: begin_request
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     None
-    #
     # Description:
     #     Resets the request profile.
-    #
     # Usage:
     #     Called by Runtime.begin_request().
-    def begin_request(self) -> None:
-        self.profile.begin_request()
+    def begin_request(self, prompt=None) -> None:
+        self.profile.begin_request(prompt)
 
     # Function: on_prefill_end
-    #
     # Params:
     #     none
-    #
     # Returns:
     #     list[(layer, expert)]: the profile's warm-up for the first layers.
-    #
     # Description:
     #     Same as PromptProfilePredictor.on_prefill_end.
-    #
     # Usage:
     #     Called by Runtime.end_prefill().
     def on_prefill_end(self):
         return self.profile.on_prefill_end()
 
     # Function: on_layer
-    #
     # Params:
     #     layer (int): current MoE layer.
     #     routing (Tensor [tokens, top_k]): experts chosen at this layer (updates the profile).
     #     residual (Tensor [tokens, H] | None): residual entering this layer's MoE block.
     #     decoding (bool): predictions are only made while decoding.
-    #
     # Returns:
     #     list[(layer, expert)]: predicted experts for the next `depth` layers, nearest first.
-    #
     # Description:
     #     For each upcoming layer n:
     #         g      = softmax(W_router(n) @ RMSNorm_n(r))      lookahead probabilities [E]
@@ -108,7 +89,6 @@ class CombinedPredictor(Predictor):
     #         keep the top k experts by score (k = top_k + extra for the next layer, else
     #         top_k), dropping those with score < min_prob.
     #     All depths' router scores come back to the host in one sync.
-    #
     # Usage:
     #     Called by Runtime.run_experts().
     def on_layer(self, layer, routing, residual, decoding):

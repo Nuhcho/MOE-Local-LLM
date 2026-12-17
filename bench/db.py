@@ -44,16 +44,12 @@ TABLES = {
 
 
 # Function: _type
-#
 # Params:
 #     col (str): column name.
-#
 # Returns:
 #     str: its SQLite type: TEXT (TEXT_COLS), INTEGER (started_ts, Grafana's time axis) or REAL.
-#
 # Description:
 #     Column types for CREATE TABLE.
-#
 # Usage:
 #     _type("decode_tok_s")  -> "REAL"
 def _type(col: str) -> str:
@@ -61,19 +57,15 @@ def _type(col: str) -> str:
 
 
 # Function: connect
-#
 # Params:
 #     db_path (str | Path): the SQLite file (created with its folder if missing).
-#
 # Returns:
 #     sqlite3.Connection: with every table in TABLES present and holding all its columns.
-#
 # Description:
 #     Creates missing tables, and adds columns that a newer suite version has but an older
 #     database lacks (ALTER TABLE ADD COLUMN), so old databases keep working. Uses SQLite's
 #     default rollback journal (not WAL): Grafana reads the file through a Docker bind mount,
 #     where WAL's shared-memory file doesn't work.
-#
 # Usage:
 #     con = connect("bench/results/suite.db")
 def connect(db_path) -> sqlite3.Connection:
@@ -92,19 +84,15 @@ def connect(db_path) -> sqlite3.Connection:
 
 
 # Function: _insert
-#
 # Params:
 #     con (sqlite3.Connection): open database.
 #     table (str): table name (a key of TABLES).
 #     rows (list[dict]): rows; missing columns and "" become NULL, extra keys are ignored.
-#
 # Returns:
 #     None
-#
 # Description:
 #     Inserts the rows with the table's column list from TABLES. "" (e.g. the suite's
 #     error column of a variant that worked) is stored as NULL, the same as a CSV import.
-#
 # Usage:
 #     _insert(con, "variants", [{"run_id": "r", "position": 0, "variant": "bf16"}])
 def _insert(con, table: str, rows) -> None:
@@ -114,16 +102,12 @@ def _insert(con, table: str, rows) -> None:
 
 
 # Function: _epoch
-#
 # Params:
 #     started (str): "YYYY-MM-DD HH:MM:SS" in local time (the suite's meta["started"]).
-#
 # Returns:
 #     int | None: unix seconds, or None if it doesn't parse.
-#
 # Description:
 #     Grafana's time axis needs a number; the suite stores a readable string.
-#
 # Usage:
 #     _epoch("2026-11-19 00:37:30")  -> 1795...
 def _epoch(started):
@@ -134,23 +118,19 @@ def _epoch(started):
 
 
 # Function: record_run
-#
 # Params:
 #     db_path (str | Path): the SQLite file.
 #     run_id (str): the run's id (its results folder name).
 #     meta (dict): the suite's run settings (config.json).
 #     summary (list[dict]): one row per variant (SUMMARY_COLS; failed variants too).
 #     prompt_rows (list[dict]): one row per (variant, prompt) (PROMPT_COLS).
-#
 # Returns:
 #     None
-#
 # Description:
 #     Replaces everything stored for run_id with these rows, in one transaction: deleting
 #     first makes it safe to call after every variant (the suite does), and readers see
 #     either the old or the new state, never half. position keeps the suite's order
 #     (reference first, prompts in file order) for the dashboard.
-#
 # Usage:
 #     record_run("bench/results/suite.db", "suite-20261119-003730", meta, summary, rows)
 def record_run(db_path, run_id: str, meta: dict, summary, prompt_rows) -> None:
@@ -172,18 +152,14 @@ def record_run(db_path, run_id: str, meta: dict, summary, prompt_rows) -> None:
 
 
 # Function: _parse
-#
 # Params:
 #     col (str): column name.
 #     value (str): the CSV cell.
-#
 # Returns:
 #     str | float | int | None: "" -> None; TEXT_COLS stay strings; others become int or float
 #         (a cell that isn't a number stays a string).
-#
 # Description:
 #     Undoes csv's everything-is-a-string, so imported runs match recorded ones.
-#
 # Usage:
 #     _parse("decode_tok_s", "12.43")  -> 12.43
 def _parse(col: str, value):
@@ -201,16 +177,12 @@ def _parse(col: str, value):
 
 
 # Function: load_dir
-#
 # Params:
 #     out (str | Path): a suite results folder (config.json, summary.csv, prompts.csv).
-#
 # Returns:
 #     (dict, list[dict], list[dict]): meta, summary rows, per-prompt rows.
-#
 # Description:
 #     Reads a finished (or partial) run back from its files.
-#
 # Usage:
 #     meta, summary, rows = load_dir("bench/results/suite-20261119-003730")
 def load_dir(out):
@@ -224,18 +196,14 @@ def load_dir(out):
 
 
 # Function: import_dirs
-#
 # Params:
 #     db_path (str | Path): the SQLite file.
 #     dirs (list[str | Path]): suite results folders; folders without config.json are skipped.
-#
 # Returns:
 #     list[str]: the run ids imported.
-#
 # Description:
 #     Backfills runs made before the suite wrote the database (or into another database).
 #     Importing a run again replaces it.
-#
 # Usage:
 #     import_dirs("bench/results/suite.db", sorted(Path("bench/results").glob("suite-*")))
 def import_dirs(db_path, dirs) -> list[str]:
@@ -250,17 +218,13 @@ def import_dirs(db_path, dirs) -> list[str]:
 
 
 # Function: main
-#
 # Params:
 #     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
-#
 # Returns:
 #     list[str]: the imported run ids.
-#
 # Description:
 #     `dashboard import [DIR ...] [--db FILE]`: imports the given results folders (default:
 #     every bench/results/suite-*) into the dashboard database, and says how to open Grafana.
-#
 # Usage:
 #     python main.py dashboard import
 def main(argv=None):

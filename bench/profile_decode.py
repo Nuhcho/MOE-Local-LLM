@@ -35,17 +35,13 @@ DEFAULT_PROMPT = ("Explain how a CPU cache works, in simple terms. Cover what a 
 
 
 # Function: _device_us
-#
 # Params:
 #     evt: a torch.profiler key-average entry.
-#
 # Returns:
 #     float: its own device time in µs: a kernel's or copy's duration, or for a CPU-side op,
 #         the kernels and copies it launched directly.
-#
 # Description:
 #     torch renamed cuda_* to device_* in 2.4; this reads whichever exists.
-#
 # Usage:
 #     gpu_us = sum(_device_us(e) for e in prof.key_averages())
 def _device_us(evt) -> float:
@@ -53,21 +49,17 @@ def _device_us(evt) -> float:
 
 
 # Function: profile_one
-#
 # Params:
 #     args (argparse.Namespace): store, device, budgets, prompt, warmup, steps, workers, kv_gpu_gb.
 #     predictor (str): predictor spec, e.g. "none" or "combined".
 #     out_dir (Path): where the Chrome trace is written.
-#
 # Returns:
 #     dict: per-step timings (wall, profiled, GPU busy, outside MoE), per-label CPU ms and
 #         calls, the top ops by CPU and by device time, budgets and the trace file name.
-#
 # Description:
 #     Runs greedy decoding by hand (same calls as Engine.generate_ids) so that only decode
 #     steps are timed and profiled. Every step ends with a stream synchronize, so step times
 #     include all queued GPU work.
-#
 # Usage:
 #     row = profile_one(args, "combined", Path("bench/results/profile-x"))
 def profile_one(args, predictor: str, out_dir: Path) -> dict:
@@ -153,18 +145,14 @@ def profile_one(args, predictor: str, out_dir: Path) -> dict:
 
 
 # Function: format_report
-#
 # Params:
 #     rows (list[dict]): profile_one results.
 #     header (str): first line (store, device, steps).
-#
 # Returns:
 #     str: the human-readable report.
-#
 # Description:
 #     One block per predictor: step timings, the labelled spans as ms and % of the profiled
 #     step, and the top ops by CPU and device time.
-#
 # Usage:
 #     print(format_report(rows, "store=... steps=8"))
 def format_report(rows: list[dict], header: str) -> str:

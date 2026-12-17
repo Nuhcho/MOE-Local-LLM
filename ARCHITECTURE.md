@@ -928,6 +928,12 @@ for almost every turn, because short messages rarely share content words (Pearso
 routing drift). Next: subtract a per-message noise floor from routing drift, and set `w_text`
 to 0 or replace word overlap with something that works on short messages.
 
+Rerun (`convo-20261216-200403`, same settings): recall, GB read and every per-turn drift value
+were identical (the replay is deterministic); tok/s moved: none 5.88, combined 6.59, semantic 8.32.
+`combined` lost 20% with the same reads and less stall, so the time went to CPU-side work, not
+loading. The speed ranking between `combined` and `semantic` is therefore not settled by these
+runs; the deterministic metrics (recall 0.693 vs 0.679) slightly favour `combined`.
+
 ## 13. Tests (`tests/`)
 
 All tests use tiny random models built by `conftest.make_tiny` (4 architectures, H = 32), so no

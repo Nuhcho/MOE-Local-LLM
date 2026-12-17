@@ -13,7 +13,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "psycopg[binary]>=3.2"]
+# fused NF4 dequant kernel (moeprefetch/nf4_kernel.py); without it the torch path is used
+triton = ["triton; sys_platform != 'win32'", "triton-windows>=3.7,<3.8; sys_platform == 'win32'"]
+# the suite's dashboard database (bench/db.py, PostgreSQL)
+dashboard = ["psycopg[binary]>=3.2"]
 
 [tool.setuptools]
 packages = ["moeprefetch", "moeprefetch.predictors"]

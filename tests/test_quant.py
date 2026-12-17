@@ -15,6 +15,7 @@ from moeprefetch.adapters import get_adapter
 from moeprefetch.cache import ExpertCache, slots_for_budget
 from moeprefetch.convert import convert
 from moeprefetch.model import load_offloaded_model
+from moeprefetch import nf4_kernel
 from moeprefetch.quant import (NF4, Dequantizer, dequantize, nf4_quantize, pack_nibbles,
                                split_quant_record, unpack_nibbles)
 from moeprefetch.store import ExpertStore, StoreLayout
@@ -146,6 +147,33 @@ def test_cuda_dequant_bitwise_equals_cpu(dtype):
     assert torch.equal(gpu.cpu(), cpu)
     gpu_codes, _ = nf4_quantize(w.cuda())  # quantizing on the GPU gives the same codes
     assert torch.equal(gpu_codes.cpu(), codes)
+
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and nf4_kernel.AVAILABLE), reason="needs a GPU and Triton")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("n_groups,group", [(1, 64), (3 * 37, 64), (4096 * 3 // 64 + 5, 64), (50, 128)])
+def test_fused_kernel_bitwise_equals_torch_path(dtype, n_groups, group):
+    g = torch.Generator().manual_seed(n_groups)
+    w = torch.randn(n_groups * group, generator=g)
+    w[:group] = 0  # an all-zero group
+    if n_groups > 2:
+        w[group:2 * group] *= 3e4  # huge scale: bf16/fp16 rounding (and fp16 overflow) paths
+        w[2 * group:3 * group] *= 1e-6  # tiny scale
+    codes, absmax = nf4_quantize(w, group)
+    pad = torch.full((4096,), 0xAB, dtype=torch.uint8)  # device slots are padded records
+    record = torch.cat([codes, absmax.view(torch.uint8), pad]).cuda()
+    fused = torch.full((w.numel(),), 7.0, dtype=dtype, device="cuda")
+    plain = torch.empty_like(fused)
+    Dequantizer(w.numel(), group, "cuda").dequantize_into(record, fused)
+    Dequantizer(w.numel(), group, "cuda", fused=False).dequantize_into(record, plain)
+    assert torch.equal(fused.cpu().view(torch.uint8), plain.cpu().view(torch.uint8))  # bit patterns
+
+
+def test_fused_kernel_off_on_cpu_and_by_flag():
+    out = torch.empty(64)
+    assert not nf4_kernel.usable(out)  # CPU tensors keep the torch path
+    assert Dequantizer(64, 64, "cpu", fused=False).fused is False
 
 
 # ---- layout and converter -----------------------------------------------------------

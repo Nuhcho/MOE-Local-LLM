@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import torch
 
+from . import nf4_kernel
+
 # The 16 NF4 levels, exactly as in bitsandbytes / the QLoRA paper (sorted, -1 .. 1, includes 0).
 NF4 = torch.tensor([
     -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
@@ -129,15 +131,20 @@ class Dequantizer:
     #     numel (int): weights per expert (3 * I * H).
     #     group_size (int): G.
     #     device (torch.device | str): where records live and weights are produced.
+    #     fused (bool | None): use the fused Triton kernel (nf4_kernel) when it can write
+    #         the output. None = whenever available; False = always the torch path.
     # Returns:
     #     None
     # Description:
-    #     Builds the byte -> (low level, high level) table on the device once.
+    #     Builds the byte -> (low level, high level) table and the 16 NF4 levels on the
+    #     device once.
     # Usage:
     #     dq = Dequantizer(layout.numel, layout.group_size, cache.device)
-    def __init__(self, numel: int, group_size: int, device):
+    def __init__(self, numel: int, group_size: int, device, fused: bool | None = None):
         self.numel, self.group_size = numel, group_size
         self.table = _pair_table(device)
+        self.levels = NF4.to(device)
+        self.fused = fused is not False
 
     # Function: dequantize_into
     # Params:
@@ -150,10 +157,14 @@ class Dequantizer:
     #     viewed as [numel/G, G] they are multiplied by their group scale in float32 (one
     #     rounding), then cast into `out` (a second rounding if `out` isn't float32). The
     #     same two operations run on every device, so CPU and GPU results are bitwise equal.
+    #     On CUDA/ROCm with Triton, nf4_kernel does the same math in one pass (read the
+    #     packed record once, write `out` once); the result is bitwise equal.
     # Usage:
     #     dq.dequantize_into(dev_buf[slot], scratch)
     def dequantize_into(self, record: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         codes, absmax = split_quant_record(record, self.numel, self.group_size)
+        if self.fused and nf4_kernel.usable(out):
+            return nf4_kernel.dequantize_into(codes, absmax, self.levels, out, self.group_size)
         levels = self.table.index_select(0, codes.int())  # [numel/2, 2]
         w = levels.view(-1, self.group_size) * absmax[:, None]  # w' = a_g * NF4[code]
         out.copy_(w.view(-1))

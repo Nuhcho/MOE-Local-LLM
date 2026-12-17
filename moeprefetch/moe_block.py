@@ -62,6 +62,7 @@ class Runtime:
         self.decoding = False
         self.residuals: dict[int, torch.Tensor] = {}  # layer -> residual entering its MoE block
         self.predicted: dict[int, set[int]] = {}  # layer -> experts predicted before it ran
+        self.pred_by_layer: dict[int, list[int]] = {}  # layer -> [hits, demand] over decode (recall per layer)
         self.profile = False  # True: label hot-path spans for torch.profiler (see label())
         # NF4 decode: multiply straight from the packed weights, all of a layer's experts in two
         # launches (nf4_kernel.LayerDecoder; equal up to rounding) instead of unpacking each
@@ -148,8 +149,15 @@ class Runtime:
             cache.prefetch(keys, urgent=True)  # this layer's experts are known now: most urgent
         if self.decoding:  # score the predictions made for this layer, independent of cache size
             m = cache.metrics
+            hits = len(self.predicted.pop(layer, set()).intersection(experts))  # |predicted ∩ needed|
             m.pred_demand += len(experts)  # |needed|
-            m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))  # |predicted ∩ needed|
+            m.pred_hits += hits
+            if layer == self.ctx.moe_layers[0]:
+                m.pred_demand_l0 += len(experts)
+                m.pred_hits_l0 += hits
+            tally = self.pred_by_layer.setdefault(layer, [0, 0])
+            tally[0] += hits
+            tally[1] += len(experts)
         with label(self, "moe.predictor"):
             predicted = self.predictor.on_layer(layer, topi_cpu, self.residuals.get(layer), self.decoding)
             for l, e in predicted:

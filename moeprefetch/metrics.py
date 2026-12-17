@@ -25,6 +25,10 @@ class Metrics:
     # predictor accuracy (decode only): of the experts each layer needed, how many were predicted
     pred_demand: int = 0
     pred_hits: int = 0
+    # ...of which at the first MoE layer, which nothing predicts within a token (lookahead only
+    # looks forward), so recall without it shows what the predictor can actually reach
+    pred_demand_l0: int = 0
+    pred_hits_l0: int = 0
 
     # KV cache streaming (StreamingKVCache; all zero with the plain DynamicCache)
     kv_steps: int = 0  # forward steps (1 prefill + 1 per decoded token)
@@ -106,6 +110,22 @@ class Metrics:
     @property
     def pred_recall(self) -> float:
         return self.pred_hits / self.pred_demand if self.pred_demand else 0.0
+
+    # Function: pred_recall_after_l0
+    # Params:
+    #     none
+    # Returns:
+    #     float: recall over every layer but the first: (pred_hits - pred_hits_l0) /
+    #         (pred_demand - pred_demand_l0).
+    # Description:
+    #     The first layer of each token is almost never predicted (except right after
+    #     prefill), which caps pred_recall at about (L-1)/L; this leaves it out.
+    # Usage:
+    #     print(engine.metrics.pred_recall_after_l0)
+    @property
+    def pred_recall_after_l0(self) -> float:
+        d = self.pred_demand - self.pred_demand_l0
+        return (self.pred_hits - self.pred_hits_l0) / d if d else 0.0
 
     # Function: decode_tps
     # Params:

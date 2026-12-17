@@ -21,13 +21,33 @@ class PromptInfo:
     """What a predictor may know about a request's text, given to Predictor.begin_request.
 
     Predictors otherwise only see routing. Chat front-ends re-send the whole conversation
-    each turn, so `text` is just the newest user message and `n_user_tokens` says how many
-    of the prompt's last tokens it covers (roughly; chat templates add a few tokens).
+    each turn, so `text` is just the newest user message. `user_span` is its exact token range
+    in the prompt when the caller can find it (ChatSession does); otherwise `n_user_tokens`
+    gives its length, and predictors take that many of the prompt's last tokens (roughly: in a
+    transcript the prompt ends with a few template tokens such as "\nAssistant:").
     """
 
     n_tokens: int  # prompt length in tokens (the whole prefill)
     text: str | None = None  # the newest user message, if the caller knows it
-    n_user_tokens: int | None = None  # tokens of `text`, i.e. the tail of the prompt
+    n_user_tokens: int | None = None  # tokens of `text`
+    user_span: tuple[int, int] | None = None  # [start, end) of `text` in the prompt's tokens
+
+    # Function: span
+    # Params:
+    #     n (int): prompt tokens actually routed (normally n_tokens).
+    #     default (int): tail length when nothing is known.
+    # Returns:
+    #     (int, int): [start, end) of the newest user message: user_span if known, else the
+    #         last n_user_tokens (or `default`) tokens; clipped to [0, n), never empty.
+    # Usage:
+    #     s, e = prompt.span(routing.shape[0], 32)
+    def span(self, n: int, default: int) -> tuple[int, int]:
+        if self.user_span is not None:
+            s, e = max(0, self.user_span[0]), min(n, self.user_span[1])
+            if e > s:
+                return s, e
+        k = min(n, self.n_user_tokens or default)
+        return n - max(k, 1), n
 
 
 @dataclass

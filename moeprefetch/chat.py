@@ -604,6 +604,39 @@ class _Stream:
             self.printed = end
 
 
+# Function: user_token_span
+# Params:
+#     tokenizer: the model's tokenizer (needs a fast tokenizer for offsets).
+#     text (str): the rendered prompt.
+#     ids (list[int]): the prompt's token ids (text tokenized, maybe with special tokens added).
+#     user (str): the newest user message.
+# Returns:
+#     (int, int) | None: [start, end) of the message's tokens in ids; None if the tokenizer
+#         has no offsets, the message isn't in the text, or text doesn't tokenize back to ids.
+# Description:
+#     Finds the message's last occurrence in the text, then maps characters to tokens with
+#     the offset mapping. Tokens that straddle the edge (e.g. " Hello" after "User:") count.
+# Usage:
+#     span = user_token_span(tok, prompt_text, ids, "How do I sort a list?")
+def user_token_span(tokenizer, text: str, ids, user: str):
+    user = user.strip()
+    c0 = text.rfind(user)
+    if not user or c0 < 0 or not getattr(tokenizer, "is_fast", False):
+        return None
+    try:
+        enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    except Exception:  # some tokenizers can't give offsets
+        return None
+    toks, offsets = list(enc["input_ids"]), enc["offset_mapping"]
+    ids = list(ids)
+    shift = len(ids) - len(toks)  # special tokens the tokenizer or template put in front
+    if shift < 0 or ids[shift:] != toks:
+        return None
+    c1 = c0 + len(user)
+    hit = [i for i, (a, b) in enumerate(offsets) if b > c0 and a < c1]
+    return (hit[0] + shift, hit[-1] + 1 + shift) if hit else None
+
+
 class ChatSession:
     """A multi-turn conversation on top of one loaded Engine."""
 
@@ -630,6 +663,7 @@ class ChatSession:
         self.temperature = temperature
         self.system = system
         self.history: list[dict] = []
+        self.user_span: tuple[int, int] | None = None  # newest user message in the last prompt (build_ids)
         self.interrupted = False
         self.last_stats: dict = {}
         self.stop_ids = self._stop_ids()
@@ -672,11 +706,14 @@ class ChatSession:
             if self.mode == "chat":
                 msgs = ([{"role": "system", "content": self.system}] if self.system else []) + self.history
                 ids = self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True, return_dict=False)
+                text = self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
             else:
                 text = RAW_HEADER + "".join(
                     ("User: " if m["role"] == "user" else "Assistant: ") + m["content"].strip() + "\n"
                     for m in self.history) + "Assistant:"
                 ids = self.tokenizer(text).input_ids
+            last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), None)
+            self.user_span = user_token_span(self.tokenizer, text, ids, last_user) if last_user else None
             if len(ids) + self.max_new_tokens <= self.max_context or len(self.history) <= 1:
                 return torch.tensor([ids], device=self.engine.device)
             self.history = self.history[2:]  # forget the oldest user/assistant pair
@@ -715,7 +752,8 @@ class ChatSession:
             old = None
         try:
             self.engine.generate_ids(ids, self.max_new_tokens, self.temperature,
-                                     stop_at_eos=False, on_token=on_token, user_text=text)
+                                     stop_at_eos=False, on_token=on_token, user_text=text,
+                                     user_span=self.user_span)
         finally:
             if old is not None:
                 signal.signal(signal.SIGINT, old)

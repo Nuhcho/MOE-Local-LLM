@@ -28,9 +28,10 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
 
 from .base import Predictor
-from .style import style_of, style_prior, text_drift
+from .style import char_drift, style_of, style_prior, text_drift
 
 LN2 = math.log(2.0)
 
@@ -84,11 +85,12 @@ class SemanticPredictor(Predictor):
     def __init__(self, depth: int = 1, extra: int = 0, min_prob: float = 0.0, chunk: int = 32,
                  d_min: float = 0.8, d_max: float = 0.97, lam_max: float = 1.0,
                  w_text: float = 0.25, ema: float = 0.5, carry: float = 0.5,
-                 prior: float = 0.5, warm_layers: int = 4):
+                 prior: float = 0.5, warm_layers: int = 4, fixed_drift: float = -1.0):
         self.depth, self.extra, self.min_prob, self.chunk = depth, extra, min_prob, chunk
         self.d_min, self.d_max, self.lam_max = d_min, d_max, lam_max
         self.w_text, self.ema, self.carry, self.prior = w_text, ema, carry, prior
         self.warm_layers = warm_layers
+        self.fixed_drift = fixed_drift  # >= 0: use this δ everywhere (oracle / ablation runs)
 
     def bind(self, ctx) -> None:
         super().bind(ctx)
@@ -108,6 +110,9 @@ class SemanticPredictor(Predictor):
         self.drift: float | None = None  # running δ for this user; None before any request
         self.prev_style = None
         self.prev_tail: dict[int, torch.Tensor] = {}  # previous user message's routing
+        self.prev_floor: dict[int, float] = {}  # its routing noise floor, per layer
+        self.prev_emb: dict[int, torch.Tensor] = {}  # its mean hidden state at the probe layers
+        self.prev_text: str | None = None
         self.session: dict[int, torch.Tensor] = {}  # previous request's final profile
         self.active = False  # a request has started since the last snapshot
         self.last: dict = {}  # what the last request measured (for reports and tests)
@@ -133,7 +138,9 @@ class SemanticPredictor(Predictor):
         self.style = style_of(text) if text else None
         self.text_d = (text_drift(self.prev_style, self.style)
                        if self.style is not None and self.prev_style is not None else None)
-        if self.drift is not None:
+        if self.fixed_drift >= 0:
+            self.start_drift = self.fixed_drift
+        elif self.drift is not None:
             self.start_drift = self.drift
         else:  # a new user: first guess from how the first message is written
             self.start_drift = style_prior(self.style, self.prior) if self.style else self.prior
@@ -143,6 +150,12 @@ class SemanticPredictor(Predictor):
         self.tail: dict[int, torch.Tensor] = {}
         self.prompt_drifts: list[float] = []  # per layer: drift between prompt chunks
         self.turn_drifts: list[float] = []  # per layer: drift from the previous user message
+        self.floor: dict[int, float] = {}  # per layer: JS between the message's even and odd tokens
+        self.emb: dict[int, torch.Tensor] = {}  # probe layer -> mean hidden state of the message
+        self.emb_floor: dict[int, float] = {}  # probe layer -> cosine distance, even vs odd tokens
+        self.sig: dict[int, dict] = {}  # per layer: raw / session drifts (for the report)
+        L = self.ctx.moe_layers
+        self.probes = sorted({L[len(L) // 2], L[(3 * len(L)) // 4]})  # middle and 3/4 depth
 
     # Function: begin_request
     # Params:
@@ -158,6 +171,10 @@ class SemanticPredictor(Predictor):
         if self.active:
             self.session = {l: _norm(p) for l, p in self.P.items() if p.sum() > 0}
             self.prev_tail = dict(self.tail) or self.prev_tail
+            self.prev_floor = dict(self.floor) or self.prev_floor
+            self.prev_emb = dict(self.emb) or self.prev_emb
+            if self.prompt is not None and self.prompt.text:
+                self.prev_text = self.prompt.text
         self.active = True
         self._start_request(prompt)
 
@@ -183,7 +200,7 @@ class SemanticPredictor(Predictor):
     def on_layer(self, layer, routing, residual, decoding):
         E = self.ctx.num_experts
         if not decoding:
-            self._prefill_layer(layer, routing.long().view(routing.shape[0], -1), E)
+            self._prefill_layer(layer, routing.long().view(routing.shape[0], -1), E, residual)
             return []
         c = torch.bincount(routing.flatten(), minlength=E).float()
         P = self.P[layer]
@@ -202,7 +219,7 @@ class SemanticPredictor(Predictor):
             keys += [(nxt, e) for e, v in zip(idx.tolist(), vals.tolist()) if v >= self.min_prob]
         return keys
 
-    def _prefill_layer(self, layer: int, routing: torch.Tensor, E: int) -> None:
+    def _prefill_layer(self, layer: int, routing: torch.Tensor, E: int, residual=None) -> None:
         n = routing.shape[0]
         onehot = torch.zeros(n, E).scatter_(1, routing, 1.0)  # [tokens, E] picks per token
         qs = [_norm(onehot[s:s + self.chunk].sum(0)) for s in range(0, n, self.chunk)]
@@ -212,14 +229,26 @@ class SemanticPredictor(Predictor):
         m = len(qs)
         weights = [rho ** (m - 1 - j) for j in range(m)]  # newest chunk has weight 1
         P = _norm(sum(w * q for w, q in zip(weights, qs)))
-        n_user = (self.prompt.n_user_tokens if self.prompt is not None else None) or self.chunk
-        tail = _norm(onehot[-min(n, n_user):].sum(0))
+        s, e = self.prompt.span(n, self.chunk) if self.prompt is not None else (n - min(n, self.chunk), n)
+        user = onehot[s:e]
+        tail = _norm(user.sum(0))
+        if e - s >= 4:  # sampling noise: two halves of the same message (even / odd tokens)
+            self.floor[layer] = js_drift(_norm(user[0::2].sum(0)), _norm(user[1::2].sum(0)))
+        if layer in self.probes and residual is not None and residual.shape[0] == n:
+            h = residual[s:e].float()
+            self.emb[layer] = h.mean(0).cpu()
+            if e - s >= 4:
+                self.emb_floor[layer] = 1 - float(F.cosine_similarity(h[0::2].mean(0), h[1::2].mean(0), dim=0))
         drift = self.start_drift
         if layer in self.prev_tail:
             drift = js_drift(self.prev_tail[layer], tail)
             self.turn_drifts.append(drift)
+            self.sig[layer] = {"raw": drift, "floor": self.floor.get(layer),
+                               "floor_prev": self.prev_floor.get(layer),
+                               "sess": js_drift(self.session[layer], tail) if layer in self.session else None}
         if layer in self.session:
-            P = _norm(P + self.carry * (1 - drift) * self.session[layer])
+            same = 1 - (self.fixed_drift if self.fixed_drift >= 0 else drift)
+            P = _norm(P + self.carry * same * self.session[layer])
         self.P[layer] = P
         self.tail[layer] = tail
 
@@ -236,13 +265,54 @@ class SemanticPredictor(Predictor):
     #     then sets the decode-time d and λ from δ.
     # Usage:
     #     Called by Runtime.end_prefill().
+    # Function: _signals
+    # Params:
+    #     none
+    # Returns:
+    #     dict: every candidate drift signal of this request (None when not measurable), for
+    #         bench/conversations.py's turns.csv:
+    #           sig_route_raw / _deep     mean JS(previous message, this one), all / deep layers
+    #           sig_floor / sig_floor_prev mean noise floor of this / the previous message
+    #           sig_route_sess / _deep    mean JS(session profile, this message)
+    #           sig_hid_<layer>           1 - cos(mean hidden state, previous message's)
+    #           sig_hid_floor_<layer>     the same between this message's even and odd tokens
+    #           sig_char                  character 3-gram drift of the texts
+    #           sig_text_jacc             the word-overlap + style drift (text_drift)
+    #           n_user                    tokens in this message
+    # Usage:
+    #     self.last.update(self._signals())
+    def _signals(self) -> dict:
+        def mean(vals):
+            vals = [v for v in vals if v is not None]
+            return sum(vals) / len(vals) if vals else None
+        L = self.ctx.moe_layers
+        deep = set(L[len(L) // 2 :])
+        sig = self.sig
+        out = {"sig_route_raw": mean(v["raw"] for v in sig.values()),
+               "sig_route_raw_deep": mean(v["raw"] for l, v in sig.items() if l in deep),
+               "sig_floor": mean(self.floor.values()) if self.floor else None,
+               "sig_floor_prev": mean(v["floor_prev"] for v in sig.values()),
+               "sig_route_sess": mean(v["sess"] for v in sig.values()),
+               "sig_route_sess_deep": mean(v["sess"] for l, v in sig.items() if l in deep),
+               "sig_text_jacc": self.text_d,
+               "sig_char": (char_drift(self.prev_text, self.prompt.text)
+                            if self.prev_text and self.prompt is not None and self.prompt.text else None)}
+        for l in self.probes:
+            out[f"sig_hid_{l}"] = (1 - float(F.cosine_similarity(self.prev_emb[l], self.emb[l], dim=0))
+                                   if l in self.prev_emb and l in self.emb else None)
+            out[f"sig_hid_floor_{l}"] = self.emb_floor.get(l)
+        if self.prompt is not None:
+            s, e = self.prompt.span(self.prompt.n_tokens, self.chunk)
+            out["n_user"] = e - s
+        return out
+
     def on_prefill_end(self):
         drifts = self.turn_drifts or self.prompt_drifts
         route = sum(drifts) / len(drifts) if drifts else None
         parts = [(1 - self.w_text, route), (self.w_text, self.text_d)]
         parts = [(w, v) for w, v in parts if v is not None]
         obs = sum(w * v for w, v in parts) / sum(w for w, _ in parts) if parts else None
-        if obs is None:
+        if self.fixed_drift >= 0 or obs is None:
             self.drift = self.start_drift
         elif self.drift is None:
             self.drift = 0.5 * self.start_drift + 0.5 * obs
@@ -251,6 +321,7 @@ class SemanticPredictor(Predictor):
         self.d, self.lam = self.params(self.drift)
         self.last = {"route_drift": route, "text_drift": self.text_d, "observed": obs,
                      "drift": self.drift, "d": self.d, "lam": self.lam}
+        self.last.update(self._signals())
         if self.style is not None:
             self.prev_style = self.style
         n = self.ctx.top_k

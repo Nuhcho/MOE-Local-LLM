@@ -106,3 +106,37 @@ def text_drift(prev: Style, cur: Style, w_words: float = 0.7) -> float:
 #     drift = style_prior(style_of(first_message))
 def style_prior(s: Style, base: float = 0.5) -> float:
     return min(0.8, max(0.2, base + 0.2 * s.question - 0.2 * s.code))
+
+
+# Function: char_ngrams
+# Params:
+#     text (str): a message.
+#     n (int): n-gram length.
+# Returns:
+#     dict[str, int]: counts of lower-case character n-grams (whitespace squeezed, padded).
+# Description:
+#     Works on very short messages, typos and other languages, where word overlap fails.
+# Usage:
+#     char_ngrams("Sort a list")  -> {" so": 1, "sor": 1, ...}
+def char_ngrams(text: str, n: int = 3) -> dict:
+    t = " " + re.sub(r"\s+", " ", text.lower()).strip() + " "
+    out: dict = {}
+    for i in range(len(t) - n + 1):
+        g = t[i : i + n]
+        out[g] = out.get(g, 0) + 1
+    return out
+
+
+# Function: char_drift
+# Params:
+#     prev (str), cur (str): two messages.
+# Returns:
+#     float in [0, 1]: 1 - cosine similarity of their character 3-gram counts.
+# Usage:
+#     char_drift("sort a list", "sort it in reverse")
+def char_drift(prev: str, cur: str) -> float:
+    a, b = char_ngrams(prev), char_ngrams(cur)
+    dot = sum(v * b.get(k, 0) for k, v in a.items())
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    return 1.0 - dot / (na * nb) if na and nb else 1.0

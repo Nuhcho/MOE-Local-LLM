@@ -26,11 +26,12 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).parent
-COUNTERS = ["tokens", "decode_s", "prefill_s", "pred_hits", "pred_demand", "device_hits",
-            "late_prefetch", "host_hits", "misses", "bytes_read", "stall_s"]
-TURN_COLS = ["predictor", "conversation", "persona", "turn", "tokens", "tok_s", "prefill_s",
-             "recall", "hit_rate", "misses", "gb_read", "stall_s",
-             "route_drift", "text_drift", "drift", "d", "lam"]
+COUNTERS = ["tokens", "decode_s", "prefill_s", "pred_hits", "pred_demand", "pred_hits_l0",
+            "pred_demand_l0", "device_hits", "late_prefetch", "host_hits", "misses", "bytes_read",
+            "stall_s"]
+TURN_COLS = ["predictor", "conversation", "persona", "set", "turn", "switch", "tokens", "tok_s", "prefill_s",
+             "recall", "recall_x0", "hit_rate", "misses", "gb_read", "stall_s",
+             "route_drift", "text_drift", "drift", "d", "lam"]  # + any other key of predictor.last
 
 
 # Function: load_conversations
@@ -85,17 +86,20 @@ def run_predictor(args, predictor: str, convos: list[dict]) -> list[dict]:
                 d = {k: v - before[k] for k, v in _snap(m).items()}
                 lookups = d["device_hits"] + d["late_prefetch"] + d["host_hits"] + d["misses"]
                 last = getattr(pred, "last", {}) if predictor.startswith("semantic") else {}
+                hx, dx = d["pred_hits"] - d["pred_hits_l0"], d["pred_demand"] - d["pred_demand_l0"]
+                switch = convo.get("switch", [None] * len(convo["turns"]))[i]
                 rows.append({
+                    **last,
                     "predictor": predictor, "conversation": convo["id"],
-                    "persona": convo["persona"], "turn": i + 1, "tokens": d["tokens"],
+                    "persona": convo["persona"], "set": convo.get("set"), "turn": i + 1, "switch": switch, "tokens": d["tokens"],
                     "tok_s": d["tokens"] / d["decode_s"] if d["decode_s"] else 0.0,
                     "decode_s": d["decode_s"], "prefill_s": d["prefill_s"],
                     "pred_hits": d["pred_hits"], "pred_demand": d["pred_demand"],
                     "recall": d["pred_hits"] / d["pred_demand"] if d["pred_demand"] else 0.0,
+                    "pred_hits_x0": hx, "pred_demand_x0": dx, "recall_x0": hx / dx if dx else 0.0,
                     "device_hits": d["device_hits"], "lookups": lookups,
                     "hit_rate": d["device_hits"] / lookups if lookups else 0.0,
                     "misses": d["misses"], "gb_read": d["bytes_read"] / 1e9, "stall_s": d["stall_s"],
-                    **{k: last.get(k) for k in ("route_drift", "text_drift", "drift", "d", "lam")},
                 })
     finally:
         engine.close()
@@ -126,6 +130,7 @@ def summarize(rows: list[dict]) -> list[dict]:
                 "predictor": p, "persona": g, "turns": len(rs), "tokens": s("tokens"),
                 "tok_s": s("tokens") / s("decode_s") if s("decode_s") else 0.0,
                 "recall": s("pred_hits") / s("pred_demand") if s("pred_demand") else 0.0,
+                "recall_x0": s("pred_hits_x0") / s("pred_demand_x0") if s("pred_demand_x0") else 0.0,
                 "hit_rate": s("device_hits") / s("lookups") if s("lookups") else 0.0,
                 "gb_read": s("gb_read"), "stall_s": s("stall_s"),
             })
@@ -156,11 +161,13 @@ def _pearson(xs, ys):
 #     print(format_report(rows, summarize(rows), "..."))
 def format_report(rows: list[dict], summary: list[dict], header: str) -> str:
     f = lambda v, n=3: "-" if v is None else f"{v:.{n}f}"
-    out = [header, "", f"{'predictor':28} {'persona':9} {'turns':>5} {'tok/s':>7} {'recall':>7} "
-                       f"{'hit':>6} {'GB read':>8} {'stall s':>8}"]
+    out = [header, "", "recall-L0 = recall without the first layer, which nothing predicts", "",
+           f"{'predictor':28} {'persona':9} {'turns':>5} {'tok/s':>7} {'recall':>7} {'rec-L0':>7} "
+           f"{'hit':>6} {'GB read':>8} {'stall s':>8}"]
     for s in summary:
         out.append(f"{s['predictor'][:28]:28} {s['persona']:9} {s['turns']:5d} {s['tok_s']:7.2f} "
-                   f"{s['recall']:7.3f} {s['hit_rate']:6.3f} {s['gb_read']:8.1f} {s['stall_s']:8.1f}")
+                   f"{s['recall']:7.3f} {s['recall_x0']:7.3f} {s['hit_rate']:6.3f} {s['gb_read']:8.1f} "
+                   f"{s['stall_s']:8.1f}")
     sem = [r for r in rows if r["predictor"].startswith("semantic")]
     if sem:
         out += ["", "semantic predictor, per turn: route drift / text drift -> running drift (d, lam)"]
@@ -210,7 +217,9 @@ def main(argv=None):
               f"gpu={args.gpu_expert_gb or 'default'}  host={args.host_expert_gb or 'default'}")
     report = format_report(rows, summary, header)
     with open(out_dir / "turns.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, TURN_COLS, extrasaction="ignore")
+        extra = sorted({k for r in rows for k in r} - set(TURN_COLS) - {"decode_s", "pred_hits", "pred_demand",
+                       "pred_hits_x0", "pred_demand_x0", "device_hits", "lookups"})
+        w = csv.DictWriter(f, TURN_COLS + extra, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
     with open(out_dir / "summary.csv", "w", newline="", encoding="utf-8") as f:

@@ -115,6 +115,7 @@ def main(argv=None) -> None:
     sub.add_parser("compare", help="chat with one variant, replay the prompts on the other, compare")
     sub.add_parser("quality", help="compare two stores' outputs (e.g. bf16 vs nf4): KL, top-1, perplexity")
     sub.add_parser("dashboard", help="dashboard import: load suite results into SQLite for the Grafana dashboard")
+    sub.add_parser("drift", help="which semantic drift signal predicts topic switches (AUC), from a convo run's turns.csv")
     sub.add_parser("convo", help="replay scripted multi-turn conversations per predictor (focused vs topic-switching users)")
     sub.add_parser("profile", help="torch.profiler over a few decode steps: where the time per token goes")
     sub.add_parser("suite", help="run a prompt set through every variant (bf16, nf4, KV streaming, plain transformers); speed + quality CSVs")
@@ -152,6 +153,10 @@ def main(argv=None) -> None:
         from bench.conversations import main as convo_main
 
         return convo_main(argv[1:])
+    if argv[:1] == ["drift"]:  # and drift
+        from bench.drift_analysis import main as drift_main
+
+        return drift_main(argv[1:])
     args = p.parse_args(argv)
     args.fn(args)
 

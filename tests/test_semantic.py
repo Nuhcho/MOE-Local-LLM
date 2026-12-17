@@ -130,3 +130,52 @@ def test_engine_passes_user_text_and_resets(tmp_path):
 def test_make_predictor_params():
     p = make_predictor("semantic:w_text=0.0,lam_max=0.8,chunk=16")
     assert isinstance(p, SemanticPredictor) and p.w_text == 0.0 and p.lam_max == 0.8 and p.chunk == 16
+
+
+def test_prompt_span_prefers_exact_user_span():
+    p = PromptInfo(42, "Can I sort it in reverse order?", 8, (32, 40))
+    assert p.span(42, 32) == (32, 40)
+    assert PromptInfo(42, "x", 8).span(42, 32) == (34, 42)  # fallback: last n_user tokens
+    assert PromptInfo(10, None, None).span(10, 32) == (0, 10)
+    assert PromptInfo(42, "x", 8, (40, 99)).span(42, 32) == (40, 42)  # clipped to the prompt
+
+
+def test_user_token_span_finds_the_newest_message():
+    from transformers import AutoTokenizer
+
+    from moeprefetch.chat import user_token_span
+
+    try:
+        tok = AutoTokenizer.from_pretrained("gpt2")
+    except Exception:
+        pytest.skip("gpt2 tokenizer not cached")
+    text = "User: sort a list\nAssistant: use sorted\nUser: sort a list\nAssistant:"
+    ids = tok(text).input_ids
+    s, e = user_token_span(tok, text, ids, "sort a list")
+    assert tok.decode(ids[s:e]).strip().startswith("sort a list") and tok.decode(ids[e:]).strip() == "Assistant:"
+    assert s > len(tok("User: sort a list\nAssistant: use sorted\n").input_ids) - 2  # the last occurrence
+    assert user_token_span(tok, text, ids, "not in the prompt") is None
+    assert user_token_span(tok, text, ids[:-1], "sort a list") is None  # ids don't match the text
+
+
+def test_signals_logged_and_fixed_drift():
+    pred = SemanticPredictor(fixed_drift=1.0)
+    pred.bind(ctx())
+    turn(pred, [0, 1], "How do I sort a list in Python?")
+    turn(pred, [0, 1], "Can I sort that Python list in reverse?")
+    assert pred.drift == 1.0 and pred.lam == 0.0  # pinned, whatever was measured
+    last = pred.last
+    assert last["sig_route_raw"] == pytest.approx(0.0) and last["sig_char"] is not None
+    assert {"sig_floor", "sig_route_sess", "n_user"} <= set(last)
+
+
+def test_drift_analysis_auc():
+    from bench.drift_analysis import analyse, auc
+
+    assert auc([0.9, 0.8], [0.1, 0.85]) == 0.75 and auc([], [1.0]) is None
+    rows = [{"switch": s, "set": st, "sig_route_raw": v, "sig_floor": "0.1", "sig_floor_prev": "0.1"}
+            for s, st, v in [("True", "tune", "0.9"), ("False", "tune", "0.2"),
+                             ("True", "holdout", "0.7"), ("False", "holdout", "0.8")]]
+    table = {d["signal"]: d for d in analyse(rows)}
+    assert table["route_raw"]["auc_tune"] == 1.0 and table["route_raw"]["auc_holdout"] == 0.0
+    assert table["route_minus_floor"]["auc_all"] == table["route_raw"]["auc_all"]

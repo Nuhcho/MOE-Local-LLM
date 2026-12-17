@@ -25,6 +25,8 @@ import json
 import time
 from pathlib import Path
 
+from moeprefetch.predictors import DEFAULT_PREDICTOR
+
 HERE = Path(__file__).parent
 COUNTERS = ["tokens", "decode_s", "prefill_s", "pred_hits", "pred_demand", "device_hits",
             "late_prefetch", "host_hits", "misses", "bytes_read", "stall_s"]
@@ -179,7 +181,7 @@ def format_report(rows: list[dict], summary: list[dict], header: str) -> str:
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--store", required=True)
-    p.add_argument("--predictors", nargs="+", default=["none", "combined", "semantic"])
+    p.add_argument("--predictors", nargs="+", default=["none", DEFAULT_PREDICTOR, "combined", "semantic"])
     p.add_argument("--conversations", default=str(HERE / "conversations.jsonl"))
     p.add_argument("--limit", type=int, help="use only the first N conversations")
     p.add_argument("--max-new-tokens", type=int, default=48)

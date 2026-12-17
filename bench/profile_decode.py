@@ -27,6 +27,8 @@ import json
 import time
 from pathlib import Path
 
+from moeprefetch.predictors import DEFAULT_PREDICTOR
+
 HERE = Path(__file__).parent
 LABELS = ["moe.block", "moe.route", "moe.route_sync", "moe.prefetch_urgent", "moe.predictor",
           "moe.cache_get", "moe.expert_matmul", "moe.shared_expert"]
@@ -179,7 +181,7 @@ def format_report(rows: list[dict], header: str) -> str:
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--store", required=True)
-    p.add_argument("--predictors", nargs="+", default=["none", "combined"])
+    p.add_argument("--predictors", nargs="+", default=["none", DEFAULT_PREDICTOR])
     p.add_argument("--steps", type=int, default=8, help="decode steps timed and profiled")
     p.add_argument("--warmup", type=int, default=16, help="decode steps before measuring")
     p.add_argument("--prompt", default=DEFAULT_PROMPT)

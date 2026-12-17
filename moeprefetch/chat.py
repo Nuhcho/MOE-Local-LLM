@@ -26,6 +26,7 @@ from pathlib import Path
 import torch
 
 from .adapters import ADAPTERS
+from .predictors import DEFAULT_PREDICTOR
 
 SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
              "system volume information", "appdata", "node_modules", "site-packages", "__pycache__",
@@ -912,7 +913,7 @@ def main(argv=None) -> None:
     p.add_argument("--root", action="append", help="search only here (repeatable); default: all drives")
     p.add_argument("--depth", type=int, default=3, help="folder levels to search below each --root")
     p.add_argument("--list", action="store_true", help="list MoE models found and exit")
-    p.add_argument("--predictor", default="combined")
+    p.add_argument("--predictor", default=DEFAULT_PREDICTOR)
     p.add_argument("--gpu-gb", type=float, help="VRAM for experts (default: from free VRAM)")
     p.add_argument("--host-gb", type=float, help="RAM for experts (default: from free RAM)")
     p.add_argument("--kv-gpu-gb", type=float,

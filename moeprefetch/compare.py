@@ -5,7 +5,7 @@
   python compare.py --replay sessions/20261112-153000.jsonl   # rerun a saved session on both
 
 Variants:  "model"     = the model alone (no prefetch prediction, predictor "none")
-           "predictor" = the model + a prefetch predictor (default "combined")
+           "predictor" = the model + a prefetch predictor (default: plain lookahead)
 
 Phase 1: you chat with the first variant. Every prompt (plus /clear points and settings) is
          appended to sessions/<time>.jsonl as soon as its turn finishes.
@@ -37,6 +37,7 @@ import torch
 
 from .chat import ChatSession, _Colors, auto_host_gb, guess_mode, read_message, select_model
 from .metrics import Metrics
+from .predictors import DEFAULT_PREDICTOR
 
 SESSIONS = Path(__file__).resolve().parents[1] / "sessions"
 
@@ -123,7 +124,8 @@ def free_memory() -> None:
 # Usage:
 #     spec, label = variant_spec("predictor", "combined")
 def variant_spec(variant: str, predictor: str) -> tuple[str, str]:
-    return ("none", "model only") if variant == "model" else (predictor, f"model + {predictor}")
+    # the label names the predictor only ("model + lookahead"), not its parameters
+    return ("none", "model only") if variant == "model" else (predictor, f"model + {predictor.partition(':')[0]}")
 
 
 # ---- the session file -------------------------------------------------------------------------
@@ -552,7 +554,7 @@ def main(argv=None) -> None:
     p.add_argument("--depth", type=int, default=3)
     p.add_argument("--list", action="store_true", help="list MoE models found and exit")
     p.add_argument("--first", choices=["model", "predictor"], help="variant to run first (default: ask)")
-    p.add_argument("--predictor", default="combined", help="predictor for the 'predictor' variant")
+    p.add_argument("--predictor", default=DEFAULT_PREDICTOR, help="predictor for the 'predictor' variant")
     p.add_argument("--replay", help="a saved session file: run it on both variants, no typing")
     p.add_argument("--gpu-gb", type=float, help="VRAM for experts (same for both variants)")
     p.add_argument("--host-gb", type=float, help="RAM for experts (same for both variants)")

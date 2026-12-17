@@ -40,4 +40,9 @@ def make_predictor(spec: str) -> Predictor:
     return cls(**kwargs)
 
 
-__all__ = ["ModelContext", "Predictor", "PromptInfo", "PREDICTORS", "make_predictor"]
+# The predictor used when none is named. Plain one-layer lookahead (top-k of the next layer's
+# router, no profile) had the best recall on 14 scripted multi-turn users: 0.794 without layer 0
+# vs combined 0.720 on Qwen1.5-MoE NF4, and 0.889 vs 0.837 on Granite (2026-12-16).
+DEFAULT_PREDICTOR = "lookahead:depth=1,min_prob=0,extra=0"
+
+__all__ = ["DEFAULT_PREDICTOR", "ModelContext", "Predictor", "PromptInfo", "PREDICTORS", "make_predictor"]

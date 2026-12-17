@@ -934,6 +934,23 @@ were identical (the replay is deterministic); tok/s moved: none 5.88, combined 6
 loading. The speed ranking between `combined` and `semantic` is therefore not settled by these
 runs; the deterministic metrics (recall 0.693 vs 0.679) slightly favour `combined`.
 
+**Follow-up (2026-12-16): plain lookahead wins, and is now the default.** With 14 users (7 tuning,
+7 held out) and per-turn switch labels, an oracle run pinned the drift (`semantic:fixed_drift=`):
+recall rose steadily as the profile weight fell, and was highest with no profile at all, for
+focused users too. Recall without layer 0 (same 4 guesses per layer):
+
+| predictor | Qwen NF4 | Granite NF4 |
+|---|---|---|
+| `lookahead:depth=1,min_prob=0,extra=0` (no profile) | **0.794** | **0.889** |
+| `combined` | 0.720 | 0.837 |
+| `semantic` | 0.715 | 0.812 |
+
+So `DEFAULT_PREDICTOR` (`predictors/__init__.py`) is now that lookahead spec, used by generate,
+chat, compare, suite and profile. The semantic work continues on branch `semantic-drift`
+(exact user-message token span, a topic-switch detector from content-word similarity in the
+model's layer-18 hidden states with AUC 0.93 / 0.99 on tuning / held-out users, and predictor
+work moved to idle time); with that detector its recall is 0.772, still below plain lookahead.
+
 ## 13. Tests (`tests/`)
 
 All tests use tiny random models built by `conftest.make_tiny` (4 architectures, H = 32), so no

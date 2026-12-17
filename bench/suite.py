@@ -38,6 +38,8 @@ import time
 import traceback
 from pathlib import Path
 
+from moeprefetch.predictors import DEFAULT_PREDICTOR
+
 HERE = Path(__file__).parent
 
 # variant option -> parser
@@ -233,13 +235,13 @@ class OffloadRunner:
     #     None
     # Description:
     #     Loads the store. Variant options override the suite-wide budgets; the default
-    #     predictor is "combined". The OS page cache is bypassed unless --page-cache.
+    #     predictor is DEFAULT_PREDICTOR (plain lookahead). The OS page cache is bypassed unless --page-cache.
     # Usage:
     #     runner = OffloadRunner(parse_variant("nf4:store=D:/store/q-nf4"), args)
     def __init__(self, v: dict, args):
         from moeprefetch.generate import Engine
 
-        self.engine = Engine(v["store"], device=args.device, predictor=v.get("predictor", "combined"),
+        self.engine = Engine(v["store"], device=args.device, predictor=v.get("predictor", DEFAULT_PREDICTOR),
                              gpu_expert_gb=v.get("gpu", args.gpu_gb),
                              host_expert_gb=v.get("host", args.host_gb), workers=args.workers,
                              bypass_page_cache=not args.page_cache, kv_gpu_gb=v.get("kv"))
@@ -247,7 +249,7 @@ class OffloadRunner:
         cache = self.engine.cache
         layout = cache.layout
         self.info = {"format": layout.quant or layout.dtype,
-                     "predictor": v.get("predictor", "combined"), "kv_gpu_gb": v.get("kv"),
+                     "predictor": v.get("predictor", DEFAULT_PREDICTOR), "kv_gpu_gb": v.get("kv"),
                      "gpu_budget": f"{cache.device_slots} of "
                                    f"{len(layout.moe_layers) * layout.num_experts} experts "
                                    f"({cache.device_slots * layout.payload_bytes / 2**30:.2f} GB)"}

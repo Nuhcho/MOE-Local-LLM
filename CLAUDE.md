@@ -13,6 +13,7 @@ The README explains how it works and how to use it. Read it first.
 - **Open work is tracked on the GitHub project board** (MOE-Kanban, issues in Nuhcho/MOE-Local-LLM) with P0/P1/P2 priorities. Quantization work is deprioritized (P2): most models already ship quantized.
 - **Done 2026-12-16:** issue #2 (`default_budgets` now subtracts resident weights + a 2 GiB reserve, and sizes the RAM tier from free RAM) and issue #3 (`main.py profile`, see below). Merged to main (a8723e0); both issues closed. #13 (fused NF4 dequant) moved to P0 / Ready.
 - **Semantic predictor (2026-12-16):** `semantic` adapts the profile memory `d` and weight `λ` to each user's measured topic drift (routing JS divergence between messages + text style features). New hooks: `PromptInfo` via `Runtime.begin_request(prompt)` / `Engine.generate_ids(user_text=)`, and `reset_session()`. Benchmark: `main.py convo` on 7 scripted multi-turn users. First result (Qwen bf16, half the experts in RAM): none 5.52, combined 8.19, semantic 8.54 tok/s, but recall 0.679 vs 0.693, so no clear win yet; the drift estimate barely separates focused from switching users (details: ARCHITECTURE.md §12.8). Math: ARCHITECTURE.md §9 and the vault note "Predictor Math".
+- **Default predictor is now plain lookahead (2026-12-16):** `DEFAULT_PREDICTOR = "lookahead:depth=1,min_prob=0,extra=0"` (`predictors/__init__.py`), used by generate/chat/compare/suite/profile. On 14 scripted users its recall without layer 0 was 0.794 vs combined 0.720 (Qwen NF4) and 0.889 vs 0.837 (Granite): the routing profile lowers recall for every kind of user, even with perfect topic-switch knowledge (oracle test). **The semantic work continues on branch `semantic-drift`** (not merged): exact user-message token span, a drift detector from content-word similarity in Qwen's layer-18 hidden states (AUC 0.93 tune / 0.99 held-out), idle-time work on a background thread; its recall 0.772 still trails plain lookahead.
 - **Prefetch fixes 1–4 below are done** (2026-11): stale-only eviction for prefetches, lower-volume predictor defaults, one sync per layer in `run_experts`, one sync per layer in the lookahead predictors, `--host-gb` in bench.
 
 ## Current results (CUDA, Granite, 199 of 768 experts on GPU, page cache bypassed, store on a SATA SSD)
@@ -70,7 +71,7 @@ Why: Granite's compute per token is tiny, so there is almost nothing to hide I/O
 pip install -e ".[dev]"     # after installing the right torch build (CUDA/ROCm) — see README
 pytest                      # always run after changing cache/moe_block/model code
 python main.py convert <hf-repo-or-dir> --out store/<name>
-python main.py generate --store store/<name> --predictor combined --gpu-expert-gb 3 --stats -p "..."
+python main.py generate --store store/<name> --gpu-expert-gb 3 --stats -p "..."   # default predictor: plain lookahead
 python main.py bench --store store/<name> --budgets 0.15 0.3 0.5 --limit 4 [--host-gb 1.2]
 python main.py convert <hf-repo-or-dir> --out store/<name>-nf4 --quant nf4   # 4-bit experts
 python main.py quality --store store/<name> --store-b store/<name>-nf4       # KL / top-1 / ppl

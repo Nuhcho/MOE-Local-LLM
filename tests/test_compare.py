@@ -58,8 +58,8 @@ def test_record_then_replay(store, sessions, monkeypatch, capsys, first):
     results = json.loads(session_file.with_suffix(".results.json").read_text())
     assert results["summary"]["prompts"] == 3 and results["summary"]["identical"] == 3
     row = results["turns"][0]
-    assert set(row) == {"prompt", "model only", "model + combined"}
-    assert row["model only"]["reply"] == row["model + combined"]["reply"]
+    assert set(row) == {"prompt", "model only", "model + lookahead"}
+    assert row["model only"]["reply"] == row["model + lookahead"]["reply"]
 
 
 def test_replay_saved_session_on_both(store, sessions, monkeypatch, capsys):
@@ -89,7 +89,7 @@ def test_discard_and_empty_sessions(store, sessions, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("answers, label", [(["", "/discard"], "model only"),
-                                             (["x", "2", "/discard"], "model + combined")])
+                                             (["x", "2", "/discard"], "model + lookahead")])
 def test_choose_first_menu(store, sessions, monkeypatch, capsys, answers, label):
     left = feed(monkeypatch, answers)  # Enter = model only; invalid input asks again
     run_main(store)

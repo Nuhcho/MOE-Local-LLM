@@ -79,7 +79,7 @@ def cmd_generate(args) -> None:
 #     python main.py <convert|generate|bench|chat|compare|quality|suite|dashboard> --help
 #     main(["generate", "--store", "store/granite", "-p", "hi"])   # from Python
 def main(argv=None) -> None:
-    from moeprefetch.predictors import PREDICTORS
+    from moeprefetch.predictors import DEFAULT_PREDICTOR, PREDICTORS
 
     p = argparse.ArgumentParser(prog="moeprefetch")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -96,7 +96,7 @@ def main(argv=None) -> None:
     g = sub.add_parser("generate", help="generate text with offloaded experts")
     g.add_argument("--store", required=True)
     g.add_argument("-p", "--prompt", required=True)
-    g.add_argument("--predictor", default="combined",
+    g.add_argument("--predictor", default=DEFAULT_PREDICTOR,
                    help=f"one of {sorted(PREDICTORS)}, optionally with params: lookahead:extra=0,min_prob=0.05")
     g.add_argument("--gpu-expert-gb", type=float, help="device memory for cached experts")
     g.add_argument("--host-expert-gb", type=float, help="system RAM for cached experts")

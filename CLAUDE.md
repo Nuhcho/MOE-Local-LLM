@@ -7,7 +7,7 @@ The README explains how it works and how to use it. Read it first.
 
 ## Where we left off
 - **Done:** the full code template (converter, disk store, two-tier cache, replacement MoE block, 5 predictors, CLI, benchmark).
-- **Tests pass:** `pytest` (215 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
+- **Tests pass:** `pytest` (256 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
 - **Real model checked on the Mac (MPS):** `ibm-granite/granite-3.1-1b-a400m-instruct` matched the reference's top-5 logits and generated correct text.
 - **CUDA verified** (Windows 11, RTX 4070 SUPER 12 GB, 64 GB RAM, torch 2.11+cu128): all tests pass, including CUDA equivalence for every architecture/predictor and a copy-stream/event stress test (`test_cuda_copy_stream_under_churn`). Granite bf16 on CUDA is as close to the fp32 reference as HF's own bf16 model (KL 0.099 vs 0.094). ROCm still untested.
 - **Open work is tracked on the GitHub project board** (MOE-Kanban, issues in Nuhcho/MOE-Local-LLM) with P0/P1/P2 priorities. Quantization work is deprioritized (P2): most models already ship quantized.
@@ -29,7 +29,22 @@ Before the fixes, prefetching made disk-only runs ~45% slower (lookahead 0.86 vs
 ## Profile result (2026-12-16, Qwen NF4, everything in RAM): dequantize is the bottleneck
 55.8 ms per token with predictor `none` (17.9 tok/s); the GPU is busy 38.8 ms of it, and **~29 ms of that is NF4 dequantization** in `Dequantizer.dequantize_into` (4 full passes through a float32 buffer per expert, ×96 experts per token). A fused dequant kernel (read packed once, write bf16 once) should save ~25 ms/token and stays bitwise exact. Next: ~17 ms/token of GPU idle from ~2,240 kernel launches per token. The routing sync is only ~3%. `combined` costs 25% here (13.4 tok/s). Details: ARCHITECTURE.md §14b.
 
-**Update 2026-12-16 (fused NF4 kernel, #13): the dequant wasn't the bottleneck after all.**
+**#13 done (2026-12-16): NF4 decode now multiplies straight from the 4-bit weights (llama.cpp style).**
+`nf4_kernel.LayerDecoder` (Triton) runs one token through all of a layer's routed experts in two
+launches, unpacking weights in registers (no bf16 copy in memory). Decode tok/s, one process:
+
+| | bf16 | NF4 exact (unpack + F.linear) | NF4 fused |
+|---|---|---|---|
+| Granite, all experts on GPU | 15.2 | 12.8 | **28.4** |
+| Qwen1.5-MoE, default budgets | 9.9 (doesn't fit) | 20.5 | **31.6** |
+
+Not bitwise: only the fp32 summation order differs (every other rounding is replicated). On Qwen
+the fused path is mean KL 0.0018 from the exact path, top-1 agreement 98.8% (NF4 vs bf16 itself is
+0.0095); greedy text matched on 2 of 3 prompts and diverged at a near-tie on the third. The exact
+path stays for prefill and with `MOE_NF4_EXACT=1` / `runtime.nf4_fused = False`; tests check it
+bitwise, and the fused path within tolerance and with the same greedy tokens.
+
+**Earlier the same day (fused dequant only): the dequant wasn't the bottleneck after all.**
 `moeprefetch/nf4_kernel.py` (Triton) does the dequant in one pass, bitwise equal to the torch path:
 GPU busy fell from 39.7 to 14.6 ms/token, and CPU cost per call from 70 to 25 µs. But in a
 same-process A/B on Qwen NF4, decode speed didn't change (20.3 vs 20.7 tok/s), because the dequant
@@ -100,5 +115,5 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 - The HF hub cache in this huggingface_hub version stores files under a shared `~/.cache/huggingface/hub/blobs/`. Deleting the `models--*` folder doesn't free the space.
 - Profiler labels (`moe_block.label`) are off unless `Runtime.profile` is True. In key_averages every label appears twice (CPU span + GPU-side `gpu_user_annotation` copy); filter by `device_type`.
 - Postgres URL: use `127.0.0.1`, never `localhost`. On this Windows machine `localhost` tries `::1` first and the connection hangs (it froze the test run). DB tests use a throwaway schema per test and skip if Postgres isn't up; a conftest fixture redirects `bench.db.DEFAULT_DB` so tests never touch the real database.
-- NF4 dequant uses a fused Triton kernel (`moeprefetch/nf4_kernel.py`, `pip install triton-windows` on Windows) when available, else the torch path; both are bitwise equal (`tests/test_quant.py`). `MOE_NO_FUSED_DEQUANT=1` forces the torch path for A/B runs.
-- Equivalence tests must stay exact. Any change that alters numerics in `run_experts` is a bug, not a tolerance issue.
+- NF4 on CUDA needs Triton (`pip install triton-windows` on Windows; `pip install -e .[triton]`). Decode uses `nf4_kernel.LayerDecoder` (equal up to rounding, not bitwise); prefill and `MOE_NF4_EXACT=1` use unpack + F.linear (bitwise exact, the reference the equivalence tests check). The unpack itself is also a Triton kernel, bitwise equal to the torch path (`MOE_NO_FUSED_DEQUANT=1` turns it off). `LayerDecoder` passes expert slots to the GPU through a ring of pinned buffers guarded by events: a single reused buffer raced when a layer launched two batches (caught by `test_layer_decoder_matches_unpacked_path`).
+- Equivalence tests must stay exact. Any change that alters numerics in `run_experts` is a bug, not a tolerance issue. **One deliberate exception (user decision, 2026-12-16):** NF4 decode via `nf4_kernel.LayerDecoder` sums in a different fp32 order, llama.cpp style, and is tested within tolerance plus same greedy tokens. Its exact twin (`MOE_NF4_EXACT=1`) and every bf16/fp32 path stay bitwise exact.

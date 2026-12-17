@@ -1112,7 +1112,34 @@ So the GPU mostly waits. **Likely causes (to confirm by profiling):**
 
 ---
 
-### Fused NF4 dequant (2026-12-16)
+### Fused NF4 decode (2026-12-16, #13)
+
+`nf4_kernel.LayerDecoder` (Triton) runs one token through all of a layer's routed experts in two
+launches, unpacking weights in registers (no bf16 copy in memory). Decode tok/s, one process:
+
+| | bf16 | NF4 exact (unpack + F.linear) | NF4 fused |
+|---|---|---|---|
+| Granite, all experts on GPU | 15.2 | 12.8 | **28.4** |
+| Qwen1.5-MoE, default budgets | 9.9 (doesn't fit) | 20.5 | **31.6** |
+
+Not bitwise: only the fp32 summation order differs (every other rounding is replicated). On Qwen
+the fused path is mean KL 0.0018 from the exact path, top-1 agreement 98.8% (NF4 vs bf16 itself is
+0.0095); greedy text matched on 2 of 3 prompts and diverged at a near-tie on the third. The exact
+path stays for prefill and with `MOE_NF4_EXACT=1` / `runtime.nf4_fused = False`; tests check it
+bitwise, and the fused path within tolerance and with the same greedy tokens.
+
+How `LayerDecoder` works (decode, one token, SiLU experts):
+
+1. `_moe_gate_up`, grid (I / 16 rows, experts): for each expert e and row r,
+   `a[e, r] = SiLU(gate_r · x) * (up_r · x)`, each dot product unpacking weights in registers.
+2. `_moe_down_sum`, grid (H / 16 rows): `out[r] = Σ_e w_e · (down_e[r] · a[e])`, summed in expert
+   order with a rounding after every step, like the unpacked path's `out += y`.
+
+`Runtime._run_packed` puts the experts already on the device in one batch (so their compute
+overlaps loading the rest) and the others in a second, never more per batch than there are device
+slots. Expert slots and top-k positions reach the GPU through a ring of pinned buffers.
+
+### Fused NF4 dequant (2026-12-16, first step)
 
 `moeprefetch/nf4_kernel.py` (Triton) does the dequant in one pass, bitwise equal to the torch path:
 GPU busy fell from 39.7 to 14.6 ms/token, and CPU cost per call from 70 to 25 µs. But in a

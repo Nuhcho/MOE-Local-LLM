@@ -241,10 +241,15 @@ def test_cache_holds_packed_experts(tiny_nf4):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("fused", [True, False])
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("predictor", ["none", "combined"])
 @pytest.mark.parametrize("arch", sorted(CONFIGS))
-def test_nf4_matches_dequantized_reference(tiny_nf4, arch, predictor, device):
+def test_nf4_matches_dequantized_reference(tiny_nf4, arch, predictor, device, fused):
+    # fused: decode multiplies straight from packed weights on CUDA (equal up to rounding,
+    # within this fp32 tolerance); not fused: unpack then F.linear (the exact path)
+    if fused and device == "cpu":
+        pytest.skip("the fused path is GPU-only; CPU always unpacks")
     hf, _, nf4 = tiny_nf4[arch]
     reference = dequantized_reference(hf, nf4).to(device)
     ids = torch.randint(3, 128, (1, 12), generator=torch.Generator().manual_seed(1)).to(device)
@@ -253,6 +258,7 @@ def test_nf4_matches_dequantized_reference(tiny_nf4, arch, predictor, device):
     for slots in (2, 5):  # 2 = constant churn through the device tier
         model, runtime, config = load_offloaded_model(nf4, device=device, predictor=predictor,
                                                       device_slots=slots, host_slots=0, workers=2)
+        runtime.nf4_fused = fused
         runtime.begin_request()
         kv = DynamicCache(config=config)
         out = model(input_ids=ids, past_key_values=kv, use_cache=True)
@@ -263,6 +269,7 @@ def test_nf4_matches_dequantized_reference(tiny_nf4, arch, predictor, device):
             got.append(out.logits[:, -1])
         torch.testing.assert_close(torch.stack(got), expected, rtol=1e-5, atol=1e-5)
         assert runtime.cache.metrics.lookups > 0
+        assert (runtime._decoder is not None) == (fused and nf4_kernel.AVAILABLE)  # the path we meant
         runtime.cache.close()
 
 
@@ -321,3 +328,100 @@ def test_bench_and_quality_on_nf4(tiny_nf4, tmp_path, capsys):
     main.main(["quality", "--store", str(fp32), "--store-b", str(fp32), "--prompts", str(prompts),
                "--gen-tokens", "6", "--device", "cpu"])
     assert "top-1 agreement 100.0%" in capsys.readouterr().out  # a store compared with itself
+
+
+# ---- fused NF4 decode (nf4_kernel.LayerDecoder) ---------------------------------------------
+
+NEEDS_FUSED = pytest.mark.skipif(not (torch.cuda.is_available() and nf4_kernel.AVAILABLE),
+                                 reason="needs a GPU and Triton")
+
+
+class _Layout:
+    def __init__(self, H, I, G=64):
+        self.hidden, self.intermediate, self.group_size = H, I, G
+        self.gate_up_numel, self.numel = 2 * I * H, 3 * I * H
+
+
+def _unpacked_layer(layout, dev_buf, slots, positions, topw, x):
+    """The exact path: unpack each expert, F.linear, then out += w * y in the given order."""
+    import torch.nn.functional as F
+    from moeprefetch.store import split_record
+
+    dq = Dequantizer(layout.numel, layout.group_size, x.device, fused=False)
+    out = torch.zeros_like(x)
+    for slot, p in zip(slots, positions):
+        gu, down = split_record(dq.dequantize_into(dev_buf[slot], torch.empty(layout.numel, dtype=x.dtype,
+                                                                               device=x.device)), layout)
+        gate, up = F.linear(x, gu).chunk(2, dim=-1)
+        out += (F.linear(F.silu(gate) * up, down) * topw[:1, p : p + 1]).to(out.dtype)
+    return out
+
+
+@NEEDS_FUSED
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("H,I", [(256, 128), (2048, 1408), (32, 16), (96, 40)])
+def test_layer_decoder_matches_unpacked_path(dtype, H, I):
+    g = torch.Generator().manual_seed(H + I)
+    layout = _Layout(H, I)
+    n_slots, payload = 10, layout.numel // 2 + 4 * layout.numel // 64
+    dev_buf = torch.zeros((n_slots, payload + 64), dtype=torch.uint8)  # padded rows, like the cache
+    for s in range(n_slots):
+        codes, absmax = nf4_quantize(torch.randn(layout.numel, generator=g) * 0.05)
+        dev_buf[s, :payload] = torch.cat([codes, absmax.view(torch.uint8)])
+    dev_buf = dev_buf.cuda()
+    x = (torch.randn(1, H, generator=g)).to(dtype).cuda()
+    topw = torch.rand(1, 8, generator=g).cuda()
+    slots, positions = [7, 2, 9, 0, 4, 5, 1, 3], [3, 0, 6, 1, 7, 2, 5, 4]
+    dec = nf4_kernel.LayerDecoder(layout, dev_buf, NF4.cuda())
+    want = _unpacked_layer(layout, dev_buf, slots, positions, topw, x)
+    got = dec.run(x, slots, positions, topw)
+    two = dec.run(x, slots[5:], positions[5:], topw, dec.run(x, slots[:5], positions[:5], topw))  # 2 batches
+    tol = {torch.float32: (1e-5, 1e-6), torch.float16: (4e-3, 1e-3), torch.bfloat16: (3e-2, 1e-2)}[dtype]
+    scale = want.abs().max().item()
+    for y in (got, two):
+        assert y.dtype == dtype and y.shape == (1, H)
+        torch.testing.assert_close(y.float(), want.float(), rtol=tol[0], atol=tol[1] * scale)
+
+
+def test_layer_decoder_falls_back_where_it_cannot_run():
+    from transformers.activations import ACT2FN
+
+    layout, buf = _Layout(32, 16), torch.zeros((2, 1024), dtype=torch.uint8)
+    silu, gelu = ACT2FN["silu"], ACT2FN["gelu"]
+    assert not nf4_kernel.LayerDecoder.supports(layout, buf, silu, torch.zeros(1, 32))  # CPU
+    if torch.cuda.is_available():
+        gpu = buf.cuda()
+        assert not nf4_kernel.LayerDecoder.supports(layout, gpu, silu, torch.zeros(2, 32, device="cuda"))  # prefill
+        assert not nf4_kernel.LayerDecoder.supports(layout, gpu, gelu, torch.zeros(1, 32, device="cuda"))
+        assert nf4_kernel.LayerDecoder.supports(layout, gpu, silu, torch.zeros(1, 32, device="cuda")) == \
+            nf4_kernel.AVAILABLE
+
+
+@NEEDS_FUSED
+@torch.inference_mode()
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_fused_decode_same_tokens_bf16(arch, tmp_path):
+    from transformers import DynamicCache
+
+    make_tiny(arch, tmp_path)
+    convert(str(tmp_path / "hf"), tmp_path / "nf4", dtype="bfloat16", quant="nf4", **SILENT)
+    runs = {}
+    for fused in (True, False):
+        model, runtime, config = load_offloaded_model(tmp_path / "nf4", device="cuda", predictor="combined",
+                                                      device_slots=3, host_slots=0, workers=2)
+        runtime.nf4_fused = fused
+        ids = torch.randint(3, 128, (1, 10), generator=torch.Generator().manual_seed(0)).cuda()
+        runtime.begin_request()
+        kv = DynamicCache(config=config)
+        out = model(input_ids=ids, past_key_values=kv, use_cache=True)
+        runtime.end_prefill()
+        logits, toks = [out.logits[:, -1]], []
+        for _ in range(8):
+            t = logits[-1].argmax(-1)
+            toks.append(int(t))
+            out = model(input_ids=t.view(1, 1), past_key_values=kv, use_cache=True)
+            logits.append(out.logits[:, -1])
+        runs[fused] = (toks, torch.stack(logits).float())
+        runtime.cache.close()
+    assert runs[True][0] == runs[False][0]  # same greedy text
+    torch.testing.assert_close(runs[True][1], runs[False][1], rtol=3e-2, atol=3e-2)

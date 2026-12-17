@@ -216,6 +216,35 @@ class ExpertCache:
     # Usage:
     #     gate_up, down = cache.get(key); ...compute...; cache.release(key)
     def get(self, key: Key) -> tuple[torch.Tensor, torch.Tensor]:
+        slot = self._acquire(key)
+        if self.dequant is not None:
+            return split_record(self.dequant.dequantize_into(self.dev_buf[slot], self.scratch), self.layout)
+        return split_record(self.dev_buf[slot], self.layout)
+
+    # Function: get_slot
+    # Params:
+    #     key ((layer, expert)): the expert compute needs now.
+    # Returns:
+    #     int: its row in dev_buf, holding the packed record (NF4: codes | absmax).
+    # Description:
+    #     Like get() (same loading, metrics and pinning; release(key) once the kernels that
+    #     read it are launched), but without unpacking: for nf4_kernel.LayerDecoder, which
+    #     unpacks in registers.
+    # Usage:
+    #     slot = cache.get_slot(key); ...launch...; cache.release(key)
+    def get_slot(self, key: Key) -> int:
+        return self._acquire(key)
+
+    # Function: _acquire
+    # Params:
+    #     key ((layer, expert)): the expert compute needs now.
+    # Returns:
+    #     int: its device slot, loaded, pinned and ready for the compute stream.
+    # Description:
+    #     The shared part of get() / get_packed() (see get()).
+    # Usage:
+    #     slot = self._acquire(key)
+    def _acquire(self, key: Key) -> int:
         self._poll()
         m = self.metrics
         t0 = time.perf_counter()
@@ -251,9 +280,7 @@ class ExpertCache:
         self.wanted[key] = self.visits[key[0]] + 1  # likely reused at this layer's next visit
         self.pinned.add(key)
         self.streams.compute_waits_for(self.dev_ready[slot])
-        if self.dequant is not None:
-            return split_record(self.dequant.dequantize_into(self.dev_buf[slot], self.scratch), self.layout)
-        return split_record(self.dev_buf[slot], self.layout)
+        return slot
 
     # Function: release
     # Params:

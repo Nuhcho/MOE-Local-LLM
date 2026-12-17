@@ -9,6 +9,8 @@ The math of one MoE block, for a token x [H] with router W_r [E, H]:
 
 from __future__ import annotations
 
+import os
+
 from contextlib import nullcontext
 
 import torch
@@ -16,6 +18,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 
+from . import nf4_kernel
 from .cache import ExpertCache
 from .predictors import ModelContext, Predictor
 
@@ -60,6 +63,12 @@ class Runtime:
         self.residuals: dict[int, torch.Tensor] = {}  # layer -> residual entering its MoE block
         self.predicted: dict[int, set[int]] = {}  # layer -> experts predicted before it ran
         self.profile = False  # True: label hot-path spans for torch.profiler (see label())
+        # NF4 decode: multiply straight from the packed weights, all of a layer's experts in two
+        # launches (nf4_kernel.LayerDecoder; equal up to rounding) instead of unpacking each
+        # expert then F.linear (bitwise exact).
+        # MOE_NF4_EXACT=1 or nf4_fused = False keeps the exact path.
+        self.nf4_fused = os.environ.get("MOE_NF4_EXACT", "") in ("", "0")
+        self._decoder = None  # nf4_kernel.LayerDecoder, built on first use
 
     # Function: begin_request
     # Params:
@@ -149,11 +158,14 @@ class Runtime:
 
         # Compute experts that are already resident first, giving the rest time to arrive.
         single = h.shape[0] == 1  # decode: slicing replaces gathers, no index tensors needed
+        if (single and self.nf4_fused and cache.dequant is not None
+                and nf4_kernel.LayerDecoder.supports(cache.layout, cache.dev_buf, act, h)):
+            return self._run_packed(keys, h, topi_cpu, topw)
         outputs = {}
         for key in sorted(keys, key=lambda k: not cache.on_device(k)):
+            tok, pos = torch.where(topi_cpu == key[1])  # tokens routed to this expert, and their slot in top-k
             with label(self, "moe.cache_get"):
                 gate_up, down = cache.get(key)
-            tok, pos = torch.where(topi_cpu == key[1])  # tokens routed to this expert, and their slot in top-k
             if single:
                 p = int(pos[0])
                 x, w = h[:1], topw[:1, p : p + 1]
@@ -179,6 +191,44 @@ class Runtime:
             else:
                 out.index_add_(0, tok, y.to(out.dtype))
         return out
+
+    # Function: _run_packed
+    # Params:
+    #     keys (list[(layer, expert)]): this layer's routed experts (one token).
+    #     h (Tensor [1, H]): the token's hidden state.
+    #     topi_cpu (Tensor [1, k]): its top-k experts.  topw (Tensor [1, k]): their weights.
+    # Returns:
+    #     Tensor [1, H]: Σ_e w_e · expert_e(h), equal to the unpacked path up to rounding.
+    # Description:
+    #     NF4 decode without unpacking: the experts already on the device go in one batch
+    #     (nf4_kernel.LayerDecoder: 2 launches), so their compute overlaps the loading of the
+    #     rest, which go in a second batch. Batches never hold more experts than there are
+    #     device slots (tiny budgets would otherwise pin every slot). Within a batch the
+    #     experts are summed in expert order, as the unpacked path does.
+    # Usage:
+    #     return self._run_packed(keys, h, topi_cpu, topw)
+    def _run_packed(self, keys, h, topi_cpu, topw):
+        cache = self.cache
+        if self._decoder is None or self._decoder.buf is not cache.dev_buf:
+            self._decoder = nf4_kernel.LayerDecoder(cache.layout, cache.dev_buf, cache.dequant.levels)
+        row = topi_cpu[0].tolist()
+        topw = topw.reshape(-1).contiguous()
+        n = max(1, min(len(cache.dev_buf), nf4_kernel.MAX_EXPERTS))
+        ready = sorted(k for k in keys if cache.on_device(k))
+        rest = sorted(k for k in keys if not cache.on_device(k))
+        out = None
+        for group in (ready, rest):
+            for i in range(0, len(group), n):
+                batch = group[i : i + n]
+                with label(self, "moe.cache_get"):
+                    slots = [cache.get_slot(k) for k in batch]
+                with label(self, "moe.expert_matmul"):
+                    out = self._decoder.run(h, slots, [row.index(k[1]) for k in batch], topw, out)
+                for k in batch:
+                    cache.release(k)
+        cache.unprotect()
+        return out
+
 
 
 class _Router(nn.Module):

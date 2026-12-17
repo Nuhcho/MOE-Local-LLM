@@ -32,7 +32,10 @@ def make_predictor(spec: str) -> Predictor:
     kwargs = {}
     for item in filter(None, params.split(",")):
         k, _, v = item.partition("=")
-        kwargs[k.strip()] = float(v) if "." in v else int(v)
+        try:
+            kwargs[k.strip()] = float(v) if "." in v else int(v)
+        except ValueError:  # a word, e.g. semantic:signal=terms
+            kwargs[k.strip()] = v.strip()
     try:
         cls = PREDICTORS[name]
     except KeyError:

@@ -140,3 +140,64 @@ def char_drift(prev: str, cur: str) -> float:
     na = math.sqrt(sum(v * v for v in a.values()))
     nb = math.sqrt(sum(v * v for v in b.values()))
     return 1.0 - dot / (na * nb) if na and nb else 1.0
+
+
+# Irregular forms the suffix rules below can't reach.
+IRREGULAR = {"children": "child", "people": "person", "men": "man", "women": "woman", "mice": "mouse",
+             "feet": "foot", "teeth": "tooth", "geese": "goose", "went": "go", "gone": "go",
+             "ran": "run", "made": "make", "bought": "buy", "taught": "teach", "thought": "think",
+             "wrote": "write", "written": "write", "ate": "eat", "eaten": "eat", "won": "win"}
+_DOUBLE = re.compile(r"([b-df-hj-np-tv-z])\1$")
+
+
+# Function: stem
+# Params:
+#     word (str): one lower-case word.
+# Returns:
+#     str: its stem: inflections removed so different forms of a word match.
+# Description:
+#     A small rule-based stemmer (no dependency; English rules, other languages only lose a
+#     plural -s). Irregular forms first, then -ies/-ied -> y, plural -es/-s, -ing, -ed, -ly,
+#     a doubled final consonant (running -> run), and finally a silent -e, so that
+#     make / makes / making / made all give "mak", and berry / berries give "berry".
+#     Stems aren't always real words; they only have to agree with each other.
+# Usage:
+#     stem("making") == stem("makes") == "mak"
+def stem(word: str) -> str:
+    w = IRREGULAR.get(word, word)
+    if len(w) <= 3:
+        return w
+    if w.endswith(("ies", "ied")) and len(w) > 4:
+        w = w[:-3] + "y"
+    elif w.endswith("sses"):
+        w = w[:-2]
+    elif w.endswith(("ches", "shes", "xes", "zes")):
+        w = w[:-2]
+    elif w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+    for suf, keep in (("ing", 3), ("ed", 3), ("ly", 4)):
+        if w.endswith(suf) and len(w) - len(suf) >= keep:
+            w = w[: -len(suf)]
+            if suf != "ly" and _DOUBLE.search(w) and not w.endswith(("ll", "ss", "zz")):
+                w = w[:-1]
+            break
+    if w.endswith("e") and len(w) > 3:
+        w = w[:-1]
+    return w
+
+
+# Function: content_terms
+# Params:
+#     text (str): a message.
+# Returns:
+#     list[(str, int, int)]: (stem, char start, char end) of every content word: 3+ letters,
+#         not a stopword, not a number; in order, repeats kept.
+# Usage:
+#     content_terms("How do I cook rice?")  -> [("cook", 9, 13), ("ric", 14, 18)]
+def content_terms(text: str) -> list:
+    out = []
+    for m in WORD.finditer(text):
+        w = m.group().lower()
+        if len(w) >= 3 and w not in STOPWORDS and not w.isdigit():
+            out.append((stem(w), m.start(), m.end()))
+    return out

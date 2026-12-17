@@ -85,6 +85,7 @@ def run_predictor(args, predictor: str, convos: list[dict]) -> list[dict]:
                 engine.cache.drain()
                 d = {k: v - before[k] for k, v in _snap(m).items()}
                 lookups = d["device_hits"] + d["late_prefetch"] + d["host_hits"] + d["misses"]
+                engine.runtime.wait_idle()  # the predictor's idle work fills pred.last
                 last = getattr(pred, "last", {}) if predictor.startswith("semantic") else {}
                 hx, dx = d["pred_hits"] - d["pred_hits_l0"], d["pred_demand"] - d["pred_demand_l0"]
                 switch = convo.get("switch", [None] * len(convo["turns"]))[i]

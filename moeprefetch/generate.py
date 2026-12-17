@@ -106,6 +106,7 @@ class Engine:
     #     user_text (str | None): the newest user message, for predictors that read it
     #         (SemanticPredictor). Chat front-ends pass the latest turn, not the whole history.
     #     user_span ((int, int) | None): [start, end) of user_text in input_ids, if known.
+    #     user_terms: PromptInfo.terms of user_text (stem, token positions), if known.
     # Returns:
     #     list[int]: the generated token ids (including the EOS token if one was produced).
     # Description:
@@ -116,14 +117,15 @@ class Engine:
     @torch.inference_mode()
     def generate_ids(self, input_ids: torch.Tensor, max_new_tokens: int = 128,
                      temperature: float = 0.0, stop_at_eos: bool = True, on_token=None,
-                     user_text: str | None = None, user_span: tuple[int, int] | None = None) -> list[int]:
+                     user_text: str | None = None, user_span: tuple[int, int] | None = None,
+                     user_terms=None) -> list[int]:
         m = self.metrics
         eos = self.config.eos_token_id
         eos = set(eos if isinstance(eos, list) else [eos]) if stop_at_eos and eos is not None else set()
         kv = self.new_kv()
         n_user = (len(self.tokenizer(user_text, add_special_tokens=False).input_ids)
                   if user_text else None)
-        self.runtime.begin_request(PromptInfo(input_ids.shape[-1], user_text, n_user, user_span))
+        self.runtime.begin_request(PromptInfo(input_ids.shape[-1], user_text, n_user, user_span, user_terms))
 
         t0 = time.perf_counter()
         logits = self.model(input_ids=input_ids, past_key_values=kv, use_cache=True,
@@ -217,5 +219,6 @@ class Engine:
     # Usage:
     #     engine.close()   # when done
     def close(self) -> None:
+        self.runtime.wait_idle()
         self.close_kv()
         self.cache.close()

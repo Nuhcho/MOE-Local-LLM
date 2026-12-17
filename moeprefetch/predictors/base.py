@@ -31,6 +31,8 @@ class PromptInfo:
     text: str | None = None  # the newest user message, if the caller knows it
     n_user_tokens: int | None = None  # tokens of `text`
     user_span: tuple[int, int] | None = None  # [start, end) of `text` in the prompt's tokens
+    # content words of `text`: (stem, token positions in the prompt), one entry per stem
+    terms: tuple[tuple[str, tuple[int, ...]], ...] | None = None
 
     # Function: span
     # Params:
@@ -165,6 +167,21 @@ class Predictor:
     # Usage:
     #     Called by Runtime.reset_session() (Engine.reset_session, ChatSession.clear).
     def reset_session(self) -> None:
+        pass
+
+    # Function: idle
+    # Params:
+    #     none
+    # Returns:
+    #     None
+    # Description:
+    #     Called when a reply is finished and the user is reading or typing (ChatSession, after
+    #     the reply is shown). Work that the next request needs but that doesn't have to happen
+    #     between the user pressing Enter and the first token goes here, so its cost is hidden
+    #     in the user's own time. Default: nothing.
+    # Usage:
+    #     Called by Runtime.idle().
+    def idle(self) -> None:
         pass
 
     # Function: on_layer

@@ -164,6 +164,8 @@ def test_signals_logged_and_fixed_drift():
     turn(pred, [0, 1], "How do I sort a list in Python?")
     turn(pred, [0, 1], "Can I sort that Python list in reverse?")
     assert pred.drift == 1.0 and pred.lam == 0.0  # pinned, whatever was measured
+    assert "sig_route_raw" not in pred.last  # diagnostics wait for idle (off the critical path)
+    pred.idle()
     last = pred.last
     assert last["sig_route_raw"] == pytest.approx(0.0) and last["sig_char"] is not None
     assert {"sig_floor", "sig_route_sess", "n_user"} <= set(last)
@@ -179,3 +181,61 @@ def test_drift_analysis_auc():
     table = {d["signal"]: d for d in analyse(rows)}
     assert table["route_raw"]["auc_tune"] == 1.0 and table["route_raw"]["auc_holdout"] == 0.0
     assert table["route_minus_floor"]["auc_all"] == table["route_raw"]["auc_all"]
+
+
+def test_stem_unifies_word_forms():
+    from moeprefetch.predictors.style import content_terms, stem
+
+    assert stem("making") == stem("makes") == stem("make") == stem("made")
+    assert stem("berries") == stem("berry") and stem("running") == stem("run") and stem("boxes") == "box"
+    assert [t[0] for t in content_terms("How do I cook the rice?")] == ["cook", stem("rice")]
+
+
+def test_term_drift_soft_overlap():
+    from moeprefetch.predictors.semantic import term_drift, term_vectors
+
+    torch.manual_seed(0)
+    h = torch.randn(10, 16)
+    h[6] = h[1] + 0.01 * torch.randn(16)  # token 6 means almost the same as token 1
+    a = term_vectors(h, (("rice", (1,)), ("cook", (2, 3))))
+    b = term_vectors(h, (("risotto", (6,)), ("cook", (8,))))
+    c = term_vectors(h, (("tax", (4,)), ("file", (5,))))
+    assert a[0] == ["rice", "cook"] and a[1].shape == (2, 16)
+    assert float(term_drift(a, a)) == pytest.approx(0.0, abs=1e-6)
+    assert float(term_drift(a, b)) < 0.05  # equal stem + near-identical vector
+    assert float(term_drift(a, b)) < float(term_drift(a, c))
+    assert term_drift(a, term_vectors(h, ())) is None
+
+
+def test_user_tokens_maps_terms_to_tokens():
+    from transformers import AutoTokenizer
+
+    from moeprefetch.chat import user_tokens
+
+    try:
+        tok = AutoTokenizer.from_pretrained("gpt2")
+    except Exception:
+        pytest.skip("gpt2 tokenizer not cached")
+    text = "User: hi\nAssistant: hello\nUser: Cooking mushrooms with rice\nAssistant:"
+    ids = tok(text).input_ids
+    (s, e), terms = user_tokens(tok, text, ids, "Cooking mushrooms with rice")
+    assert [t for t, _ in terms] == ["cook", "mushroom", "ric"]
+    for st, pos in terms:
+        assert all(s <= p < e for p in pos)
+    assert tok.decode([ids[p] for p in dict(terms)["mushroom"]]).strip() == "mushrooms"
+
+
+def test_signal_option_and_background_idle():
+    from moeprefetch.moe_block import Runtime
+
+    pred = make_predictor("semantic:signal=terms,lo=0.1,hi=0.3")
+    assert pred.signal == "terms" and pred.lo == 0.1
+    with pytest.raises(ValueError):
+        SemanticPredictor(signal="vibes")
+    pred.bind(ctx())
+    turn(pred, [0, 1], "first message about rice")
+    rt = Runtime.__new__(Runtime)  # only the idle machinery
+    rt.predictor = pred
+    rt.idle()  # background thread
+    assert rt.wait_idle() >= 0 and pred.active is False and pred.session
+    rt.idle(background=False)  # nothing left to do: no-op

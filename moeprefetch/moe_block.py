@@ -13,6 +13,9 @@ import os
 
 from contextlib import nullcontext
 
+import threading
+import time
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -82,6 +85,7 @@ class Runtime:
     # Usage:
     #     runtime.begin_request(); model(prompt_ids, ...)   # before every prompt
     def begin_request(self, prompt=None) -> None:
+        self.idle_wait_s = self.wait_idle()  # > 0 only if the user answered faster than idle work
         self.decoding = False
         self.predicted.clear()
         self.predictor.begin_request(prompt)
@@ -96,7 +100,53 @@ class Runtime:
     # Usage:
     #     runtime.reset_session()   # e.g. on /clear in chat
     def reset_session(self) -> None:
+        self.wait_idle()
         self.predictor.reset_session()
+
+    # Function: idle
+    # Params:
+    #     background (bool): run on a thread and return at once (default), or run inline.
+    # Returns:
+    #     None
+    # Description:
+    #     Lets the predictor do deferred work while no request is running (Predictor.idle),
+    #     e.g. while the user reads the reply and types the next message. The next
+    #     begin_request / reset_session waits for it first (wait_idle), so the predictor's
+    #     state is never touched by two threads at once. Its duration is kept in self.idle_s.
+    # Usage:
+    #     runtime.idle()   # after a reply is shown
+    def idle(self, background: bool = True) -> None:
+        self.wait_idle()
+
+        def work():
+            t = time.perf_counter()
+            try:
+                self.predictor.idle()
+            except Exception as e:  # never lose the next request to a diagnostics bug
+                self.idle_error = e
+            self.idle_s = time.perf_counter() - t
+
+        if background:
+            self._idle_thread = threading.Thread(target=work, name="predictor-idle", daemon=True)
+            self._idle_thread.start()
+        else:
+            work()
+
+    # Function: wait_idle
+    # Params:
+    #     none
+    # Returns:
+    #     float: seconds spent waiting (0 if the idle work had already finished).
+    # Usage:
+    #     runtime.wait_idle()
+    def wait_idle(self) -> float:
+        t = getattr(self, "_idle_thread", None)
+        if t is None:
+            return 0.0
+        start = time.perf_counter()
+        t.join()
+        self._idle_thread = None
+        return time.perf_counter() - start
 
     # Function: end_prefill
     # Params:

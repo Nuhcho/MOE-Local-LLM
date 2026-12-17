@@ -604,21 +604,25 @@ class _Stream:
             self.printed = end
 
 
-# Function: user_token_span
+# Function: user_tokens
 # Params:
 #     tokenizer: the model's tokenizer (needs a fast tokenizer for offsets).
 #     text (str): the rendered prompt.
 #     ids (list[int]): the prompt's token ids (text tokenized, maybe with special tokens added).
 #     user (str): the newest user message.
 # Returns:
-#     (int, int) | None: [start, end) of the message's tokens in ids; None if the tokenizer
-#         has no offsets, the message isn't in the text, or text doesn't tokenize back to ids.
+#     ((int, int), tuple) | None: the message's token span [start, end) in ids, and its content
+#         words as PromptInfo.terms: ((stem, (token positions...)), ...), one entry per stem in
+#         order of first use. None if the tokenizer has no offsets, the message isn't in the
+#         text, or text doesn't tokenize back to ids.
 # Description:
-#     Finds the message's last occurrence in the text, then maps characters to tokens with
-#     the offset mapping. Tokens that straddle the edge (e.g. " Hello" after "User:") count.
+#     Finds the message's last occurrence in the text, then maps characters to tokens with the
+#     offset mapping. Tokens that straddle an edge (e.g. " Hello" after "User:") count.
 # Usage:
-#     span = user_token_span(tok, prompt_text, ids, "How do I sort a list?")
-def user_token_span(tokenizer, text: str, ids, user: str):
+#     span, terms = user_tokens(tok, prompt_text, ids, "How do I sort a list?")
+def user_tokens(tokenizer, text: str, ids, user: str):
+    from .predictors.style import content_terms
+
     user = user.strip()
     c0 = text.rfind(user)
     if not user or c0 < 0 or not getattr(tokenizer, "is_fast", False):
@@ -632,9 +636,28 @@ def user_token_span(tokenizer, text: str, ids, user: str):
     shift = len(ids) - len(toks)  # special tokens the tokenizer or template put in front
     if shift < 0 or ids[shift:] != toks:
         return None
-    c1 = c0 + len(user)
-    hit = [i for i, (a, b) in enumerate(offsets) if b > c0 and a < c1]
-    return (hit[0] + shift, hit[-1] + 1 + shift) if hit else None
+
+    def covering(a, b):
+        return [i + shift for i, (x, y) in enumerate(offsets) if y > a and x < b]
+
+    hit = covering(c0, c0 + len(user))
+    if not hit:
+        return None
+    groups: dict = {}
+    for st, a, b in content_terms(user):
+        groups.setdefault(st, []).extend(covering(c0 + a, c0 + b))
+    terms = tuple((st, tuple(sorted(set(pos)))) for st, pos in groups.items() if pos)
+    return (hit[0], hit[-1] + 1), terms
+
+
+# Function: user_token_span
+# Params / Returns:
+#     as user_tokens, but only the span: (int, int) | None.
+# Usage:
+#     span = user_token_span(tok, prompt_text, ids, "How do I sort a list?")
+def user_token_span(tokenizer, text: str, ids, user: str):
+    found = user_tokens(tokenizer, text, ids, user)
+    return found[0] if found else None
 
 
 class ChatSession:
@@ -664,6 +687,7 @@ class ChatSession:
         self.system = system
         self.history: list[dict] = []
         self.user_span: tuple[int, int] | None = None  # newest user message in the last prompt (build_ids)
+        self.user_terms = None  # its content words and their token positions (PromptInfo.terms)
         self.interrupted = False
         self.last_stats: dict = {}
         self.stop_ids = self._stop_ids()
@@ -713,7 +737,8 @@ class ChatSession:
                     for m in self.history) + "Assistant:"
                 ids = self.tokenizer(text).input_ids
             last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), None)
-            self.user_span = user_token_span(self.tokenizer, text, ids, last_user) if last_user else None
+            found = user_tokens(self.tokenizer, text, ids, last_user) if last_user else None
+            self.user_span, self.user_terms = found if found else (None, None)
             if len(ids) + self.max_new_tokens <= self.max_context or len(self.history) <= 1:
                 return torch.tensor([ids], device=self.engine.device)
             self.history = self.history[2:]  # forget the oldest user/assistant pair
@@ -753,12 +778,13 @@ class ChatSession:
         try:
             self.engine.generate_ids(ids, self.max_new_tokens, self.temperature,
                                      stop_at_eos=False, on_token=on_token, user_text=text,
-                                     user_span=self.user_span)
+                                     user_span=self.user_span, user_terms=self.user_terms)
         finally:
             if old is not None:
                 signal.signal(signal.SIGINT, old)
         stream.flush()
         reply = stream.text.strip()
+        self.engine.runtime.idle()  # the reply is out: predictor work runs while the user types
         self.history.append({"role": "assistant", "content": reply})
         toks, dec, pre, hits, looks = (a - b for a, b in zip(
             (m.tokens, m.decode_s, m.prefill_s, m.device_hits, m.lookups), before))

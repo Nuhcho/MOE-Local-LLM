@@ -17,9 +17,11 @@ from .predictors import ModelContext, Predictor, make_predictor
 from .store import ExpertStore
 
 
-# VRAM kept free beyond the experts and resident weights: CUDA context, prefill activations
-# and HF's KV cache. Measured on Qwen1.5-MoE: ~1.6 GB of peak VRAM beyond experts + resident.
-VRAM_RESERVE_GB = 2.0
+# VRAM kept free beyond the experts and resident weights: prefill activations, HF's KV cache,
+# allocator slack, cuBLAS/Triton. Measured on Qwen1.5-MoE NF4 (2026-12-21): peak 1.6 GB allocated
+# beyond experts + resident and ~0.25 GB outside PyTorch (cuBLAS, Triton). 2.0 left almost no margin
+# on a 12 GB card; going over spills into shared memory on Windows (3x slower decode).
+VRAM_RESERVE_GB = 2.5
 HOST_FALLBACK_GB = 8.0  # host tier when free RAM can't be measured (no psutil)
 
 
@@ -145,8 +147,11 @@ def load_offloaded_model(
     with torch.device("meta"):
         for i in layout.moe_layers:
             setattr(layers[i], adapter.moe_attr, OffloadedMoEBlock(i, config, adapter, runtime))
-    model.to_empty(device=device)
+    # Cast on the meta device first: the offloaded blocks' routers / shared experts are created
+    # in float32, and casting after to_empty left ~1.8 GB of freed fp32 memory reserved by the
+    # allocator on Qwen, enough to push a 12 GB card into shared memory.
     model.to(dtype)
+    model.to_empty(device=device)
 
     state = load_file(str(store_dir / "resident.safetensors"))
     expected = model.state_dict().keys()

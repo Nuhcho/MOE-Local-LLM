@@ -41,6 +41,7 @@ class Engine:
         self.metrics = self.cache.metrics
         self.device = self.cache.device
         self.tokenizer = AutoTokenizer.from_pretrained(store_dir)
+        self._step = None  # DecodeStep (CUDA graphs), built on first decode; False = not usable
 
     # Function: encode
     # Params:
@@ -144,12 +145,32 @@ class Engine:
             stop = bool(on_token(tok)) if on_token else False  # callback may ask to stop
             if stop or tok in eos or len(out) == max_new_tokens:
                 break
-            logits = self.model(input_ids=nxt.view(1, 1), past_key_values=kv,
-                                use_cache=True).logits[:, -1]
+            logits = self.decode_logits(nxt, kv)
         self.cache.streams.synchronize()
         m.decode_s += time.perf_counter() - t0
         m.tokens += len(out)
         return out
+
+    # Function: decode_logits
+    # Params:
+    #     nxt (Tensor [1] or [1, 1] long): the token just chosen (on the device).
+    #     kv: the request's KV cache (prefilled).
+    # Returns:
+    #     Tensor [1, vocab]: logits for the token after it.
+    # Description:
+    #     On CUDA, runs decode_step.DecodeStep: the fixed-shape parts of each layer replay as
+    #     CUDA graphs (bitwise equal to the plain forward, far fewer launches). Elsewhere, or
+    #     with MOE_NO_GRAPHS=1 or an unsupported model, the plain HF forward.
+    # Usage:
+    #     logits = engine.decode_logits(logits.argmax(-1), kv)
+    def decode_logits(self, nxt: torch.Tensor, kv) -> torch.Tensor:
+        if self._step is None:
+            from .decode_step import DecodeStep, graphs_enabled, supported
+            ok = graphs_enabled(self.device) and supported(self.model, self.config) is None
+            self._step = DecodeStep(self.model, self.runtime, self.config, graphs=True) if ok else False
+        if self._step:
+            return self._step(nxt.view(1, 1), kv)
+        return self.model(input_ids=nxt.view(1, 1), past_key_values=kv, use_cache=True).logits[:, -1]
 
     # Function: generate
     # Params:

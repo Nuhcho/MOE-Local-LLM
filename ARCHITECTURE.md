@@ -123,6 +123,7 @@ run time:
 | `moeprefetch/cache.py` | `ExpertCache`: VRAM + RAM tiers, async disk reads, eviction policy |
 | `moeprefetch/moe_block.py` | `OffloadedMoEBlock` (routing) and `Runtime.run_experts` (the hot path) |
 | `moeprefetch/model.py` | Builds the offloaded HF model, default memory budgets |
+| `moeprefetch/decode_step.py` | `DecodeStep`: one batch-1 decode token with the fixed-shape parts of each layer replayed as CUDA graphs (#4, §14b) |
 | `moeprefetch/predictors/` | `none`, `frequency`, `prompt_profile`, `lookahead`, `combined` |
 | `moeprefetch/metrics.py` | Hit/miss/prefetch counters, timings, derived rates |
 | `moeprefetch/kv.py` | `StreamingKVCache`: KV cache with a VRAM budget, spilled layers streamed from pinned RAM |
@@ -437,12 +438,16 @@ for Qwen2-MoE).
      **the one device→host sync per layer**. Everything after it uses host-side values, so
      queuing GPU work never waits. (Before #6 the predictor did its own second `.cpu()`.)
   2. `begin_layer`, then `prefetch(keys, urgent=True)` for this layer's experts.
-  3. While decoding: score the predictions made earlier for this layer (formula below), then
-     ask the predictor about later layers (`on_layer(..., queued=host copy)`, pure Python) and
-     `prefetch` its answer.
-  4. Compute experts **already on the device first**, giving the rest time to arrive (formula
-     below).
-  5. Sum the results in **ascending expert order**, which keeps outputs bitwise identical to HF.
+  3. While decoding: score the predictions made earlier for this layer (formula below).
+  4. Compute experts **already on the device first** (in a device slot, even if the copy from
+     RAM is still in flight), giving the rest time to arrive (formula below).
+  5. **After those launches, but before any expert that waits for a disk read**, ask the
+     predictor about later layers (`on_layer(..., queued=host copy)`, pure Python) and
+     `prefetch` its answer. The sync in step 1 left the GPU idle, so predictor Python done
+     before the launches was pure latency; after them it overlaps their compute
+     (2026-12-21: +24% for lookahead on Qwen NF4 with 0.75 GB of VRAM, §14b). Disk waits
+     (`get()` blocks) still come after it, so disk prefetches start as early as before.
+  6. Sum the results in **ascending expert order**, which keeps outputs bitwise identical to HF.
 
 Predictor scoring (step 3):
 
@@ -495,7 +500,7 @@ host GB   = min( all experts, round(max(0, 0.6 · free_RAM − 4), 1) )      (8 
 |---|---|
 | `free_VRAM` | GPU memory free at load time, in GiB. The budget is computed *before* the resident weights load, so they still count as free. |
 | `resident` | Size of `resident.safetensors` (Qwen: 3.46 GiB). |
-| `reserve` | `VRAM_RESERVE_GB` = 2.0: CUDA context, prefill activations, HF's KV cache. Qwen measured ~1.6 GB beyond experts + resident. |
+| `reserve` | `VRAM_RESERVE_GB` = 2.5: prefill activations, HF's KV cache, allocator slack, cuBLAS/Triton. Qwen measured ~1.6 GB allocated beyond experts + resident, plus ~0.45 GB slack and non-PyTorch memory. 2.0 filled the 12 GB card exactly and Windows spilled into shared memory (decode 3× slower, 2026-12-21). |
 | `kv` | `--kv-gpu-gb`, when a `StreamingKVCache` is used (0 otherwise). |
 | `free_RAM` | System RAM available at load time (psutil), in GiB. `chat.auto_host_gb` uses the same formula. |
 | `device GB` | VRAM given to expert slots (Qwen on a 12 GB card: ~5.3). |
@@ -728,7 +733,9 @@ spilled layers, nothing is streamed after the first step.
    or a `StreamingKVCache` when `kv_gpu_gb` is set.
 3. `runtime.end_prefill()`, which switches to decode mode and prefetches the predictor's
    warm-up set.
-4. The token loop, greedy or sampled (formula below). It stops on EOS (end-of-sequence
+4. The token loop, greedy or sampled (formula below). Each decode token goes through
+   `decode_logits`: on CUDA a `DecodeStep` (CUDA graphs, §14b), elsewhere or with
+   `MOE_NO_GRAPHS=1` the plain HF forward. Both give bitwise-equal logits. It stops on EOS (end-of-sequence
    token), at `max_new_tokens`, or when `on_token` returns True.
 
 ```
@@ -1018,6 +1025,7 @@ downloads are needed.
 | `test_kv.py` | KV layers return exactly what was written (across growth, all budgets, CPU/CUDA), placement math, mid-request spill, **streamed KV == HF DynamicCache and bitwise equal across budgets** for every architecture, CUDA stress under expert churn, Engine/CLI/bench/chat/compare flags |
 | `test_db.py` | Recording is idempotent and keeps NULLs/text, old databases get new columns, CSV import == direct recording, SQLite migration (missing columns -> NULL), value coercion, the suite writes the database (default / `--db` / `--no-db`) and keeps going without Postgres, **every dashboard query runs** against a test database (speedup values checked), compose / provisioning / dashboard agree on ports, credentials and uid, CLI. Uses a throwaway schema per test in the compose Postgres (skipped if it isn't running); tests can never write to the real database |
 | `test_suite.py` | Variant parsing, scoring, a full 5-variant run on the tiny model (KV streaming / no predictor give **KL exactly 0**, transformers ≈ 0, NF4 > 0), output files, failure isolation, `--only` / overrides, CLI, CUDA `device_map` path |
+| `test_decode_step.py` | `DecodeStep` logits are **`torch.equal`** to `model(...)`: the eager split on CPU for every architecture, CUDA graphs for every architecture × predictor and with KV streamed from RAM (budget 0, growing buffers); `Engine` uses graphs and `MOE_NO_GRAPHS=1` turns them off with the same tokens |
 | `test_quant.py` | NF4 levels, nibbles, error bounds, the parts-never-share-a-group property, CPU vs CUDA bitwise dequant, layout and back-compat, converter, cache packing, **NF4 model == HF model with dequantized experts** (all architectures × predictors × devices, including 2-slot churn), quality bound, CLI/bench/quality smoke |
 
 Rule: equivalence tests stay exact. A change to numerics in `run_experts` is a bug, not a
@@ -1027,7 +1035,8 @@ tolerance problem.
 
 ## 14. Life of one decode token (Qwen, NF4, combined predictor)
 
-1. `Engine` calls `model(input_ids=[[tok]], past_key_values=kv)`.
+1. `Engine.decode_logits` runs `DecodeStep`: the token id and position are written into fixed
+   buffers, and per layer graph A (norm, q/k/v, RoPE) replays.
 2. Layer ℓ attention runs with resident weights and the KV cache. With `--kv-gpu-gb`, a
    spilled layer's KV was streamed into a staging buffer while layer ℓ−1 computed, and the
    next spilled layer's copy starts now. The pre-hook saves the residual `r[ℓ]`.
@@ -1179,10 +1188,79 @@ So the GPU mostly waits. **Likely causes (to confirm by profiling):**
 | Fused NF4 dequantize (one read, one bf16 write per expert) | ~25 ms of 56 ms per NF4 token, by the profile | medium |
 | ~~Cut predictor overhead (#6): folded routers, guess rides the routing sync~~ | Done 2026-12-21: lookahead overhead 17.6% → 5.4% (Qwen NF4), 10.1% → 2.2% (Granite) | small |
 | Batched / grouped expert matmul per layer | One launch per layer instead of many | medium |
-| CUDA graphs / `torch.compile` for the static parts (attention, norms) | Many kernels per launch; expert choice changes every token, so only parts of a step can be captured | medium–hard |
+| ~~CUDA graphs for the static parts (#4)~~ | Done 2026-12-21: Qwen NF4 30 → 56 tok/s, launches 1,258 → ~120 per token (below) | medium–hard |
 | C++ extension for cache/routing bookkeeping | Python out of the per-expert loop; only if profiling says so | hard |
 
 ---
+
+### CUDA-graph decode (2026-12-21, #4)
+
+After #13 decode was CPU-bound: on Qwen NF4 the CPU spent ~45 ms per token launching ~1,260
+kernels and running HF's Python, while the GPU was busy for 13–25 ms. `decode_step.DecodeStep`
+cuts each layer where shapes change every token and records the rest as CUDA graphs:
+
+```
+[graph A_l]  x = x2 + mult·(moe (+ shared)) of layer l-1;  input norm; q/k/v (OLMoE q/k norm, clip); RoPE
+eager        k, v = kv.update(k, v);  attention (HF's attention function, no mask)
+[graph B_l]  o_proj; x2 = x + mult·o; post-attention norm (residual hook); router + top-k; shared expert
+eager        Runtime.run_experts: the one sync, cache, expert kernels -> fixed output buffer
+```
+
+Embedding and RoPE cos/sin are part of A_0; the final norm, lm_head and Granite's logit scaling
+are one more graph. Graph inputs and outputs live at fixed addresses (token id, position, each
+MoE layer's expert output; graph outputs are kept alive), so a replay needs no Python per op.
+Graphs are recorded on the first decode token (after a warm-up run on a side stream, with
+profiler labels off) in one shared memory pool and replayed in the same order every token.
+A replay runs exactly the recorded kernels, so logits stay **bitwise equal** to the plain
+forward (`tests/test_decode_step.py`). Every op mirrors the HF modeling code of the four
+architectures; the attention mask is checked once against HF's own builder (`None` for one new
+token without padding). Not used for: prefill, batch > 1, CPU/MPS, sliding-window attention,
+`MOE_NO_GRAPHS=1`.
+
+Same-process A/B (2 prompts × 96 tokens × 3 rotations), decode tok/s:
+
+| | plain forward | CUDA graphs | tokens |
+|---|---|---|---|
+| Qwen NF4 fused, default budgets | 30.1 | **55.8** (1.85×) | graph runs identical to each other* |
+| Qwen NF4 exact (`MOE_NF4_EXACT=1`) | 20.6 | **29.1** | identical |
+| Granite bf16, all experts on the GPU | 16.7 | **21.4** | identical |
+
+\* The fused NF4 path already differed between its own plain runs: its fp32 sum order depends
+on which experts are on the device (the ready / rest batches), which the cache state decides.
+
+Profiles (`main.py profile`, `profile-base4-*` vs `profile-graphs4-*`): Qwen NF4 default budgets
+1,258 `cudaLaunchKernel` → 74 + 49 graph launches per token, 44.7 → 19.4 ms; Granite bf16 2,592
+→ 1,610 launches (its 8 bf16 experts per layer still run one by one), 76 → 48 ms.
+
+**Prefetching from RAM pays off once the predictor stops blocking the GPU.** With graphs, NF4
+with a small VRAM tier is limited by RAM→VRAM copies (13.6 ms of GPU time per token at 0.75 GB),
+yet lookahead was still ~10% slower than `none`: the routing sync leaves the GPU with nothing
+queued, and the predictor's Python (on_layer + prefetch bookkeeping) ran before this layer's
+expert launches, adding straight to each layer's latency. Running it after the launches (§8
+step 5) fixed that. Same process, graphs on, Qwen NF4, every expert in a 7 GB RAM tier:
+
+| VRAM for experts | none | lookahead, predictor before launches | lookahead, after |
+|---|---|---|---|
+| 0.75 GB (11% of experts) | 34.9 | 31.7 | **43.4 (+24%)** |
+| 1.5 GB (23%) | 39.2 | 35.1 | **44.9 (+15%)** |
+| 3 GB (46%) | 45.7 | 42.2 | **48.3 (+6%)** |
+| 4.8 GB (default, 74%) | 55.2 | 51.6 | 53.1 (−4%) |
+
+Unchanged elsewhere: Qwen bf16 with most experts on NVMe 7.68 / 8.82 / 8.81 (lookahead +15%
+either way); Granite with every expert on the GPU 21.3 / 20.7 / 21.1; Granite with 88 slots
+(fewer than one token's 192 experts, prefetches are evicted before use) 19.0 / 17.8 / 17.6.
+
+Suite rerun with graphs (`suite-ramvram-graphs-qwen-20261221`, before the reorder), decode
+tok/s, lookahead / none: NF4 default 51.3 / 52.7, 3 GB 42.2 / 46.4, 1.5 GB 34.9 / 38.8,
+0.75 GB 31.6 / 35.2; bf16 all in RAM 17.9 / 17.1, bf16 at 2.5 GB 16.2 / 15.4. Accuracy 12/13
+everywhere, NF4 vs bf16 KL 0.0081.
+
+**First-load VRAM spill (fixed the same day).** The first model loaded in a process with
+default budgets decoded 3× slower (7–9 vs 28–30 tok/s on Qwen NF4). The offloaded blocks'
+routers and shared experts are created in fp32; `to_empty` allocated them on the GPU at fp32
+size and `.to(bf16)` left ~1.8 GB reserved by the allocator, so a 12 GB card was exactly full
+and Windows spilled into shared memory. `load_offloaded_model` now casts on the meta device
+before `to_empty`, and `VRAM_RESERVE_GB` is 2.5.
 
 ### Predictor overhead (2026-12-21, #6)
 
@@ -1250,4 +1328,7 @@ one dequant launch per layer instead of one per expert. Profiles from separate p
 * **Lower predictor overhead:** done (#6 fused routers + one sync per layer, #8 stale heap
   instead of the LRU scan in `_dev_alloc`).
 * **Fused int4 matmul** (e.g. PyTorch's tinygemm kernel) to skip the dequant scratch write.
-* **Speed:** see the roadmap in 14b (fused NF4 dequantize first, then fewer kernel launches).
+* **Speed:** see the roadmap in 14b. CUDA graphs are done (#4). Next: Granite bf16 still makes
+  ~1,600 launches per token (8 bf16 experts per layer, one at a time); a grouped expert matmul
+  per layer would close the gap to plain transformers (21 vs 25 tok/s with every expert on the
+  GPU). The ~45 µs CPU cost per `cudaMemcpyAsync` on Windows is the next cost for misses.

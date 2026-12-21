@@ -178,23 +178,40 @@ class Runtime:
             m = cache.metrics
             m.pred_demand += len(experts)  # |needed|
             m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))  # |predicted ∩ needed|
-        with label(self, "moe.predictor"):
-            if queued is None:
-                predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding)
-            else:  # pure Python: the guess is already on the host
-                predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding,
-                                                    queued=queued)
-            for l, e in predicted:
-                self.predicted.setdefault(l, set()).add(e)
-            cache.prefetch(predicted)
+
+        # The predictor runs after the experts that need no disk read are queued: the sync above
+        # left the GPU idle, so Python done before those launches is pure latency, while after
+        # them it overlaps their compute. It still runs before any wait for a disk read (get()
+        # blocks), so the next layer's reads start as early as before.
+        # Function: predict
+        # Params:
+        #     none
+        # Returns:
+        #     None
+        # Description:
+        #     Asks the predictor for upcoming experts and prefetches them (once per layer).
+        def predict():
+            with label(self, "moe.predictor"):
+                if queued is None:
+                    predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding)
+                else:  # pure Python: the guess is already on the host
+                    predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding,
+                                                        queued=queued)
+                for l, e in predicted:
+                    self.predicted.setdefault(l, set()).add(e)
+                cache.prefetch(predicted)
 
         # Compute experts that are already resident first, giving the rest time to arrive.
         single = h.shape[0] == 1  # decode: slicing replaces gathers, no index tensors needed
         if (single and self.nf4_fused and cache.dequant is not None
                 and nf4_kernel.LayerDecoder.supports(cache.layout, cache.dev_buf, act, h)):
-            return self._run_packed(keys, h, topi_cpu, topw)
+            return self._run_packed(keys, h, topi_cpu, topw, predict)
         outputs = {}
-        for key in sorted(keys, key=lambda k: not cache.on_device(k)):
+        ordered = sorted(keys, key=lambda k: not cache.on_device(k))
+        n_ready = sum(1 for k in ordered if cache.on_device(k))
+        for i, key in enumerate(ordered):
+            if i == n_ready:
+                predict()  # before the first expert that still waits for a disk read
             tok, pos = torch.where(topi_cpu == key[1])  # tokens routed to this expert, and their slot in top-k
             with label(self, "moe.cache_get"):
                 gate_up, down = cache.get(key)
@@ -211,6 +228,8 @@ class Runtime:
                 y = F.linear(act(gate) * up, down) * w
             outputs[key[1]] = (tok, y)
             cache.release(key)
+        if n_ready == len(ordered):
+            predict()
         cache.unprotect()
 
         # Accumulate in expert order so results match the reference implementation exactly.
@@ -229,6 +248,7 @@ class Runtime:
     #     keys (list[(layer, expert)]): this layer's routed experts (one token).
     #     h (Tensor [1, H]): the token's hidden state.
     #     topi_cpu (Tensor [1, k]): its top-k experts.  topw (Tensor [1, k]): their weights.
+    #     predict (callable): asks the predictor and prefetches; called after the ready batch.
     # Returns:
     #     Tensor [1, H]: Σ_e w_e · expert_e(h), equal to the unpacked path up to rounding.
     # Description:
@@ -238,8 +258,8 @@ class Runtime:
     #     device slots (tiny budgets would otherwise pin every slot). Within a batch the
     #     experts are summed in expert order, as the unpacked path does.
     # Usage:
-    #     return self._run_packed(keys, h, topi_cpu, topw)
-    def _run_packed(self, keys, h, topi_cpu, topw):
+    #     return self._run_packed(keys, h, topi_cpu, topw, predict)
+    def _run_packed(self, keys, h, topi_cpu, topw, predict):
         cache = self.cache
         if self._decoder is None or self._decoder.buf is not cache.dev_buf:
             self._decoder = nf4_kernel.LayerDecoder(cache.layout, cache.dev_buf, cache.dequant.levels)
@@ -250,6 +270,8 @@ class Runtime:
         rest = sorted(k for k in keys if not cache.on_device(k))
         out = None
         for group in (ready, rest):
+            if group is rest:
+                predict()  # overlaps the ready batch's compute; before any wait for a disk read
             for i in range(0, len(group), n):
                 batch = group[i : i + n]
                 with label(self, "moe.cache_get"):
@@ -376,6 +398,19 @@ class OffloadedMoEBlock(nn.Module):
             topw = topw / topw.sum(dim=-1, keepdim=True)  # w_i = p_i / sum_{j in topk} p_j
         return topi, topw.to(logits.dtype)
 
+    # Function: shared_out
+    # Params:
+    #     h (Tensor [T, H]): normalized hidden states.
+    # Returns:
+    #     Tensor [T, H]: sigmoid(w_sg . h) * shared_expert(h), the gated shared expert.
+    # Description:
+    #     Only for models with a shared expert (has_shared). Split out so the CUDA-graph decode
+    #     step (decode_step.py) can run it inside a graph, before the routed experts.
+    # Usage:
+    #     out = out + block.shared_out(h)
+    def shared_out(self, h: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.shared_expert_gate(h)) * self.shared_expert(h)
+
     # Function: forward
     # Params:
     #     hidden_states (Tensor [..., H]): input to the MoE block (already normalized).
@@ -396,6 +431,5 @@ class OffloadedMoEBlock(nn.Module):
             out = self.runtime.run_experts(self.layer, h, topi, topw, self.act)
             if self.has_shared:
                 with label(self.runtime, "moe.shared_expert"):
-                    # y += sigmoid(w_sg . h) * shared_expert(h)
-                    out = out + torch.sigmoid(self.shared_expert_gate(h)) * self.shared_expert(h)
+                    out = out + self.shared_out(h)
         return out.reshape(shape)

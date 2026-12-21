@@ -88,8 +88,7 @@ def profile_one(args, predictor: str, out_dir: Path) -> dict:
             def step():
                 nonlocal logits
                 nxt = logits.argmax(-1)  # greedy, as in Engine.generate_ids
-                logits = model(input_ids=nxt.view(1, 1), past_key_values=kv,
-                               use_cache=True).logits[:, -1]
+                logits = engine.decode_logits(nxt, kv)
                 sync()
 
             for _ in range(args.warmup):

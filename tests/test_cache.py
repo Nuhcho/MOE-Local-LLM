@@ -116,3 +116,68 @@ def test_host_tier_serves_evicted_experts(store):
     cache.get((0, 1))
     assert m.host_hits == 2 and m.device_hits == 0 and m.prefetch_issued == 0
     cache.close()
+
+
+# The victim choice before #8: scan dev_lru from least to most recently used.
+def _scan_victim(cache, demand):
+    victim = fresh = last_resort = None
+    for k in cache.dev_lru:
+        if k in cache.pinned:
+            continue
+        if k in cache.protected:
+            if last_resort is None:
+                last_resort = k
+            continue
+        if cache._stale(k):
+            victim = k
+            break
+        if fresh is None:
+            fresh = k
+    if victim is None and demand:
+        victim = fresh or last_resort
+    return victim
+
+
+def _check_every_eviction(cache):
+    """Wrap _pick_victim so each call is compared with the old scan; returns the call log."""
+    pick, log = cache._pick_victim, []
+
+    def checked(demand):
+        expected = _scan_victim(cache, demand)
+        got = pick(demand)
+        assert got == expected, (demand, got, expected)
+        log.append((demand, got))
+        return got
+
+    cache._pick_victim = checked
+    return log
+
+
+# The stale heap (#8) must evict exactly the expert the old LRU scan picked, in every state:
+# random routing, random guesses (some right, some wrong), reads landing at random times.
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("slots", [3, 6, 12])
+def test_stale_heap_matches_lru_scan(store, seed, slots):
+    import random
+    rng = random.Random(seed)
+    cache = ExpertCache(store, torch.device("cpu"), device_slots=slots, host_slots=rng.choice([0, 10]),
+                        workers=2)
+    log = _check_every_eviction(cache)
+    layers = store.layout.moe_layers
+    for token in range(40):
+        for layer in layers:
+            keys = [(layer, e) for e in sorted(rng.sample(range(8), 2))]
+            cache.begin_layer(layer, keys)
+            cache.prefetch(keys, urgent=True)
+            nxt = layers[(layers.index(layer) + 1) % len(layers)]
+            cache.prefetch([(nxt, e) for e in rng.sample(range(8), rng.randint(0, 4))])
+            if rng.random() < 0.3:
+                cache.drain()
+            for k in keys:
+                cache.get(k)
+                cache.release(k)
+            cache.unprotect()
+    assert sum(1 for d, v in log if v is not None) > 20  # evictions really happened
+    if slots <= 6:  # tight budgets: some prefetches found nothing stale
+        assert any(not d and v is None for d, v in log)
+    cache.close()

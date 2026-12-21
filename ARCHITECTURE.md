@@ -394,6 +394,33 @@ Every resident expert has a `wanted[key]` value: the layer visit at which it is 
 * `get()` sets `wanted = visits + 1`, because an expert used now is likely reused at the
   layer's next visit.
 
+**Finding the victim without a scan (#8).** The rule above means "evict the least recently
+used *stale* expert". Scanning `dev_lru` for it walked past nearly every expert (most are fresh:
+every expert used for the last token waits for its layer's next visit), and a prefetch with
+nothing stale walked all of them for nothing. Staleness only changes at two moments, so the
+cache keeps an index instead:
+
+| Structure | Meaning |
+|---|---|
+| `_stamp[key]` | A counter value given at every insert / `move_to_end` of `dev_lru`, so stamps follow LRU order. |
+| `_waiting[(layer, v)]` | Experts whose `wanted` was set to `v` (`_want`). |
+| `_stale_heap` | `(stamp, key)` of stale experts, a min-heap: the front is the least recently used stale one. |
+
+* `begin_layer(layer)` → `visits = v`: the experts in `_waiting[(layer, v)]` that still have
+  `wanted == v` just turned stale; push them. (Only that layer's handful.)
+* Insert / `move_to_end` (`_touch`): new stamp; push if stale (e.g. an urgent load with no `wanted`).
+* `_pick_victim` pops the heap front, dropping outdated entries (evicted, stamp moved, fresh
+  again) and setting pinned / protected ones aside. Empty heap → a prefetch gets `None` at
+  once; a demand load takes the first unpinned, unprotected expert in `dev_lru` (short scan,
+  none are stale), else a protected one.
+* The heap is rebuilt from the stale residents if it grows past `2 · device_slots + 64`
+  (nothing is evicted while everything fits).
+
+It evicts exactly the expert the scan did: `tests/test_cache.py::test_stale_heap_matches_lru_scan`
+compares every choice on random traffic. Same-process A/B: Granite (88 device slots, all
+experts in RAM) 13.90 → 14.42 tok/s (+3.7%); Qwen bf16 default budgets (disk-bound) 4.65 →
+4.73 (+1.7%, within noise).
+
 ---
 
 ## 8. The hot path (`moe_block.py`)
@@ -1171,7 +1198,7 @@ budgets, 2 prompts × 96 tokens × 3 rotations:
 
 Recall is unchanged: the folded router picks the same experts. What's left is Python per guess
 (`prefetch` bookkeeping, which also protects predicted experts from eviction, so it stays) and
-#8's LRU scan.
+#8's LRU scan (since fixed, §7.4).
 
 ### Fused NF4 decode (2026-12-16, #13)
 
@@ -1220,7 +1247,7 @@ one dequant launch per layer instead of one per expert. Profiles from separate p
   A persistent `StreamingKVCache` per chat session would remove that.
 * **Shared VRAM pool:** shrink expert slots and grow the KV budget dynamically, instead of two
   fixed budgets.
-* **Lower predictor overhead:** a stale queue instead of the LRU scan in `_dev_alloc` (#8).
-  (Fused lookahead routers and one sync per layer: done, #6.)
+* **Lower predictor overhead:** done (#6 fused routers + one sync per layer, #8 stale heap
+  instead of the LRU scan in `_dev_alloc`).
 * **Fused int4 matmul** (e.g. PyTorch's tinygemm kernel) to skip the dequant scratch write.
 * **Speed:** see the roadmap in 14b (fused NF4 dequantize first, then fewer kernel launches).

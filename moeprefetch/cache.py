@@ -17,10 +17,16 @@ router didn't pick it, it's stale. Speculative prefetches may only take free
 or stale slots, so a wrong guess can never push out an expert that was just
 used or that is predicted for an upcoming layer. Demand loads take the
 oldest stale expert, falling back to plain LRU.
+
+Finding the oldest stale expert doesn't scan: an expert can only turn stale when its layer's
+visit counter moves (begin_layer), so it's pushed onto a heap of stale experts right then,
+keyed by its last-use stamp (the order of dev_lru). Entries are checked when popped and
+dropped if outdated (used again, moved in the LRU, or evicted).
 """
 
 from __future__ import annotations
 
+import heapq
 import time
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -124,6 +130,11 @@ class ExpertCache:
         self.urgent_installed: dict[Key, str] = {}
         self.visits: dict[int, int] = {l: 0 for l in layout.moe_layers}  # times each layer has run
         self.wanted: dict[Key, int] = {}  # layer visit each resident expert is next expected at
+        # Stale-expert index (replaces scanning dev_lru for a victim):
+        self._tick = 0  # last-use clock; stamps increase in dev_lru order
+        self._stamp: dict[Key, int] = {}  # resident key -> stamp of its last insert/move_to_end
+        self._stale_heap: list[tuple[int, Key]] = []  # (stamp, key) of stale experts, oldest first
+        self._waiting: dict[tuple[int, int], set[Key]] = {}  # (layer, visit) -> keys wanted then
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="expert-io")
 
     # ---- public API -------------------------------------------------------
@@ -164,9 +175,10 @@ class ExpertCache:
         for key in keys:
             if not urgent:
                 # wanted = max(wanted, visits[layer] + 1): expected at this layer's next visit
-                self.wanted[key] = max(self.wanted.get(key, 0), self.visits[key[0]] + 1)
+                self._want(key, max(self.wanted.get(key, 0), self.visits[key[0]] + 1))
             if key in self.dev_lru:
                 self.dev_lru.move_to_end(key)
+                self._touch(key)
             elif key in self.inflight:
                 self.want_device.add(key)
             elif key in self.host_lru:
@@ -195,7 +207,12 @@ class ExpertCache:
     # Usage:
     #     cache.begin_layer(layer, keys)   # once per layer, before prefetch/get
     def begin_layer(self, layer: int, keys) -> None:
-        self.visits[layer] += 1
+        v = self.visits[layer] = self.visits[layer] + 1
+        # experts kept for exactly this visit turn stale now (wanted = v <= visits); the router's
+        # picks among them are protected below and get fresh again in get()
+        for key in self._waiting.pop((layer, v), ()):
+            if key in self.dev_lru and self.wanted.get(key) == v:
+                self._push_stale(key)
         self.protected = set(keys)
 
     # Function: get
@@ -277,7 +294,8 @@ class ExpertCache:
             m.prefetch_used += 1
         slot = self.dev_lru[key]
         self.dev_lru.move_to_end(key)
-        self.wanted[key] = self.visits[key[0]] + 1  # likely reused at this layer's next visit
+        self._want(key, self.visits[key[0]] + 1)  # likely reused at this layer's next visit
+        self._touch(key)
         self.pinned.add(key)
         self.streams.compute_waits_for(self.dev_ready[slot])
         return slot
@@ -352,6 +370,9 @@ class ExpertCache:
         self.urgent_installed.clear()
         self.visits = dict.fromkeys(self.visits, 0)
         self.wanted.clear()
+        self._stamp.clear()
+        self._stale_heap.clear()
+        self._waiting.clear()
 
     # Function: close
     # Params:
@@ -498,10 +519,7 @@ class ExpertCache:
     #     int | None: a free device slot, or None if a prefetch found nothing stale to evict.
     # Description:
     #     Free a device slot. Prefetches only take stale experts; demand falls back to LRU.
-    #     Scans from least to most recently used, skipping pinned experts:
-    #       1. the first stale, unprotected expert;
-    #       2. (demand only) else the least recently used unprotected expert;
-    #       3. (demand only) else a protected one (tiny budgets).
+    #     The victim comes from _pick_victim (the oldest stale expert, from the stale heap).
     #     Raises RuntimeError if a demand load finds every slot pinned. Evicting an unused
     #     prefetch counts as prefetch_wasted.
     # Usage:
@@ -509,7 +527,52 @@ class ExpertCache:
     def _dev_alloc(self, demand: bool) -> int | None:
         if self.dev_free:
             return self.dev_free.pop()
-        victim = fresh = last_resort = None
+        victim = self._pick_victim(demand)
+        if victim is None:
+            if demand:
+                raise RuntimeError("device expert budget too small: every slot is in use")
+            return None
+        slot = self.dev_lru.pop(victim)
+        self._stamp.pop(victim, None)
+        self.wanted.pop(victim, None)
+        self.urgent_installed.pop(victim, None)
+        if victim in self.prefetched:
+            self.prefetched.discard(victim)
+            self.metrics.prefetch_wasted += 1
+        return slot
+
+    # Function: _pick_victim
+    # Params:
+    #     demand (bool): True when the current layer needs the slot (may take a fresh expert).
+    # Returns:
+    #     Key | None: the expert to evict (not yet evicted), or None.
+    # Description:
+    #     Same choice as scanning dev_lru from least to most recently used, skipping pinned:
+    #       1. the first stale, unprotected expert: the front of the stale heap, after dropping
+    #          outdated entries (evicted, moved in the LRU since, or fresh again) and setting
+    #          aside pinned/protected ones (pushed back afterwards);
+    #       2. (demand only) else the least recently used unprotected expert (none of them is
+    #          stale now, so this short scan stops at the first unpinned, unprotected key);
+    #       3. (demand only) else the least recently used protected one (tiny budgets).
+    #     A prefetch with nothing stale returns None without touching dev_lru.
+    # Usage:
+    #     victim = self._pick_victim(demand)
+    def _pick_victim(self, demand: bool) -> Key | None:
+        heap, skipped, victim = self._stale_heap, [], None
+        while heap:
+            stamp, k = heap[0]
+            if self._stamp.get(k) != stamp or not self._stale(k):
+                heapq.heappop(heap)  # outdated: evicted, moved since, or fresh again
+            elif k in self.pinned or k in self.protected:
+                skipped.append(heapq.heappop(heap))  # stale but in use: keep for later
+            else:
+                victim = heapq.heappop(heap)[1]
+                break
+        for e in skipped:
+            heapq.heappush(heap, e)
+        if victim is not None or not demand:
+            return victim
+        last_resort = None
         for k in self.dev_lru:
             if k in self.pinned:
                 continue
@@ -517,24 +580,58 @@ class ExpertCache:
                 if last_resort is None:
                     last_resort = k  # tiny budgets only
                 continue
-            if self._stale(k):
-                victim = k
-                break
-            if fresh is None:
-                fresh = k
-        if victim is None and demand:
-            victim = fresh or last_resort
-        if victim is None:
-            if demand:
-                raise RuntimeError("device expert budget too small: every slot is in use")
-            return None
-        slot = self.dev_lru.pop(victim)
-        self.wanted.pop(victim, None)
-        self.urgent_installed.pop(victim, None)
-        if victim in self.prefetched:
-            self.prefetched.discard(victim)
-            self.metrics.prefetch_wasted += 1
-        return slot
+            return k  # oldest fresh, unprotected expert
+        return last_resort
+
+    # Function: _want
+    # Params:
+    #     key ((layer, expert)): an expert.
+    #     visit (int): the visit of key's layer it is kept for.
+    # Returns:
+    #     None
+    # Description:
+    #     wanted[key] = visit, and files key under (layer, visit) so begin_layer can find it
+    #     when that visit starts (the moment it turns stale if the router doesn't pick it).
+    #     Outdated entries in _waiting are filtered when the visit starts.
+    # Usage:
+    #     self._want(key, self.visits[key[0]] + 1)
+    def _want(self, key: Key, visit: int) -> None:
+        self.wanted[key] = visit
+        self._waiting.setdefault((key[0], visit), set()).add(key)
+
+    # Function: _touch
+    # Params:
+    #     key ((layer, expert)): a resident expert that was just inserted into or moved to the
+    #         end of dev_lru.
+    # Returns:
+    #     None
+    # Description:
+    #     Gives it a new last-use stamp (stamps follow dev_lru order) and, if it's stale now,
+    #     a heap entry with that stamp (older entries for it become outdated).
+    # Usage:
+    #     self.dev_lru.move_to_end(key); self._touch(key)
+    def _touch(self, key: Key) -> None:
+        self._tick += 1
+        self._stamp[key] = self._tick
+        if self._stale(key):
+            self._push_stale(key)
+
+    # Function: _push_stale
+    # Params:
+    #     key ((layer, expert)): a resident expert that is stale.
+    # Returns:
+    #     None
+    # Description:
+    #     Adds (stamp, key) to the stale heap. When outdated entries pile up (nothing gets
+    #     evicted while everything fits), rebuilds the heap from the stale residents.
+    # Usage:
+    #     self._push_stale(key)
+    def _push_stale(self, key: Key) -> None:
+        heap = self._stale_heap
+        heapq.heappush(heap, (self._stamp[key], key))
+        if len(heap) > 2 * self.device_slots + 64:
+            heap[:] = [(self._stamp[k], k) for k in self.dev_lru if self._stale(k)]
+            heapq.heapify(heap)
 
     # Function: _install
     # Params:
@@ -563,4 +660,5 @@ class ExpertCache:
         self.dev_used[dslot] = None
         self.host_copied[hslot] = ev
         self.dev_lru[key] = dslot
+        self._touch(key)
         return True

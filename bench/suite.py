@@ -43,18 +43,19 @@ from moeprefetch.predictors import DEFAULT_PREDICTOR
 HERE = Path(__file__).parent
 
 # variant option -> parser
-VARIANT_KEYS = {"store": str, "hf": str, "predictor": str, "kv": float, "gpu": float, "host": float}
+VARIANT_KEYS = {"store": str, "hf": str, "predictor": str, "kv": float, "gpu": float, "host": float,
+                "exact": int}
 
 SUMMARY_COLS = ["variant", "kind", "format", "predictor", "kv_gpu_gb", "gpu_budget", "error",
                 "load_s", "peak_vram_gb", "ram_gb", "prompts", "prompt_tokens", "new_tokens",
                 "decode_tok_s", "prefill_tok_s", "ttft_s", "gen_s", "accuracy", "scored",
-                "kl", "top1", "ppl", "match", "hit_rate", "gb_read", "stall_s",
+                "kl", "top1", "ppl", "match", "hit_rate", "pred_recall", "gb_read", "stall_s",
                 "kv_spilled_layers", "kv_gb_h2d", "source"]
 PROMPT_COLS = ["variant", "prompt_id", "category", "prompt_tokens", "new_tokens", "ttft_s",
                "decode_s", "decode_tok_s", "correct", "kl", "top1", "nll", "match", "hit_rate",
                "misses", "host_hits", "gb_read", "stall_s", "kv_spilled_layers", "kv_gb_h2d", "text"]
 REPORT_COLS = ["variant", "format", "decode_tok_s", "prefill_tok_s", "ttft_s", "peak_vram_gb",
-               "accuracy", "kl", "top1", "ppl", "match", "hit_rate", "gb_read"]
+               "accuracy", "kl", "top1", "ppl", "match", "hit_rate", "pred_recall", "gb_read"]
 
 
 # Function: parse_variant
@@ -65,7 +66,8 @@ REPORT_COLS = ["variant", "format", "decode_tok_s", "prefill_tok_s", "ttft_s", "
 # Description:
 #     Keys: store (offloaded store dir) or hf (checkpoint dir for plain transformers) -
 #     exactly one of them - and predictor, kv (KV VRAM budget GB), gpu (expert / model
-#     VRAM GB), host (expert RAM tier GB). hf variants only take gpu. Only the first ':'
+#     VRAM GB), host (expert RAM tier GB), exact (1 = NF4 decode via the bitwise-exact unpack
+#     path instead of nf4_kernel.LayerDecoder). hf variants only take gpu. Only the first ':'
 #     separates the name, so Windows paths like D:/x work.
 # Usage:
 #     parse_variant("bf16:store=D:/store/qwen15moe,predictor=none")
@@ -82,7 +84,7 @@ def parse_variant(spec: str) -> dict:
         v[key] = VARIANT_KEYS[key](val.strip())
     if ("store" in v) == ("hf" in v):
         raise ValueError(f"variant {spec!r}: needs exactly one of store= or hf=")
-    if "hf" in v and {"predictor", "kv", "host"} & v.keys():
+    if "hf" in v and {"predictor", "kv", "host", "exact"} & v.keys():
         raise ValueError(f"variant {spec!r}: hf variants only take gpu=")
     v["kind"] = "hf" if "hf" in v else "offload"
     return v
@@ -248,7 +250,12 @@ class OffloadRunner:
         self.device = self.engine.device
         cache = self.engine.cache
         layout = cache.layout
-        self.info = {"format": layout.quant or layout.dtype,
+        if v.get("exact"):
+            self.engine.runtime.nf4_fused = False  # NF4: unpack + F.linear (bitwise exact)
+        fmt = layout.quant or layout.dtype
+        if layout.quant and not self.engine.runtime.nf4_fused:
+            fmt += "-exact"
+        self.info = {"format": fmt,
                      "predictor": v.get("predictor", DEFAULT_PREDICTOR), "kv_gpu_gb": v.get("kv"),
                      "gpu_budget": f"{cache.device_slots} of "
                                    f"{len(layout.moe_layers) * layout.num_experts} experts "
@@ -272,7 +279,8 @@ class OffloadRunner:
         return out, {"prefill_s": m.prefill_s, "decode_s": m.decode_s, "lookups": m.lookups,
                      "device_hits": m.device_hits, "misses": m.misses, "host_hits": m.host_hits,
                      "bytes_read": m.bytes_read, "stall_s": m.stall_s, "kv_steps": m.kv_steps,
-                     "kv_spilled_layer_steps": m.kv_spilled_layer_steps, "kv_bytes_h2d": m.kv_bytes_h2d}
+                     "kv_spilled_layer_steps": m.kv_spilled_layer_steps, "kv_bytes_h2d": m.kv_bytes_h2d,
+                     "pred_hits": m.pred_hits, "pred_demand": m.pred_demand}
 
     # Function: logprobs
     # Params:
@@ -479,6 +487,7 @@ def summarize(name, v, info, rows) -> dict:
         "ppl": _r(math.exp(nll), 3) if nll is not None else None,
         "match": _r(sum(r["match"] for r in rows) / len(rows), 3) if rows else None,
         "hit_rate": _r(tot("device_hits") / lookups, 4) if lookups else None,
+        "pred_recall": _r(tot("pred_hits") / tot("pred_demand"), 4) if tot("pred_demand") else None,
         "gb_read": _r(tot("bytes_read") / 1e9, 3) if v["kind"] == "offload" else None,
         "stall_s": _r(tot("stall_s"), 2) if v["kind"] == "offload" else None,
         "kv_spilled_layers": _r(tot("kv_spilled_layer_steps") / tot("kv_steps"), 2) if tot("kv_steps") else 0.0,

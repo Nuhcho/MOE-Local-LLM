@@ -404,11 +404,15 @@ for Qwen2-MoE).
 * **`route(h)`:** router matmul and softmax in float32, matching HF exactly.
 * **`Runtime.run_experts(layer, h, topi, topw, act)`** (`topi` = the chosen expert numbers,
   `topw` = their weights) does, per layer:
-  1. `topi.cpu()` is **the one device→host sync per layer**. Everything after it uses the
-     routing on the host, so queuing GPU work never waits.
+  1. `predictor.queue(layer, residual, decoding)` queues the predictor's GPU work (e.g. the
+     next layer's router) and returns its result tensor without reading it. Then the routing
+     and that result are copied to the host **together** (`_to_host`: one `cat`, one `.cpu()`):
+     **the one device→host sync per layer**. Everything after it uses host-side values, so
+     queuing GPU work never waits. (Before #6 the predictor did its own second `.cpu()`.)
   2. `begin_layer`, then `prefetch(keys, urgent=True)` for this layer's experts.
   3. While decoding: score the predictions made earlier for this layer (formula below), then
-     ask the predictor about later layers and `prefetch` its answer.
+     ask the predictor about later layers (`on_layer(..., queued=host copy)`, pure Python) and
+     `prefetch` its answer.
   4. Compute experts **already on the device first**, giving the rest time to arrive (formula
      below).
   5. Sum the results in **ascending expert order**, which keeps outputs bitwise identical to HF.
@@ -479,7 +483,11 @@ MPS/CPU (memory shared with the host) keep 4 GB device and 1 GB host.
 
 All predictors subclass `Predictor` and implement
 `on_layer(layer, routing, residual, decoding)`, which returns `[(layer', expert), …]` in priority order, and optionally
-`on_prefill_end()`. `ModelContext` gives them `moe_layers`, E, k, the routing type, and every
+`on_prefill_end()`. A predictor that needs GPU work also overrides
+`queue(layer, residual, decoding)`: it queues the work before the runtime's routing sync and
+returns the device tensor; the runtime copies it to the host with the routing and passes the
+copy to `on_layer(..., queued=)`. `lookahead`, `combined` and `semantic` do this, so no
+predictor syncs on its own. `ModelContext` gives them `moe_layers`, E, k, the routing type, and every
 layer's router and norm. `next_layers(layer, depth)` returns the following `depth` MoE layers.
 
 | Name | Idea |
@@ -542,6 +550,20 @@ keep experts with p ≥ min_prob,   score = p / ahead
 | `W_r[ℓ2]` | Layer ℓ2's router matrix. |
 | `p` | The predicted routing probabilities for layer ℓ2, one per expert. |
 | `min_prob` | Experts below this probability are not prefetched. |
+
+**Folded routers (#6, the default `min_prob=0`).** Only the ranking matters then, and
+
+```
+W_r · RMSNorm(r) = W_r · (r / rms(r) ⊙ g) = (1 / rms(r)) · (W' · r),    W' = W_r · diag(g)
+```
+
+`1 / rms(r)` is one positive number for every expert and softmax keeps the order, so
+`top-k(W' · r)` picks the same experts. `bind` builds `W'` once per layer
+(`ModelContext.folded_router`; only for norms named `*RMSNorm` with a weight) and stacks the
+next `depth` layers into one `[depth·E, H]` matrix: a guess is 2 launches (matmul, top-k)
+instead of ~9. With `min_prob > 0` the full probabilities are computed as before (still
+queued). `tests/test_predictors.py` checks that both paths predict the same experts on every
+architecture.
 
 ---
 
@@ -982,12 +1004,13 @@ tolerance problem.
 2. Layer ℓ attention runs with resident weights and the KV cache. With `--kv-gpu-gb`, a
    spilled layer's KV was streamed into a staging buffer while layer ℓ−1 computed, and the
    next spilled layer's copy starts now. The pre-hook saves the residual `r[ℓ]`.
-3. `OffloadedMoEBlock.route` produces the top-4 experts. `run_experts` syncs the routing to the
-   host once.
+3. `OffloadedMoEBlock.route` produces the top-4 experts. The predictor queues its guesses for
+   the next layers, and `run_experts` copies the routing and the guesses to the host in one
+   sync.
 4. `begin_layer`, then an urgent `prefetch` of those 4 experts: already in VRAM, nothing to do;
    in RAM, a ~4.6 MB copy on the copy stream; otherwise, a disk read on a worker thread.
-5. The predictor scores layers ℓ+1 and ℓ+2 with their routers on `r[ℓ]` and prefetches the
-   likely experts into free or stale slots only.
+5. The predictor reads its guesses for layers ℓ+1 and ℓ+2 (their routers on `r[ℓ]`, already
+   on the host) and prefetches the likely experts into free or stale slots only.
 6. For each expert, resident ones first: `get` waits for its copy event and dequantizes
    NF4 → bf16 into the scratch buffer, two matmuls run, then `release`.
 7. Weighted outputs are summed in expert order, plus the gated shared expert.
@@ -1127,13 +1150,28 @@ So the GPU mostly waits. **Likely causes (to confirm by profiling):**
 | ~~Profile one decode step (`torch.profiler`)~~ | Done 2026-12-16, see above | small |
 | ~~Fix `default_budgets` (resident weights + RAM-based host tier)~~ | Done 2026-12-16 | small |
 | Fused NF4 dequantize (one read, one bf16 write per expert) | ~25 ms of 56 ms per NF4 token, by the profile | medium |
-| Skip the predictor when the host tier holds every expert | Removes ~25% overhead on NF4 | small |
-| One routing read per layer, shared by cache, predictor and metrics | Fewer CPU/GPU bubbles | medium |
+| ~~Cut predictor overhead (#6): folded routers, guess rides the routing sync~~ | Done 2026-12-21: lookahead overhead 17.6% → 5.4% (Qwen NF4), 10.1% → 2.2% (Granite) | small |
 | Batched / grouped expert matmul per layer | One launch per layer instead of many | medium |
 | CUDA graphs / `torch.compile` for the static parts (attention, norms) | Many kernels per launch; expert choice changes every token, so only parts of a step can be captured | medium–hard |
 | C++ extension for cache/routing bookkeeping | Python out of the per-expert loop; only if profiling says so | hard |
 
 ---
+
+### Predictor overhead (2026-12-21, #6)
+
+Before, `lookahead` cost ~9 launches per layer (norm, matmul, float, softmax, top-k) plus its own
+`.cpu()`: a second CPU/GPU round trip per layer. Now its guess is 2 launches on the folded
+router, queued before the routing sync and copied with it (§8, §9). Same-process A/B, default
+budgets, 2 prompts × 96 tokens × 3 rotations:
+
+| | none | lookahead before | lookahead after | recall (both) |
+|---|---|---|---|---|
+| Qwen1.5-MoE NF4 | 21.93 tok/s | 18.07 (−17.6%) | **20.75 (−5.4%)** | 0.780 |
+| Granite bf16 | 14.10 | 12.67 (−10.1%) | **13.79 (−2.2%)** | 0.857 |
+
+Recall is unchanged: the folded router picks the same experts. What's left is Python per guess
+(`prefetch` bookkeeping, which also protects predicted experts from eviction, so it stays) and
+#8's LRU scan.
 
 ### Fused NF4 decode (2026-12-16, #13)
 
@@ -1182,7 +1220,7 @@ one dequant launch per layer instead of one per expert. Profiles from separate p
   A persistent `StreamingKVCache` per chat session would remove that.
 * **Shared VRAM pool:** shrink expert slots and grow the KV budget dynamically, instead of two
   fixed budgets.
-* **Lower predictor overhead:** fused lookahead routers, asynchronous prediction, and a stale
-  queue instead of the LRU scan in `_dev_alloc`.
+* **Lower predictor overhead:** a stale queue instead of the LRU scan in `_dev_alloc` (#8).
+  (Fused lookahead routers and one sync per layer: done, #6.)
 * **Fused int4 matmul** (e.g. PyTorch's tinygemm kernel) to skip the dequant scratch write.
 * **Speed:** see the roadmap in 14b (fused NF4 dequantize first, then fewer kernel launches).

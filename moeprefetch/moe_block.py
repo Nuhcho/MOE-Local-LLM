@@ -40,6 +40,25 @@ def label(runtime, name: str):
     return torch.profiler.record_function(name) if runtime.profile else _NO_LABEL
 
 
+# Function: _to_host
+# Params:
+#     a (Tensor): e.g. the routing topi [T, k] (int64), on the device.
+#     b (Tensor): e.g. a predictor's queued result, on the same device.
+# Returns:
+#     (Tensor, Tensor) on the CPU: a and b with their own shapes and dtypes.
+# Description:
+#     Copies both with ONE device->host transfer (one sync instead of two): flattens them into
+#     one buffer and splits it on the host. Mixed dtypes go through float32, which holds every
+#     integer below 2^24 exactly (expert ids), so the copy changes no values.
+# Usage:
+#     topi_cpu, queued_cpu = _to_host(topi, queued)
+def _to_host(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    dt = a.dtype if a.dtype == b.dtype else torch.float32
+    both = torch.cat([a.reshape(-1).to(dt), b.reshape(-1).to(dt)]).cpu()
+    n = a.numel()
+    return both[:n].view(a.shape).to(a.dtype), both[n:].view(b.shape).to(b.dtype)
+
+
 class Runtime:
     """Shared state for all offloaded MoE blocks of one model."""
 
@@ -125,10 +144,11 @@ class Runtime:
     #     Tensor [T, H]: y_t = sum_{i in topk(t)} w_{t,i} * f_i(h_t),
     #         f_i(x) = W_down_i @ ( act(W_gate_i @ x) * (W_up_i @ x) )
     # Description:
-    #     1. Copies the routing to the host (the one sync per layer), protects and urgently
-    #        loads this layer's experts.
+    #     1. Lets the predictor queue its GPU work (Predictor.queue), then copies the routing
+    #        and that result to the host together (the one sync per layer), protects and
+    #        urgently loads this layer's experts.
     #     2. While decoding, scores the earlier predictions for this layer (pred_recall) and
-    #        asks the predictor about later layers.
+    #        asks the predictor about later layers (on_layer, with the queued result).
     #     3. Computes experts already on the device first, so the rest have time to arrive.
     #     4. Sums the results in ascending expert order, which keeps them bitwise identical to
     #        the Hugging Face implementation.
@@ -137,10 +157,18 @@ class Runtime:
     def run_experts(self, layer: int, h: torch.Tensor, topi: torch.Tensor, topw: torch.Tensor,
                     act) -> torch.Tensor:
         cache = self.cache
+        residual = self.residuals.get(layer)
+        # The predictor queues its GPU work (e.g. the next layer's router) before the sync, so
+        # its answer comes back in the same copy as the routing: one wait per layer, not two.
+        with label(self, "moe.predictor_queue"):
+            queued = self.predictor.queue(layer, residual, self.decoding)
         # The one device->host sync per layer: everything below indexes with host-side routing,
         # so queuing expert compute never waits for the GPU.
         with label(self, "moe.route_sync"):
-            topi_cpu = topi.cpu()
+            if queued is None:
+                topi_cpu = topi.cpu()
+            else:
+                topi_cpu, queued = _to_host(topi, queued)
         experts = torch.unique(topi_cpu).tolist()
         keys = [(layer, e) for e in experts]
         cache.begin_layer(layer, keys)
@@ -151,7 +179,11 @@ class Runtime:
             m.pred_demand += len(experts)  # |needed|
             m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))  # |predicted ∩ needed|
         with label(self, "moe.predictor"):
-            predicted = self.predictor.on_layer(layer, topi_cpu, self.residuals.get(layer), self.decoding)
+            if queued is None:
+                predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding)
+            else:  # pure Python: the guess is already on the host
+                predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding,
+                                                    queued=queued)
             for l, e in predicted:
                 self.predicted.setdefault(l, set()).add(e)
             cache.prefetch(predicted)

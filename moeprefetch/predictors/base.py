@@ -103,6 +103,27 @@ class ModelContext:
         # p_e = exp(logits_e) / sum_j exp(logits_j)
         return torch.softmax(logits, dim=-1)
 
+    # Function: folded_router
+    # Params:
+    #     layer (int): the MoE layer whose router to fold.
+    # Returns:
+    #     Tensor [E, H] | None: W' = W_router · diag(g), in the router's dtype and device;
+    #     None if the layer's norm isn't a plain RMSNorm (x / rms(x) * g).
+    # Description:
+    #     For ranking experts the norm reduces to its weight g:
+    #         W_router @ RMSNorm(r) = (1 / rms(r)) · (W' @ r)
+    #     1 / rms(r) is one positive number for every expert, and softmax keeps the order,
+    #     so top-k(W' @ r) picks the same experts as top-k(router_scores(layer, r)), up to
+    #     rounding of near-ties. W'[e, j] = W[e, j] · g[j], computed in float32.
+    # Usage:
+    #     W = ctx.folded_router(nxt)   # once, at bind;  then  (W @ r).topk(k)
+    def folded_router(self, layer: int) -> torch.Tensor | None:
+        norm, W = self.norms[layer], self.routers[layer]
+        g = getattr(norm, "weight", None)
+        if not type(norm).__name__.endswith("RMSNorm") or g is None or g.shape != W.shape[1:]:
+            return None
+        return (W.float() * g.float()).to(W.dtype)  # g broadcasts over the rows
+
 
 class Predictor:
     """Base class: subclass it, override the hooks you need, register it in predictors/__init__.py."""
@@ -147,6 +168,23 @@ class Predictor:
     def reset_session(self) -> None:
         pass
 
+    # Function: queue
+    # Params:
+    #     layer (int): the MoE layer that is running now.
+    #     residual (Tensor [tokens, H] | None): residual stream entering this layer's MoE block.
+    #     decoding (bool): False during prefill, True while generating tokens.
+    # Returns:
+    #     Tensor | None: GPU work whose result on_layer needs, or None for no GPU work.
+    # Description:
+    #     Called before the runtime's one device->host sync per layer. Queue device work here
+    #     and return its result tensor WITHOUT reading it on the host: the runtime copies it
+    #     together with the layer's routing in one copy, and passes the host copy (same shape
+    #     and dtype) to on_layer as `queued`. That saves a second sync per layer.
+    # Usage:
+    #     Called by Runtime.run_experts(); override it in a subclass.
+    def queue(self, layer: int, residual: torch.Tensor | None, decoding: bool) -> torch.Tensor | None:
+        return None
+
     # Function: on_layer
     # Params:
     #     layer (int): the MoE layer that is running now.
@@ -154,6 +192,9 @@ class Predictor:
     #     residual (Tensor [tokens, H] | None): residual stream entering this layer's MoE
     #         block (before the norm); None if the hook didn't capture it.
     #     decoding (bool): False during prefill, True while generating tokens.
+    #     queued (Tensor, CPU, keyword): the host copy of what queue() returned. Passed only
+    #         when queue() returned a tensor, so subclasses that don't override queue() can
+    #         leave it out of their signature.
     # Returns:
     #     list[(layer, expert)]: experts to prefetch, highest priority first.
     # Description:

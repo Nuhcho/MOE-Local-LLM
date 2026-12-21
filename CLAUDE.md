@@ -7,13 +7,14 @@ The README explains how it works and how to use it. Read it first.
 
 ## Where we left off
 - **Done:** the full code template (converter, disk store, two-tier cache, replacement MoE block, 5 predictors, CLI, benchmark).
-- **Tests pass:** `pytest` (256 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
+- **Tests pass:** `pytest` (265 tests with a GPU; CUDA tests skip without one) uses tiny random models and needs no downloads. The offloaded outputs exactly match HF reference outputs in fp32 for OLMoE, Qwen2-MoE, Mixtral and GraniteMoE, with every predictor.
 - **Real model checked on the Mac (MPS):** `ibm-granite/granite-3.1-1b-a400m-instruct` matched the reference's top-5 logits and generated correct text.
 - **CUDA verified** (Windows 11, RTX 4070 SUPER 12 GB, 64 GB RAM, torch 2.11+cu128): all tests pass, including CUDA equivalence for every architecture/predictor and a copy-stream/event stress test (`test_cuda_copy_stream_under_churn`). Granite bf16 on CUDA is as close to the fp32 reference as HF's own bf16 model (KL 0.099 vs 0.094). ROCm still untested.
 - **Open work is tracked on the GitHub project board** (MOE-Kanban, issues in Nuhcho/MOE-Local-LLM) with P0/P1/P2 priorities. Quantization work is deprioritized (P2): most models already ship quantized.
 - **Done 2026-12-16:** issue #2 (`default_budgets` now subtracts resident weights + a 2 GiB reserve, and sizes the RAM tier from free RAM) and issue #3 (`main.py profile`, see below). Merged to main (a8723e0); both issues closed. #13 (fused NF4 dequant) moved to P0 / Ready.
 - **Semantic predictor (2026-12-16):** `semantic` adapts the profile memory `d` and weight `λ` to each user's measured topic drift (routing JS divergence between messages + text style features). New hooks: `PromptInfo` via `Runtime.begin_request(prompt)` / `Engine.generate_ids(user_text=)`, and `reset_session()`. Benchmark: `main.py convo` on 7 scripted multi-turn users. First result (Qwen bf16, half the experts in RAM): none 5.52, combined 8.19, semantic 8.54 tok/s, but recall 0.679 vs 0.693, so no clear win yet; the drift estimate barely separates focused from switching users (details: ARCHITECTURE.md §12.8). Math: ARCHITECTURE.md §9 and the vault note "Predictor Math".
 - **Default predictor is now plain lookahead (2026-12-16):** `DEFAULT_PREDICTOR = "lookahead:depth=1,min_prob=0,extra=0"` (`predictors/__init__.py`), used by generate/chat/compare/suite/profile. On 14 scripted users its recall without layer 0 was 0.794 vs combined 0.720 (Qwen NF4) and 0.889 vs 0.837 (Granite): the routing profile lowers recall for every kind of user, even with perfect topic-switch knowledge (oracle test). **The semantic work continues on branch `semantic-drift`** (not merged): exact user-message token span, a drift detector from content-word similarity in Qwen's layer-18 hidden states (AUC 0.93 tune / 0.99 held-out), idle-time work on a background thread; its recall 0.772 still trails plain lookahead.
+- **#6 done (2026-12-21): predictor overhead cut.** Predictors queue GPU work in `Predictor.queue()` before the routing sync; `run_experts` copies routing + guess to the host in one `.cpu()` (`moe_block._to_host`) and passes it to `on_layer(..., queued=)`. Lookahead with `min_prob=0` ranks with folded routers `W' = W·diag(g)` (`ModelContext.folded_router`): 2 launches per guess instead of ~9, same experts. Same-process A/B (`none` / before / after): Qwen NF4 21.93 / 18.07 / 20.75 tok/s (overhead 17.6% → 5.4%), Granite 14.10 / 12.67 / 13.79 (10.1% → 2.2%); recall unchanged (0.780, 0.857). Details: ARCHITECTURE.md §14b.
 - **Prefetch fixes 1–4 below are done** (2026-11): stale-only eviction for prefetches, lower-volume predictor defaults, one sync per layer in `run_experts`, one sync per layer in the lookahead predictors, `--host-gb` in bench.
 
 ## Current results (CUDA, Granite, 199 of 768 experts on GPU, page cache bypassed, store on a SATA SSD)
@@ -59,9 +60,9 @@ one dequant launch per layer instead of one per expert. Profiles from separate p
 With default budgets and only half of bf16's experts in RAM (rest on NVMe), prefetching was **19% faster** on Qwen (9.9 vs 8.3 tok/s): the first clean win, and the regime issue #5 asked about.
 
 ## The open problem: prefetching barely pays off
-Why: Granite's compute per token is tiny, so there is almost nothing to hide I/O behind. Disk-bound runs are bandwidth-bound (only fewer reads help), and when everything is in RAM a miss is a ~0.2 ms PCIe copy, so predictor overhead (router scoring + a sync + Python bookkeeping per layer) costs ~18%. Next ideas, roughly in priority order:
+Why: Granite's compute per token is tiny, so there is almost nothing to hide I/O behind. Disk-bound runs are bandwidth-bound (only fewer reads help), and when everything is in RAM a miss is a ~0.2 ms PCIe copy, so predictor overhead (router scoring + Python bookkeeping per layer) cost ~18% before #6 and ~5% after. Next ideas, roughly in priority order:
 1. **Test on a bigger model** (OLMoE, Qwen1.5-MoE) where expert compute is larger, and on the NVMe (D:) instead of the SATA SSD. Prefetching should matter more there.
-2. **Cut predictor overhead:** fuse the lookahead routers (fold each RMSNorm weight into its router matrix, one matmul for all depths), or run prediction asynchronously and consume it one layer later; skip prediction when the RAM tier holds everything.
+2. ~~**Cut predictor overhead**~~ (#6, done 2026-12-21: folded routers + the guess rides the routing sync).
 3. **Stage depth ≥ 2 predictions into the host tier only** (disk→RAM, no device slot), and promote them when they become depth 1.
 4. `ExpertCache._dev_alloc` scans the whole LRU when nothing is stale (`_stale` is the hottest Python function); keep a stale queue instead.
 5. **Later:** offline trace record/replay to tune policies quickly, a learned predictor, and quantized experts (needed for Mixtral-size models).
@@ -92,12 +93,12 @@ Good models to test with: Granite 1B-A400M (~2.7 GB, fast iteration), `allenai/O
 - `moeprefetch/convert.py` → `store.py`: `experts.bin` holds fixed-size, 4 KiB-aligned records laid out as `[gate_up (2I×H) | down (H×I)]`. `resident.safetensors` holds all non-expert weights.
 - `moeprefetch/cache.py`: `ExpertCache`. **All bookkeeping happens on the main thread.** Worker threads only read from disk into host slots reserved in advance. Events guard slot reuse.
 - `moeprefetch/moe_block.py`: `OffloadedMoEBlock` (routing) and `Runtime.run_experts`. Order of work for each layer:
-  1. copy routing to the host (the one sync), `begin_layer`, urgent-prefetch the current layer's experts
+  1. `predictor.queue()`, then copy routing + the queued guess to the host (the one sync), `begin_layer`, urgent-prefetch the current layer's experts
   2. ask the predictor
   3. compute the experts already on the device first
   4. add up the results in expert order, which keeps them bitwise identical to HF
 - `moeprefetch/model.py`: builds the HF model on the meta device and swaps in the offloaded blocks. RoPE buffers are rebuilt after loading. A forward pre-hook on `post_attention_layernorm` captures the residual stream for lookahead.
-- `moeprefetch/predictors/`: subclass `Predictor`, implement `on_layer` / `on_prefill_end` (optionally `begin_request(prompt: PromptInfo)` / `reset_session()`), and register it in `predictors/__init__.py`. `semantic.py` + `style.py`: the style-aware predictor.
+- `moeprefetch/predictors/`: subclass `Predictor`, implement `on_layer` / `on_prefill_end` (optionally `begin_request(prompt: PromptInfo)` / `reset_session()`), and register it in `predictors/__init__.py`. Need GPU work? Queue it in `queue()` and read the host copy from `on_layer(..., queued=)`; never `.cpu()` inside `on_layer` (that's a second sync per layer). `semantic.py` + `style.py`: the style-aware predictor.
 - `moeprefetch/metrics.py`: `hit_rate`, `pred_recall` (predictor accuracy, independent of budget), `prefetch_precision`, `late_prefetch`, `stall_s`, `gb_read`, `decode_tok_s`.
 
 - `moeprefetch/quant.py`: NF4. Record = `[codes numel/2 bytes | float32 absmax numel/G]`, element order unchanged (gate | up | down), groups never cross parts. `StoreLayout.quant/group_size/slot_dtype/slot_numel`; the device tier holds packed uint8 records and `ExpertCache.get()` dequantizes into one scratch buffer on the compute stream.

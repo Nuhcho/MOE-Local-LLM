@@ -54,8 +54,8 @@ def decode_steps(store, predictor, device, steps=12, **kw):
     runtime.decode_predictions = 0
     on_layer = pred.on_layer
 
-    def counting(layer, routing, residual, decoding):
-        keys = on_layer(layer, routing, residual, decoding)
+    def counting(layer, routing, residual, decoding, **kw):
+        keys = on_layer(layer, routing, residual, decoding, **kw)
         if decoding:
             runtime.decode_predictions += len(keys)
         return keys

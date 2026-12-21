@@ -161,12 +161,29 @@ class SemanticPredictor(Predictor):
         self.active = True
         self._start_request(prompt)
 
+    # Function: queue
+    # Params:
+    #     layer (int): current MoE layer.  residual (Tensor [tokens, H] | None).  decoding (bool).
+    # Returns:
+    #     Tensor [depth, E] float32 | None: lookahead probabilities of the next `depth` layers,
+    #     still on the device; the runtime brings them to the host with the routing (one sync).
+    # Description:
+    #     g_n = softmax(W_router(n) @ RMSNorm_n(r)) for each upcoming layer n, r = last token.
+    # Usage:
+    #     Called by Runtime.run_experts() before the routing sync.
+    def queue(self, layer, residual, decoding):
+        nxts = self.ctx.next_layers(layer, self.depth)
+        if not decoding or residual is None or not nxts:
+            return None
+        return torch.stack([self.ctx.router_scores(l, residual[-1]) for l in nxts])
+
     # Function: on_layer
     # Params:
     #     layer (int): current MoE layer.
     #     routing (Tensor [tokens, top_k], CPU): experts chosen at this layer.
     #     residual (Tensor [tokens, H] | None): residual entering this layer's MoE block.
     #     decoding (bool): False during prefill.
+    #     queued (Tensor [depth, E] | None): host copy of queue()'s result (None: compute it here).
     # Returns:
     #     list[(layer, expert)]: predictions for the next `depth` MoE layers (decode only).
     # Description:
@@ -180,7 +197,7 @@ class SemanticPredictor(Predictor):
     #         P ← d P/ΣP + (1 - d) c/Σc;   s_e = p̂_e + λ P_e/ΣP;   prefetch the top k of s
     # Usage:
     #     Called by Runtime.run_experts().
-    def on_layer(self, layer, routing, residual, decoding):
+    def on_layer(self, layer, routing, residual, decoding, queued=None):
         E = self.ctx.num_experts
         if not decoding:
             self._prefill_layer(layer, routing.long().view(routing.shape[0], -1), E)
@@ -193,7 +210,7 @@ class SemanticPredictor(Predictor):
         nxts = self.ctx.next_layers(layer, self.depth)
         if not nxts:
             return []
-        gates = torch.stack([self.ctx.router_scores(l, residual[-1]) for l in nxts]).cpu()  # one sync
+        gates = queued if queued is not None else self.queue(layer, residual, decoding).cpu()
         keys = []
         for i, nxt in enumerate(nxts):
             score = gates[i] + self.lam * _norm(self.P[nxt])  # s = p̂ + λ P/ΣP

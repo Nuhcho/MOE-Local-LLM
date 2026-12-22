@@ -329,9 +329,8 @@ class Runtime:
     # Description:
     #     GPU work only, no host reads: DecodeStep records it into a CUDA graph.
     def syncfree_experts(self, dec, layer, h, topi, topw):
-        eids, perm = topi.reshape(-1).sort()  # ascending ids: the synchronous path's sum order
-        st = self._stager
-        return dec.run(h, layer, eids, topw.reshape(-1)[perm], st.set_for(layer) if st else None)
+        st = self._stager  # the decoder sums in ascending id order: the synchronous path's order
+        return dec.run(h, layer, topi.reshape(-1), topw.reshape(-1), st.set_for(layer) if st else None)
 
     # Function: get_stager
     # Params:
@@ -403,6 +402,14 @@ class Runtime:
     #     bookkeeping (_process_routing) of every earlier copy that has landed; past
     #     MAX_PENDING waiting copies it blocks on the oldest.
     def syncfree_finish(self, layer, topi, queued, residual):
+        if queued is None and self.cache.all_on_device():
+            # Every expert is in VRAM and stays there (nothing is evicted, nothing prefetched),
+            # so the host doesn't need the routing: count the hits (top-k ids are distinct) and
+            # skip the copy and the bookkeeping (Qwen NF4: 8.34 -> 7.69 ms per token).
+            self.cache.metrics.device_hits += topi.numel()
+            while self._pending and self._pending[0][1].query():  # copies from before every
+                self._process_routing(self._pending.popleft())    # expert was resident
+            return
         with label(self, "moe.readback"):
             parts = [topi.reshape(-1)]
             qinfo = None

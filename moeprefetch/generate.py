@@ -19,9 +19,11 @@ class Engine:
     # Function: __init__
     # Params:
     #     store_dir (str | Path): a store made by `convert` (must include tokenizer files).
-    #     kv_gpu_gb (float | None): VRAM budget for the KV cache in GiB. None = HF's plain
-    #         DynamicCache, all on the device (default). A number = StreamingKVCache: layers
-    #         beyond the budget live in pinned RAM and are streamed back one layer ahead.
+    #     kv_gpu_gb (float | None): VRAM budget for the KV cache in GiB. None = all on the
+    #         device (default): on CUDA a StreamingKVCache without a limit (preallocated, grows
+    #         kv_chunk tokens at a time; HF's DynamicCache copies the whole cache every token),
+    #         elsewhere HF's DynamicCache. A number = StreamingKVCache: layers beyond the budget
+    #         live in pinned RAM and are streamed back one layer ahead.
     #     kv_chunk (int): StreamingKVCache capacity step in tokens.
     #     **kwargs: passed to load_offloaded_model (device, predictor, gpu_expert_gb,
     #         host_expert_gb, device_slots, host_slots, workers, bypass_page_cache).
@@ -66,15 +68,16 @@ class Engine:
     # Params:
     #     none
     # Returns:
-    #     Cache: an empty KV cache for one request (DynamicCache, or StreamingKVCache when
-    #         kv_gpu_gb is set). The previous request's cache is freed first.
+    #     Cache: an empty KV cache for one request (StreamingKVCache, or DynamicCache off CUDA
+    #         without kv_gpu_gb). The previous request's cache is freed first. Both give the
+    #         same logits bitwise (tests/test_kv.py).
     # Description:
     #     One place that decides how the KV cache is stored.
     # Usage:
     #     kv = engine.new_kv(); engine.model(input_ids=ids, past_key_values=kv, use_cache=True)
     def new_kv(self):
         self.close_kv()
-        if self.kv_gpu_gb is None:
+        if self.kv_gpu_gb is None and self.device.type != "cuda":
             self.kv = DynamicCache(config=self.config)
         else:
             self.kv = StreamingKVCache(self.config.num_hidden_layers, self.device, self.kv_gpu_gb,

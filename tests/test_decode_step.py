@@ -79,6 +79,28 @@ def test_graph_step_matches_forward(tiny, predictor):
 
 @CUDA
 @torch.inference_mode()
+def test_graph_step_matches_forward_bf16(tiny, tmp_path):
+    """bf16 takes the fused paths (fused_ops.rope_qk); they must stay bitwise equal too."""
+    from moeprefetch import fused_ops
+    from moeprefetch.convert import convert
+
+    model_type, _, _ = tiny
+    store = tmp_path / "bf16"
+    convert(str(tmp_path / "hf"), store, dtype="bfloat16", log=lambda *_: None)
+    calls = []
+    real = fused_ops.rope_qk
+    fused_ops.rope_qk = lambda *a: calls.append(1) or real(*a)
+    try:
+        expected = _decode(store, "cuda", "none", use_step=False, steps=8)
+        got = _decode(store, "cuda", "none", use_step=True, graphs=True, steps=8)
+    finally:
+        fused_ops.rope_qk = real
+    assert torch.equal(got, expected)
+    assert calls or not fused_ops.ROPE  # the fused RoPE really ran (at graph capture)
+
+
+@CUDA
+@torch.inference_mode()
 def test_graph_step_with_streamed_kv(tiny):
     """KV in pinned RAM, buffers growing every 4 tokens: attention stays eager, so graphs still match."""
     _, _, store = tiny

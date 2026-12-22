@@ -33,6 +33,7 @@ import sys
 import torch
 from transformers.masking_utils import create_causal_mask
 
+from . import fused_ops
 from .moe_block import label
 
 SUPPORTED = {"olmoe", "qwen2_moe", "mixtral", "granitemoe"}
@@ -244,7 +245,10 @@ class DecodeStep:
             v.clamp_(min=-clip, max=clip)
         q, k, v = (t.view(*shape).transpose(1, 2) for t in (q, k, v))
         cos, sin = self.cos_sin
-        q, k = self.rope(q, k, cos, sin)
+        if fused_ops.rope_supported(q, k, cos, sin):  # one launch instead of ~10, bitwise equal
+            q, k = fused_ops.rope_qk(q, k, cos, sin)
+        else:
+            q, k = self.rope(q, k, cos, sin)
         return q, k, v
 
     # Function: _post

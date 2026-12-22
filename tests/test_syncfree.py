@@ -58,6 +58,42 @@ def test_table_decoder_reads_vram_and_pinned_ram(dtype, H, I):
     torch.testing.assert_close(got.float(), want.float(), rtol=tol[0], atol=tol[1] * want.abs().max().item())
 
 
+
+@pytest.mark.parametrize("H,I", [(2048, 1408), (256, 128)])
+def test_grouped_row_dot_matches_fallback_and_is_deterministic(H, I):
+    # _row_dot_g (one scale per group, 2D accumulator) only changes the fp32 summation order of
+    # _row_dot: same result up to rounding, and identical from run to run
+    g = torch.Generator().manual_seed(I)
+    layout, E = _Layout(H, I), 8
+    dev = _records(layout, E, g).cuda()
+    table = torch.tensor([[dev[e].data_ptr() for e in range(E)]], dtype=torch.int64).cuda()
+    x = torch.randn(1, H, generator=g).to(torch.bfloat16).cuda()
+    eids, w = torch.tensor([1, 2, 5, 6]).cuda(), torch.rand(4, generator=g).cuda()
+    dec = nf4_kernel.TableDecoder(layout, table, NF4.cuda())
+    assert dec.grouped
+    fast = dec.run(x, 0, eids, w)
+    assert torch.equal(fast, dec.run(x, 0, eids, w))
+    dec.grouped = False
+    slow = dec.run(x, 0, eids, w)
+    torch.testing.assert_close(fast.float(), slow.float(), rtol=2e-2, atol=1e-2 * slow.abs().max().item())
+    assert not nf4_kernel.grouped(_Layout(96, 40))  # 96 % 64 != 0: rows straddle groups
+
+
+def test_table_decoder_sums_in_id_order_whatever_the_input_order():
+    # syncfree_experts passes the router's top-k unsorted; _sum_parts adds in ascending id order
+    g = torch.Generator().manual_seed(5)
+    layout, E = _Layout(256, 128), 10
+    dev = _records(layout, E, g).cuda()
+    table = torch.tensor([[dev[e].data_ptr() for e in range(E)]], dtype=torch.int64).cuda()
+    x = torch.randn(1, 256, generator=g).to(torch.bfloat16).cuda()
+    ids, w = torch.tensor([9, 2, 7, 0, 4, 3]), torch.rand(6, generator=g)
+    dec = nf4_kernel.TableDecoder(layout, table, NF4.cuda())
+    order = ids.argsort()
+    want = dec.run(x, 0, ids[order].cuda(), w[order].cuda())
+    assert torch.equal(dec.run(x, 0, ids.cuda(), w.cuda()), want)
+    perm = torch.randperm(6, generator=g)
+    assert torch.equal(dec.run(x, 0, ids[perm].cuda(), w[perm].cuda()), want)
+
 def _store(arch, tmp_path):
     make_tiny(arch, tmp_path)
     convert(str(tmp_path / "hf"), tmp_path / "nf4", dtype="bfloat16", quant="nf4", **SILENT)

@@ -15,7 +15,8 @@ That is the same two roundings as the torch path, so the result is bitwise equal
 Decode (one token) also multiplies straight from the packed weights, the llama.cpp way
 (LayerDecoder): each weight is unpacked in registers as it's used, so no unpacked copy is ever
 written (4.9 MB read per Qwen expert instead of 4.9 + 17 + 17 MB), and all of a layer's
-experts go in two launches instead of ~5 per expert:
+experts go in three launches instead of ~5 per expert (gate_up for all experts, down for all
+experts in parallel, then the ordered sum over experts):
 
     y[n] = Σ_k x[k] · bf16( NF4[code(n,k)] · absmax[(n·K + k) // G] )      fp32 sum
 
@@ -82,8 +83,47 @@ if triton is not None:
         return acc
 
     @triton.jit
+    def _row_dot_g(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, K,
+                   OUT_TY: tl.constexpr, GROUP: tl.constexpr, BLOCK_P: tl.constexpr):
+        # _row_dot for rows that start on a group boundary (K % GROUP == 0): each group's scale is
+        # loaded once (not once per byte) and broadcast to its GROUP/2 pairs through a reshape.
+        # Same per-weight rounding and per-step partial sums as _row_dot; only the reduction tree
+        # inside a step may differ.
+        half = K // 2
+        GP: tl.constexpr = GROUP // 2  # pairs per group
+        NG: tl.constexpr = BLOCK_P // GP  # groups per step
+        BN: tl.constexpr = rows64.shape[0]
+        acc = tl.zeros((BN,), dtype=tl.float32)
+        for j0 in range(0, half, BLOCK_P):
+            j = j0 + tl.arange(0, BLOCK_P)
+            jmask = j < half
+            m = rmask[:, None] & jmask[None, :]
+            byte = tl.load(buf_ptr + code_base + rows64[:, None] * half + j[None, :], mask=m, other=0).to(tl.int32)
+            gi = (j0 // GP) + tl.arange(0, NG)
+            gm = rmask[:, None] & (gi < half // GP)[None, :]
+            s = tl.load(scale_ptr + scale_base + rows64[:, None] * (K // GROUP) + gi[None, :], mask=gm, other=0.0)
+            s3 = tl.broadcast_to(tl.reshape(s, (BN, NG, 1)), (BN, NG, GP))
+            b3 = tl.reshape(byte, (BN, NG, GP))
+            w0 = (tl.load(levels_ptr + (b3 & 0xF)) * s3).to(OUT_TY).to(tl.float32)
+            w1 = (tl.load(levels_ptr + (b3 >> 4)) * s3).to(OUT_TY).to(tl.float32)
+            x0 = tl.reshape(tl.load(x_ptr + 2 * j, mask=jmask, other=0.0).to(tl.float32), (1, NG, GP))
+            x1 = tl.reshape(tl.load(x_ptr + 2 * j + 1, mask=jmask, other=0.0).to(tl.float32), (1, NG, GP))
+            acc += tl.sum(tl.reshape(w0 * x0 + w1 * x1, (BN, BLOCK_P)), axis=1)
+        return acc
+
+    @triton.jit
+    def _dot(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, K,
+             OUT_TY: tl.constexpr, GROUP: tl.constexpr, BLOCK_P: tl.constexpr, GROUPED: tl.constexpr):
+        if GROUPED:
+            return _row_dot_g(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, K,
+                              OUT_TY, GROUP, BLOCK_P)
+        else:
+            return _row_dot(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, K,
+                            OUT_TY, GROUP, BLOCK_P)
+
+    @triton.jit
     def _moe_gate_up(x_ptr, buf_ptr, scale_ptr, levels_ptr, idx_ptr, a_ptr, H, I, STRIDE, SCALE0,
-                     GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr):
+                     GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr, GROUPED: tl.constexpr):
         # program (row block, expert e): a[e, r] = silu(gate_r · x) * (up_r · x) for rows r of I
         e = tl.program_id(1)
         slot = tl.load(idx_ptr + e)
@@ -93,37 +133,59 @@ if triton is not None:
         ty = a_ptr.dtype.element_ty
         code_base = slot * STRIDE
         scale_base = (slot * STRIDE) // 4 + SCALE0
-        g = _row_dot(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, H,
-                     ty, GROUP, BLOCK_P)
-        u = _row_dot(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64 + I, rmask, x_ptr, H,
-                     ty, GROUP, BLOCK_P)
+        g = _dot(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, H,
+                 ty, GROUP, BLOCK_P, GROUPED)
+        u = _dot(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64 + I, rmask, x_ptr, H,
+                 ty, GROUP, BLOCK_P, GROUPED)
         g = g.to(ty).to(tl.float32)  # F.linear's output rounding
         u = u.to(ty).to(tl.float32)
         act = (g / (1.0 + tl.exp(-g))).to(ty).to(tl.float32)  # SiLU in fp32, rounded like torch
         tl.store(a_ptr + e * I + rows64, (act * u).to(ty), mask=rmask)
 
     @triton.jit
-    def _moe_down_sum(a_ptr, buf_ptr, scale_ptr, levels_ptr, idx_ptr, w_ptr, out_ptr, NE, H, I, STRIDE,
-                      CODE0, SCALE0, ACCUMULATE: tl.constexpr,
-                      GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr):
-        # program (row block): out[r] = Σ_e in order  w_e · (down_e[r] · a[e]), rounded after
-        # every step like the unpacked path's out += y
+    def _moe_down_part(a_ptr, buf_ptr, scale_ptr, levels_ptr, idx_ptr, w_ptr, part_ptr, NE, H, I, STRIDE,
+                       CODE0, SCALE0, GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr,
+                       GROUPED: tl.constexpr):
+        # program (row block, expert e): part[e, r] = w_e · (down_e[r] · a[e]), rounded like the
+        # unpacked path (matmul output, then the weighted product). Experts run in parallel; the
+        # sum over experts happens in order in _sum_parts.
+        e = tl.program_id(1)
         rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
         rmask = rows < H
         rows64 = rows.to(tl.int64)
+        ty = part_ptr.dtype.element_ty
+        slot = tl.load(idx_ptr + e)
+        w = tl.load(w_ptr + tl.load(idx_ptr + NE + e)).to(tl.float32)
+        y = _dot(buf_ptr, scale_ptr, levels_ptr, slot * STRIDE + CODE0, (slot * STRIDE) // 4 + SCALE0,
+                 rows64, rmask, a_ptr + e * I, I, ty, GROUP, BLOCK_P, GROUPED)
+        tl.store(part_ptr + e * H + rows64, (y.to(ty).to(tl.float32) * w).to(ty), mask=rmask)
+
+    @triton.jit
+    def _sum_parts(part_ptr, out_ptr, eid_ptr, NE, H, ACCUMULATE: tl.constexpr, SORT: tl.constexpr,
+                   MAXE: tl.constexpr, BLOCK: tl.constexpr):
+        # out[r] (+)= Σ_e part[e, r], rounded after every add like the unpacked path's out += y.
+        # The parts are added in the order given, or with SORT in ascending order of their
+        # (distinct) expert ids eid[e], so callers needn't sort the router's top-k first.
+        # ACCUMULATE: add onto out (a second batch of the same layer).
+        rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = rows < H
         ty = out_ptr.dtype.element_ty
         if ACCUMULATE:
-            out = tl.load(out_ptr + rows64, mask=rmask, other=0.0).to(tl.float32)
+            out = tl.load(out_ptr + rows, mask=m, other=0.0).to(tl.float32)
         else:
-            out = tl.zeros([BLOCK_N], dtype=tl.float32)
-        for e in range(NE):
-            slot = tl.load(idx_ptr + e)
-            w = tl.load(w_ptr + tl.load(idx_ptr + NE + e)).to(tl.float32)
-            y = _row_dot(buf_ptr, scale_ptr, levels_ptr, slot * STRIDE + CODE0, (slot * STRIDE) // 4 + SCALE0,
-                         rows64, rmask, a_ptr + e * I, I, ty, GROUP, BLOCK_P)
-            y = (y.to(ty).to(tl.float32) * w).to(ty).to(tl.float32)
-            out = (out + y).to(ty).to(tl.float32)
-        tl.store(out_ptr + rows64, out.to(ty), mask=rmask)
+            out = tl.zeros([BLOCK], dtype=tl.float32)
+        j = tl.arange(0, MAXE)
+        jm = j < NE
+        if SORT:
+            ids = tl.load(eid_ptr + j, mask=jm, other=0)
+            rank = tl.sum(((ids[None, :] < ids[:, None]) & jm[None, :]).to(tl.int32), axis=1)
+        for r in range(NE):
+            if SORT:
+                e = tl.sum(tl.where((rank == r) & jm, j, 0))  # the part with the r-th smallest id
+            else:
+                e = r
+            out = (out + tl.load(part_ptr + e * H + rows, mask=m, other=0.0).to(tl.float32)).to(ty).to(tl.float32)
+        tl.store(out_ptr + rows, out.to(ty), mask=m)
 
 
     # ---- table-driven variants (sync-free decode) ---------------------------------------------
@@ -164,7 +226,7 @@ if triton is not None:
     @triton.jit
     def _moe_gate_up_t(x_ptr, tab_ptr, eid_ptr, levels_ptr, a_ptr, H, I, ROW0, SCALE0,
                        sid_ptr, SBASE, SSTRIDE, NS: tl.constexpr,
-                       GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr):
+                       GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr, GROUPED: tl.constexpr):
         e = tl.program_id(1)
         addr = _expert_addr(tab_ptr, ROW0 + tl.load(eid_ptr + e), sid_ptr, SBASE, SSTRIDE, NS)
         codes = addr.to(tl.pointer_type(tl.uint8))
@@ -173,42 +235,83 @@ if triton is not None:
         rmask = rows < I
         rows64 = rows.to(tl.int64)
         ty = a_ptr.dtype.element_ty
-        g = _row_dot(codes, scales, levels_ptr, 0, SCALE0, rows64, rmask, x_ptr, H, ty, GROUP, BLOCK_P)
-        u = _row_dot(codes, scales, levels_ptr, 0, SCALE0, rows64 + I, rmask, x_ptr, H, ty, GROUP, BLOCK_P)
+        g = _dot(codes, scales, levels_ptr, 0, SCALE0, rows64, rmask, x_ptr, H, ty, GROUP, BLOCK_P, GROUPED)
+        u = _dot(codes, scales, levels_ptr, 0, SCALE0, rows64 + I, rmask, x_ptr, H, ty, GROUP, BLOCK_P, GROUPED)
         g = g.to(ty).to(tl.float32)
         u = u.to(ty).to(tl.float32)
         act = (g / (1.0 + tl.exp(-g))).to(ty).to(tl.float32)
         tl.store(a_ptr + e * I + rows64, (act * u).to(ty), mask=rmask)
 
     @triton.jit
-    def _moe_down_sum_t(a_ptr, tab_ptr, eid_ptr, w_ptr, levels_ptr, out_ptr, NE, H, I, ROW0,
-                        CODE0, SCALE0, sid_ptr, SBASE, SSTRIDE, NS: tl.constexpr,
-                        GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr):
+    def _moe_down_part_t(a_ptr, tab_ptr, eid_ptr, w_ptr, levels_ptr, part_ptr, H, I, ROW0,
+                         CODE0, SCALE0, sid_ptr, SBASE, SSTRIDE, NS: tl.constexpr,
+                         GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr,
+                         GROUPED: tl.constexpr):
+        # program (row block, expert e): part[e, r] = w_e · (down_e[r] · a[e]) (see _moe_down_part)
+        e = tl.program_id(1)
         rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
         rmask = rows < H
         rows64 = rows.to(tl.int64)
-        ty = out_ptr.dtype.element_ty
-        out = tl.zeros([BLOCK_N], dtype=tl.float32)
-        for e in range(NE):  # experts in the order given (ascending ids: the unpacked path's order)
-            addr = _expert_addr(tab_ptr, ROW0 + tl.load(eid_ptr + e), sid_ptr, SBASE, SSTRIDE, NS)
-            w = tl.load(w_ptr + e).to(tl.float32)
-            y = _row_dot(addr.to(tl.pointer_type(tl.uint8)), addr.to(tl.pointer_type(tl.float32)),
-                         levels_ptr, CODE0, SCALE0, rows64, rmask, a_ptr + e * I, I, ty, GROUP, BLOCK_P)
-            y = (y.to(ty).to(tl.float32) * w).to(ty).to(tl.float32)
-            out = (out + y).to(ty).to(tl.float32)
-        tl.store(out_ptr + rows64, out.to(ty), mask=rmask)
+        ty = part_ptr.dtype.element_ty
+        addr = _expert_addr(tab_ptr, ROW0 + tl.load(eid_ptr + e), sid_ptr, SBASE, SSTRIDE, NS)
+        w = tl.load(w_ptr + e).to(tl.float32)
+        y = _dot(addr.to(tl.pointer_type(tl.uint8)), addr.to(tl.pointer_type(tl.float32)),
+                 levels_ptr, CODE0, SCALE0, rows64, rmask, a_ptr + e * I, I, ty, GROUP, BLOCK_P, GROUPED)
+        tl.store(part_ptr + e * H + rows64, (y.to(ty).to(tl.float32) * w).to(ty), mask=rmask)
 
 
 MAX_EXPERTS = 64  # routed experts per layer and token that one launch handles
-BLOCK_N = 16
-BLOCK_P = 128  # pairs per step = 256 weights of a row
+# Tiles (BLOCK_N rows, BLOCK_P byte pairs per step, num_warps, num_stages), tuned on Qwen1.5-MoE
+# (H 2048, I 1408) on an RTX 4070 SUPER inside CUDA graphs: gate_up 80 -> 38 us, down 57 -> 22 us
+# per layer (4 experts), ~345 / ~300 GB/s. BLOCK_P stays 128 (256 weights per partial sum): the
+# fp32 summation order then stays close to the exact path's (relative error 3.7e-5 vs 1.1e-4
+# with 256 pairs, which would be ~5 us per layer faster).
+GATE_UP_TILE = (8, 128, 1, 3)
+DOWN_TILE = (8, 128, 1, 3)
+SUM_BLOCK = 1024
+
+
+# Function: grouped
+# Params:
+#     layout (StoreLayout): an NF4 store's sizes.
+# Returns:
+#     bool: True if every weight row starts on a group boundary (H and I multiples of G), so
+#         the kernels can use _row_dot_g; otherwise they fall back to _row_dot.
+# Usage:
+#     g = grouped(layout)
+def grouped(layout) -> bool:
+    G = layout.group_size
+    return (G % 2 == 0 and layout.hidden % G == 0 and layout.intermediate % G == 0
+            and max(GATE_UP_TILE[1], DOWN_TILE[1]) % (G // 2) == 0)
+
+
+# Function: _experts
+# Params:
+#     gate_up (callable(grid, tile, a)): launches the gate_up kernel writing a [ne, I].
+#     down (callable(grid, tile, a, part)): launches the down kernel writing part [ne, H].
+#     x (Tensor [1, H]), out (Tensor [1, H]), ne/H/I (int), acc (bool): add onto out.
+#     eids (Tensor [ne] | None): expert ids; given, the sum runs in ascending id order,
+#         otherwise in launch order.
+# Returns:
+#     None (writes out)
+# Description:
+#     The three launches both decoders share: gate_up, down per expert, ordered sum.
+def _experts(gate_up, down, x, out, ne, H, I, acc, eids=None):
+    a = torch.empty((ne, I), dtype=x.dtype, device=x.device)
+    part = torch.empty((ne, H), dtype=x.dtype, device=x.device)
+    gate_up((triton.cdiv(I, GATE_UP_TILE[0]), ne), GATE_UP_TILE, a)
+    down((triton.cdiv(H, DOWN_TILE[0]), ne), DOWN_TILE, a, part)
+    _sum_parts[(triton.cdiv(H, SUM_BLOCK),)](part, out, part if eids is None else eids, ne, H, ACCUMULATE=acc,
+                                             SORT=eids is not None, MAXE=triton.next_power_of_2(ne),
+                                             BLOCK=SUM_BLOCK)
 
 
 class LayerDecoder:
     """One token through all of a layer's routed NF4 experts in two launches (decode only).
 
-    1. _moe_gate_up, grid (I/BLOCK_N, experts): a[e] = SiLU(gate_e · x) * (up_e · x)
-    2. _moe_down_sum, grid (H/BLOCK_N):        out = Σ_e (in the given order) w_e · (down_e · a[e])
+    1. _moe_gate_up, grid (I/BLOCK_N, experts):   a[e] = SiLU(gate_e · x) * (up_e · x)
+    2. _moe_down_part, grid (H/BLOCK_N, experts): part[e] = w_e · (down_e · a[e])
+    3. _sum_parts, grid (H/SUM_BLOCK):            out = Σ_e (in the given order) part[e]
 
     Experts are named by their device slot (cache.dev_buf rows) and their position in the
     token's top-k (for the routing weight). Both go to the GPU through a ring of RING pinned
@@ -238,6 +341,7 @@ class LayerDecoder:
         self.code0 = 2 * self.I * self.H // 2  # down's codes start after gate_up's
         self.scale0 = (self.numel // 2) // 4  # absmax after all codes, in float32 units
         self.down_scale0 = self.scale0 + 2 * self.I * self.H // self.G
+        self.grouped = grouped(layout)
         self.host_idx = torch.empty((self.RING, 2 * MAX_EXPERTS), dtype=torch.int64, pin_memory=True)
         self.dev_idx = torch.empty((self.RING, 2 * MAX_EXPERTS), dtype=torch.int64, device=dev_buf.device)
         self.copied = [None] * self.RING  # event after each entry's last copy
@@ -269,7 +373,7 @@ class LayerDecoder:
     # Returns:
     #     Tensor [1, H]: Σ w_e · expert_e(x), in x's dtype.
     # Description:
-    #     Two launches on the current stream, whatever the number of experts.
+    #     Three launches on the current stream, whatever the number of experts.
     # Usage:
     #     out = dec.run(h, [3, 9], [1, 0], topw)
     def run(self, x, slots, positions, topw, out=None):
@@ -288,17 +392,21 @@ class LayerDecoder:
             self.copied[r] = torch.cuda.Event()
         self.copied[r].record()
         H, I = self.H, self.I
-        a = torch.empty((ne, I), dtype=x.dtype, device=x.device)
-        _moe_gate_up[(triton.cdiv(I, BLOCK_N), ne)](x, self.buf, self.scales, self.levels, idx, a, H, I,
-                                                    self.stride, self.scale0, GROUP=self.G,
-                                                    BLOCK_N=BLOCK_N, BLOCK_P=BLOCK_P)
         acc = out is not None
         if out is None:
             out = torch.empty((1, H), dtype=x.dtype, device=x.device)
         w = topw.reshape(-1)
-        _moe_down_sum[(triton.cdiv(H, BLOCK_N),)](a, self.buf, self.scales, self.levels, idx, w, out, ne, H, I,
-                                                 self.stride, self.code0, self.down_scale0, ACCUMULATE=acc,
-                                                 GROUP=self.G, BLOCK_N=BLOCK_N, BLOCK_P=BLOCK_P)
+        _experts(lambda grid, tile, a: _moe_gate_up[grid](x, self.buf, self.scales, self.levels, idx, a, H, I,
+                                                            self.stride, self.scale0, GROUP=self.G,
+                                                            BLOCK_N=tile[0], BLOCK_P=tile[1], GROUPED=self.grouped,
+                                                            num_warps=tile[2], num_stages=tile[3]),
+                 lambda grid, tile, a, part: _moe_down_part[grid](a, self.buf, self.scales, self.levels, idx, w,
+                                                                   part, ne, H, I, self.stride, self.code0,
+                                                                   self.down_scale0, GROUP=self.G,
+                                                                   BLOCK_N=tile[0], BLOCK_P=tile[1],
+                                                                   GROUPED=self.grouped,
+                                                                   num_warps=tile[2], num_stages=tile[3]),
+                 x, out, ne, H, I, acc)
         return out
 
 
@@ -360,19 +468,20 @@ class TableDecoder:
         self.code0 = 2 * self.I * self.H // 2  # bytes: down's codes start after gate_up's
         self.scale0 = (layout.numel // 2) // 4  # float32 units: absmax after all codes
         self.down_scale0 = self.scale0 + 2 * self.I * self.H // self.G
+        self.grouped = grouped(layout)
 
     # Function: run
     # Params:
     #     x (Tensor [1, H]): the token's hidden state.
     #     layer (int): the layer (row of the table).
-    #     eids (Tensor int64 [n], CUDA): the routed expert ids, ascending.
+    #     eids (Tensor int64 [n], CUDA): the routed expert ids (distinct, any order).
     #     w (Tensor [n], CUDA): their routing weights, same order.
     #     stage ((ids, base, stride, n) | None): a Stager set for this layer: experts whose key
     #         is in ids are read from staging slot j (base + j·stride) instead of the table.
     # Returns:
-    #     Tensor [1, H]: Σ_e w_e · expert_e(x), summed in the order of eids.
+    #     Tensor [1, H]: Σ_e w_e · expert_e(x), summed in ascending expert id order.
     # Description:
-    #     Two launches, nothing read back to the host: graph-capturable. Where the bytes come
+    #     Three launches, nothing read back to the host: graph-capturable. Where the bytes come
     #     from never changes the result.
     # Usage:
     #     out = dec.run(h, layer, eids, w)
@@ -380,14 +489,18 @@ class TableDecoder:
         H, I, ne = self.H, self.I, eids.numel()
         row0 = layer * self.E
         sid, sbase, sstride, ns = stage if stage is not None else (self.table, 0, 0, 0)
-        a = torch.empty((ne, I), dtype=x.dtype, device=x.device)
-        _moe_gate_up_t[(triton.cdiv(I, BLOCK_N), ne)](x, self.table, eids, self.levels, a, H, I, row0,
-                                                      self.scale0, sid, sbase, sstride, ns, GROUP=self.G,
-                                                      BLOCK_N=BLOCK_N, BLOCK_P=BLOCK_P)
         out = torch.empty((1, H), dtype=x.dtype, device=x.device)
-        _moe_down_sum_t[(triton.cdiv(H, BLOCK_N),)](a, self.table, eids, w, self.levels, out, ne, H, I, row0,
-                                                   self.code0, self.down_scale0, sid, sbase, sstride, ns,
-                                                   GROUP=self.G, BLOCK_N=BLOCK_N, BLOCK_P=BLOCK_P)
+        G, gr, tab, lv = self.G, self.grouped, self.table, self.levels
+        _experts(lambda grid, tile, a: _moe_gate_up_t[grid](x, tab, eids, lv, a, H, I, row0, self.scale0, sid,
+                                                             sbase, sstride, ns, GROUP=G, BLOCK_N=tile[0],
+                                                             BLOCK_P=tile[1], GROUPED=gr,
+                                                             num_warps=tile[2], num_stages=tile[3]),
+                 lambda grid, tile, a, part: _moe_down_part_t[grid](a, tab, eids, w, lv, part, H, I, row0,
+                                                                     self.code0, self.down_scale0, sid, sbase,
+                                                                     sstride, ns, GROUP=G, BLOCK_N=tile[0],
+                                                                     BLOCK_P=tile[1], GROUPED=gr,
+                                                                     num_warps=tile[2], num_stages=tile[3]),
+                 x, out, ne, H, I, False, eids)
         return out
 
 

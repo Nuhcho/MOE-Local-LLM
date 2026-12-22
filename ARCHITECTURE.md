@@ -119,6 +119,7 @@ run time:
 | `moeprefetch/convert.py` | HF checkpoint → store (optionally NF4) |
 | `moeprefetch/quant.py` | NF4 levels, quantize, nibble packing, `Dequantizer` |
 | `moeprefetch/qlinear.py` | Quantized resident weights (`--resident-quant`): `QuantLinear` (NF4 / int8, fused GEMV for decode, exact dequant + `F.linear` otherwise), `PinnedEmbedding` (table in pinned RAM) |
+| `moeprefetch/fused_ops.py` | Small fused decode kernels that stay bitwise equal to the torch ops they replace: `rope_qk` (HF RoPE for one token, q and k in one launch; bf16 only, rounding done with integer bit ops the compiler can't fold). |
 | `moeprefetch/store.py` | `StoreLayout` (index.json), `ExpertStore` (record reads, page-cache bypass) |
 | `moeprefetch/device.py` | Device choice, `Streams` (CUDA copy stream + events; no-ops on CPU/MPS) |
 | `moeprefetch/cache.py` | `ExpertCache`: VRAM + RAM tiers, async disk reads, eviction policy |
@@ -654,8 +655,10 @@ Qwen in bf16:        2 · 24 · 16 · 128 · 2 = 192 KiB   (0.8 GB at 4K tokens,
 
 That VRAM competes with expert slots.
 
-* **Default (`kv_gpu_gb=None`):** HF's `DynamicCache`, entirely on the GPU. It concatenates
-  (`torch.cat`) each layer's KV on every token.
+* **Default (`kv_gpu_gb=None`):** on CUDA a `StreamingKVCache` without a limit (all layers on the
+  GPU, preallocated, growing `kv_chunk` tokens at a time). Elsewhere HF's `DynamicCache`, which
+  concatenates (`torch.cat`) each layer's whole KV on every token: at 3k tokens of context that
+  copy cost 1.55 ms per token on Qwen (12.29 → 9.76 ms per token after the switch, same logits).
 * **`StreamingKVCache(num_layers, device, budget_gb, chunk)`:** an HF `Cache` whose layers are
   `KVLayer`s. HF attention calls `update(k, v)` as usual. The rest of this section explains it.
 
@@ -734,8 +737,8 @@ spilled layers, nothing is streamed after the first step.
 `generate_ids` runs:
 
 1. `runtime.begin_request()`.
-2. One prefill pass over the prompt with a fresh KV cache from `new_kv()`: a `DynamicCache`,
-   or a `StreamingKVCache` when `kv_gpu_gb` is set.
+2. One prefill pass over the prompt with a fresh KV cache from `new_kv()`: a `StreamingKVCache`
+   (unlimited on CUDA, or with the `kv_gpu_gb` budget), or a `DynamicCache` off CUDA.
 3. `runtime.end_prefill()`, which switches to decode mode and prefetches the predictor's
    warm-up set.
 4. The token loop, greedy or sampled (formula below). Each decode token goes through
@@ -1442,6 +1445,71 @@ resident NF4 GEMVs 3.2 ms (~220 GB/s), routed experts 3.3 ms (~130 GB/s), int8 l
 the card's bandwidth (the int8 one shows what's possible): per-group scale loads, 32-bit code
 loads, better tiling.
 
+### Faster decode kernels (2026-12-21, `nf4_kernel`, `fused_ops`)
+
+With every weight in VRAM (resident quant), a token's time was all GPU kernels, and the profile
+(`bench/results/profile-kernels-before`, int8 resident, predictor `none`) showed where:
+
+| Kernels per token (Qwen NF4) | before | after | how |
+|---|---|---|---|
+| NF4 experts (gate_up + down) | 3.28 ms (~140 GB/s) | **1.42 ms** | one scale load per group, down split across experts |
+| int8 GEMVs (attention, shared expert, lm_head) | 3.74 ms (~410 GB/s) | 3.74 ms | already ~93% of bandwidth: left alone |
+| per-layer routing readback + bookkeeping (CPU) | ~1 ms of GPU idle | skipped | nothing to track when every expert is resident |
+| RoPE (~10 tiny kernels per layer) | ~14 µs per layer | ~2 µs | `fused_ops.rope_qk`, bitwise equal |
+| expert-id sort + gather before the experts | ~7 µs per layer | 0 | `_sum_parts` adds in ascending id order itself |
+| KV append (`DynamicCache` copies the cache) | grows with context | 0 | unlimited `StreamingKVCache` by default on CUDA |
+| **total** | **9.85 ms (101.5 tok/s)** | **7.01 ms (142.6 tok/s)** | kernels per token 1,511 → 1,125 |
+
+**The NF4 expert kernels.** A micro-benchmark on Qwen's shapes (H 2048, I 1408, 4 experts, timed
+inside a CUDA graph with 15 rotating expert sets so L2 can't hold them) found three problems:
+
+1. `_moe_down_sum` launched only H/16 = 128 blocks on a 56-SM card and walked the 4 experts one
+   after another inside each block: too little parallel work to hide memory latency (114 GB/s).
+   Now `_moe_down_part` runs every (row block, expert) pair in parallel into a `[k, H]` buffer and
+   `_sum_parts` adds the experts in order: the same values and the same sum order as before.
+2. `_row_dot` loaded two scales per byte (one per weight; they are always the same, a pair never
+   crosses a group) and gathered them per element. `_row_dot_g` loads each group's scale once and
+   broadcasts it to the group's 32 pairs through a reshape. It needs rows that start on a group
+   boundary (`H` and `I` multiples of G, `nf4_kernel.grouped(layout)`); other shapes keep `_row_dot`.
+3. One tile for every shape. The sweep picked `(BLOCK_N 8, BLOCK_P 128, 1 warp)` for both kernels.
+
+| per layer (4 experts), in a CUDA graph | before | after | ceiling* |
+|---|---|---|---|
+| gate_up | 79.8 µs (163 GB/s) | 37.8 µs (343 GB/s) | 29.9 µs |
+| down (+ ordered sum) | 57.0 µs (114 GB/s) | 21.7 µs (300 GB/s) | 17.4 µs |
+
+\* the same reads with the arithmetic removed.
+
+**Summation order and accuracy.** Wider steps (`BLOCK_P` 256) or one reduction at the end were
+~5 µs per layer faster but moved the fp32 summation further from the exact path's: mean
+relative error vs the unpacked path 1.1e-4 (0.7% of outputs one bf16 step off) instead of the old
+kernels' 4.9e-5 (0.1%), and greedy text matched the exact path less often in the suite (0.822 vs
+0.859). With 128-pair steps the new kernels are at the old level (5.3e-5, 0.1%; suite match
+0.874), so that's the setting. The fused path stays what it was: equal to the exact path up to the
+fp32 summation order.
+
+**Compiler pitfall (RoPE).** A plain `(a*b).to(bf16).to(float32) + c` can be compiled into
+`fma(a, b, c)` with the rounding dropped, which is not what torch computes. `fused_ops` rounds with
+integer bit operations (`(bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000`, ties to even), which
+the compiler can't fold; that is exact for bf16 only, so fp16/fp32 keep the torch ops.
+`tests/test_fused_ops.py` and a bf16 run of `tests/test_decode_step.py` check `torch.equal`.
+
+**Suite (18 prompts, Qwen NF4 + int8 resident, loaded alone):** 145.05 tok/s (this morning 66.2
+with bf16 resident, ~102 with int8 resident), accuracy 12/13. LM Studio Q4_K_M on the same
+prompts: 188.6 tok/s, 11/13, so the gap is ~1.3×.
+
+**What's left**
+- int8 GEMVs: 3.74 ms is close to their floor (~3.2 ms at 480 GB/s); only fewer bytes would help.
+- Long context: at 3k tokens attention takes ~3 ms per token (PyTorch's memory-efficient kernel
+  reads the KV at ~200 GB/s with one query). A split-sequence ("flash-decoding") kernel would
+  roughly halve it but changes the summation order, so `DecodeStep` would no longer equal
+  `model(...)` bitwise; not done.
+- Partial residency: with ~4% of experts outside VRAM (the second model loaded in one process),
+  lookahead decode drops to ~67 tok/s and is CPU-bound (~14 ms of Python per token in
+  bookkeeping, readback and the predictor). That is the regime for models that don't fit.
+- First request: the free VRAM slots fill during the first reply (a 7 GB disk read on Qwen), so a
+  short first reply decodes at ~20 tok/s.
+
 ### Predictor overhead (2026-12-21, #6)
 
 Before, `lookahead` cost ~9 launches per layer (norm, matmul, float, softmax, top-k) plus its own
@@ -1476,10 +1544,13 @@ bitwise, and the fused path within tolerance and with the same greedy tokens.
 
 How `LayerDecoder` works (decode, one token, SiLU experts):
 
-1. `_moe_gate_up`, grid (I / 16 rows, experts): for each expert e and row r,
+1. `_moe_gate_up`, grid (I / 8 rows, experts): for each expert e and row r,
    `a[e, r] = SiLU(gate_r · x) * (up_r · x)`, each dot product unpacking weights in registers.
-2. `_moe_down_sum`, grid (H / 16 rows): `out[r] = Σ_e w_e · (down_e[r] · a[e])`, summed in expert
-   order with a rounding after every step, like the unpacked path's `out += y`.
+2. `_moe_down_part`, grid (H / 8 rows, experts): `part[e, r] = w_e · (down_e[r] · a[e])`, every
+   expert in parallel (until 2026-12-21 one kernel walked the experts one after another).
+3. `_sum_parts`, grid (H / 1024): `out[r] = Σ_e part[e, r]` in expert order (`TableDecoder`:
+   ascending id, sorted inside the kernel) with a rounding after every step, like the unpacked
+   path's `out += y`.
 
 `Runtime._run_packed` puts the experts already on the device in one batch (so their compute
 overlaps loading the rest) and the others in a second, never more per batch than there are device

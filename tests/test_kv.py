@@ -194,7 +194,9 @@ def test_engine_kv_budget(tiny_stores, device):
                         workers=2, kv_gpu_gb=budget, kv_chunk=8)
         outs[budget] = engine.generate_ids(engine.encode(PROMPT, chat=False), 10, stop_at_eos=False)
         m = engine.metrics
-        if budget is None:
+        if budget is None and device == "cuda":  # unlimited StreamingKVCache: nothing spills
+            assert isinstance(engine.kv, StreamingKVCache) and m.kv_spilled_layers == 0 and m.kv_bytes_h2d == 0
+        elif budget is None:
             assert isinstance(engine.kv, DynamicCache) and m.kv_steps == 0
         else:
             assert m.kv_spilled_layers == 3 and m.kv_bytes_h2d > 0  # all 3 tiny layers streamed

@@ -449,6 +449,10 @@ for Qwen2-MoE).
      (`get()` blocks) still come after it, so disk prefetches start as early as before.
   6. Sum the results in **ascending expert order**, which keeps outputs bitwise identical to HF.
 
+  **Sync-free NF4 decode** (every expert in the RAM tier, fused NF4, CUDA, one token) skips
+  steps 1–5: the experts run through `cache.table` without a host sync (`_run_syncfree`), and
+  steps 2, 3 and 5 happen later, when the routing's async copy lands (§14b, "Sync-free").
+
 Predictor scoring (step 3):
 
 ```
@@ -1262,6 +1266,115 @@ size and `.to(bf16)` left ~1.8 GB reserved by the allocator, so a 12 GB card was
 and Windows spilled into shared memory. `load_offloaded_model` now casts on the meta device
 before `to_empty`, and `VRAM_RESERVE_GB` is 2.5.
 
+### Sync-free NF4 decode (2026-12-21, step 1 toward llama.cpp speed)
+
+Even with graphs, every MoE layer stopped once: the CPU waited for the routing (`.cpu()`),
+looked the experts up in the cache, started copies, and only then launched the expert kernels.
+With every expert in the RAM tier, that stop is no longer needed:
+
+```
+before   [graph B] -> CPU waits for topi -> cache lookups / copies -> expert kernels -> next layer
+after    [graph B] -> [graph C: sort topi, TableDecoder reads each expert via cache.table]
+                      -> topi copied to pinned RAM, no wait -> next layer
+                      (the CPU does that layer's bookkeeping when the copy lands, ~1 layer later)
+```
+
+* **`ExpertCache.table`** (int64 `[layers, E]`, on the GPU): the byte address of each expert's
+  NF4 record: its VRAM slot if resident, else its row in pinned RAM. `enable_table()` reads every
+  expert into the RAM tier once and builds it. From then on `_install` writes the VRAM address
+  on the copy stream after the copy, and eviction (`_dev_alloc`) writes the RAM address back on
+  the compute stream and records `dev_used`, so the next copy into that slot waits for every
+  kernel the CPU has already queued.
+* **`nf4_kernel.TableDecoder`**: `LayerDecoder`'s two kernels, but each program loads its expert's
+  address from the table. An expert in RAM is read straight over PCIe ("zero-copy" through
+  unified addressing). Measured on the 4070 SUPER under WDDM: 23.7 GB/s vs 26.1 GB/s for
+  `cudaMemcpyAsync` (91%), so a direct read costs about the same as copying first.
+* **One batch in ascending expert order**, whatever the cache holds: the output is the same
+  from run to run (`LayerDecoder`'s ready/rest split made the fused path vary with the cache
+  state), and bitwise equal to `LayerDecoder` run as one batch in that order (bf16).
+* **Asynchronous bookkeeping** (`Runtime.syncfree_finish` / `_process_routing`): routing +
+  the predictor's queued guess go to a pinned buffer with an event; the CPU processes each
+  layer once its event completes (`begin_layer`, `use_async` = hit counts + LRU + `wanted`,
+  `pred_recall`, the predictor's `on_layer`, prefetches = RAM→VRAM promotions), in layer order.
+  At most 64 copies wait; `drain_async()` runs at the end of `generate_ids`, before a new
+  request, and before any synchronous layer.
+* **Graph C** (`DecodeStep._experts`): the sort + both table kernels are one more CUDA graph
+  per MoE layer (own pool, so it can be recorded later than A/B; rebuilt if the table is).
+* **When:** decode, batch 1, fused NF4 on CUDA, and a RAM tier big enough for every expert
+  (`--host-expert-gb`, the default for Qwen NF4 on 64 GB RAM). Otherwise today's synchronous
+  path: disk-bound runs, bf16, prefill, `MOE_NF4_EXACT=1`. `MOE_NO_SYNCFREE=1` turns it off.
+* **No promotion on use** (`cache.promote_on_use = False`): an expert the GPU just read from RAM
+  isn't copied into VRAM as well, which would cross PCIe twice. Only prefetches move experts.
+
+Same process, Qwen NF4, 7 GB RAM tier, 2 prompts × 96 tokens × 2 rotations, decode tok/s:
+
+| VRAM for experts | predictor | synchronous (+graphs) | sync-free, promote | sync-free, no promote |
+|---|---|---|---|---|
+| 4.8 GB (default) | none | 51.3 | **61.3** | 59.9 |
+| 4.8 GB | lookahead | 40.1 | 51.6 | 53.9 |
+| 4.8 GB | lookahead depth 2 | 49.9 | 58.3 | 60.5 |
+| 0.75 GB | none | 29.5 | 26.8 | **35.8** |
+| 0.75 GB | lookahead | 29.6 | 25.0 | 27.9 |
+| 0.75 GB | lookahead depth 2 | 32.1 | 24.3 | 26.0 |
+
+**CPU-side prefetching doesn't pay in this mode.** A miss is now a direct PCIe read at copy
+speed, done by the kernel itself, so prefetching can only save latency if it lands before the
+read, and the bookkeeping now lags the GPU by about a layer. CPU prefetches mostly add PCIe
+traffic (an expert read directly *and* copied). The fix is GPU-side staging, next section.
+
+Profile (`profile-syncfree-none`, default budgets, `none`): 17.4 ms per token (57.5 tok/s),
+**GPU busy 95%**; the CPU now waits in `cudaDeviceSynchronize` at the end of the step. GPU time
+per token: 7.0 ms bf16 GEMV (attention projections, the 5632-wide shared expert, lm_head: the
+~1.5 B non-expert parameters are still bf16, ~3 GB read per token), 4.2 ms routed NF4 experts,
+1.0 ms copies. So **the next lever is quantizing the resident weights** (LM Studio's Q4_K_M does;
+that's most of its 144 vs our ~60 tok/s), not more CPU work.
+
+Tokens: on the tiny models the same greedy tokens as the synchronous fused path, and
+bitwise-identical runs (`tests/test_syncfree.py`); on Qwen it diverges from the synchronous
+fused path after 60–80 tokens, which is the different fp32 sum order the fused path always had.
+
+### GPU-side lookahead prefetch (2026-12-21, `nf4_kernel.Stager`)
+
+Lookahead still guesses ~80% of the next layer's experts in sync-free mode; the problem was
+only *who* acted on the guess (the CPU, a layer late). Now the GPU does it too:
+
+```
+layer l:  [graph B_l] -> folded router of l+1 on the residual, top-k (lookahead.queue)
+          -> side stream: _stage_copy  guessed experts not in VRAM: pinned RAM -> staging set
+          -> [graph C_l] experts of l (reads set of l) ...
+layer l+1: [A_l+1] attention [B_l+1] -> wait for the copy -> [C_l+1] reads set of l+1 first
+```
+
+* **Staging ring:** `depth + 1` sets × `top_k + extra` slots (Qwen depth 1: 2 × 4 × 4.6 MB).
+  MoE layer number t uses set t % sets; the copy for t is queued after layer t−depth's graph
+  B, when the set's previous reader (layer t−depth−1) is already queued before it.
+* **`_stage_copy`** (8 blocks per expert: enough for PCIe, few enough to leave the SMs to the
+  GEMVs; spike: copy + dense GEMVs together 1.00 ms vs 1.00 ideal, 1.77 if serial). It skips
+  experts whose table address is already in the device tier and writes each slot's id as the
+  global key layer·E + expert (−1 = nothing copied), so another layer's set never matches.
+* **`TableDecoder`** checks the layer's set first (`_expert_addr`: a key match → staging slot,
+  else `table`). Same math, same order: logits are **bitwise identical** with staging on, off,
+  or with deliberately wrong guesses (`tests/test_syncfree.py`).
+* **Bookkeeping:** the set's ids ride the async routing readback; staged experts that were used
+  count as device hits and `prefetch_used`, the rest as `prefetch_wasted`. The CPU no longer
+  calls `cache.prefetch` for the guesses (no double traffic); `pred_recall` is unchanged.
+* **When:** sync-free mode with a lookahead predictor that has folded routers (`min_prob=0`,
+  the default). Eager and graph mode (graph C is recorded with its layer's set). `MOE_NO_GPU_STAGE=1`
+  turns it off.
+
+Same process, Qwen NF4, 7 GB RAM tier, decode tok/s (2 prompts × 96 tokens × 2 rotations):
+
+| VRAM for experts | none | lookahead, CPU prefetch | **lookahead, GPU staging** |
+|---|---|---|---|
+| 4.8 GB (default) | 59.0 | 61.0 | **65.4 (+11%)** |
+| 1.5 GB | 38.8 | 32.1 | **42.4 (+9%)** |
+| 0.75 GB | 36.0 | 27.3 | **39.1 (+9%)** |
+
+Depth 2 (63.7 / 39.7) and extra=2 (63.2 / 37.1, more wasted copies) were no better, so the
+default predictor stays `lookahead:depth=1,min_prob=0,extra=0`. Tokens identical to `none`.
+Profile (`profile-gpustage`, default budgets): 15.7 ms per token; `_stage_copy` 3.4 ms of GPU
+time of which ~2.7 ms overlaps other kernels; bf16 GEMVs still 7.1 ms (the next lever).
+
 ### Predictor overhead (2026-12-21, #6)
 
 Before, `lookahead` cost ~9 launches per layer (norm, matmul, float, softmax, top-k) plus its own
@@ -1328,7 +1441,9 @@ one dequant launch per layer instead of one per expert. Profiles from separate p
 * **Lower predictor overhead:** done (#6 fused routers + one sync per layer, #8 stale heap
   instead of the LRU scan in `_dev_alloc`).
 * **Fused int4 matmul** (e.g. PyTorch's tinygemm kernel) to skip the dequant scratch write.
-* **Speed:** see the roadmap in 14b. CUDA graphs are done (#4). Next: Granite bf16 still makes
+* **Quantize the resident (non-expert) weights:** after sync-free decode the GPU is busy 95% of
+  the time and 7 of its 14 ms per token are bf16 attention / shared-expert / lm_head GEMVs (14b).
+* **Speed:** see the roadmap in 14b. CUDA graphs are done (#4), sync-free NF4 decode is done. Next: Granite bf16 still makes
   ~1,600 launches per token (8 bf16 experts per layer, one at a time); a grouped expert matmul
   per layer would close the gap to plain transformers (21 vs 25 tok/s with every expert on the
   GPU). The ~45 µs CPU cost per `cudaMemcpyAsync` on Windows is the next cost for misses.

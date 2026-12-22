@@ -135,6 +135,13 @@ class ExpertCache:
         self._stamp: dict[Key, int] = {}  # resident key -> stamp of its last insert/move_to_end
         self._stale_heap: list[tuple[int, Key]] = []  # (stamp, key) of stale experts, oldest first
         self._waiting: dict[tuple[int, int], set[Key]] = {}  # (layer, visit) -> keys wanted then
+        # Sync-free decode (enable_table): byte address of each expert's record on the GPU,
+        # VRAM slot if resident, else its pinned RAM row. None = not maintained.
+        self.table: torch.Tensor | None = None
+        self.host_table: torch.Tensor | None = None  # same shape: always the pinned RAM row
+        # use_async: copy an expert the GPU just read from RAM into VRAM (if a stale slot is
+        # free), betting it's reused soon. Each such miss then crosses PCIe twice.
+        self.promote_on_use = False
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="expert-io")
 
     # ---- public API -------------------------------------------------------
@@ -353,6 +360,7 @@ class ExpertCache:
     # Usage:
     #     cache.clear()
     def clear(self) -> None:
+        self.table = self.host_table = None  # the RAM tier is emptied below: enable_table() rebuilds
         self.drain()
         self.streams.synchronize()
         self.dev_lru.clear()
@@ -403,6 +411,98 @@ class ExpertCache:
     #     Marks it as prefetched-but-unused and counts prefetch_issued.
     # Usage:
     #     internal
+    # Function: use_async
+    # Params:
+    #     keys (list[(layer, expert)]): experts the GPU already ran for one token (sync-free
+    #         decode reads them through the table, from VRAM or straight from pinned RAM).
+    #     staged (set[(layer, expert)]): experts it read from GPU staging slots instead.
+    # Returns:
+    #     None
+    # Description:
+    #     The bookkeeping _acquire does in the synchronous path, done after the fact: count a
+    #     device hit or a host hit (the expert was read from RAM over PCIe), keep LRU order,
+    #     mark it wanted at the layer's next visit, and promote experts read from RAM into VRAM
+    #     for next time (a demand install, as a miss would be in the synchronous path).
+    # Usage:
+    #     cache.begin_layer(layer, keys); cache.use_async(keys)
+    def use_async(self, keys, staged=()) -> None:
+        self._poll()
+        m = self.metrics
+        for key in keys:
+            if key in staged and key not in self.dev_lru:
+                m.device_hits += 1  # read from a GPU staging slot (Stager), not over PCIe
+                continue
+            if key in self.dev_lru:
+                m.device_hits += 1
+                if key in self.prefetched:
+                    self.prefetched.discard(key)
+                    m.prefetch_used += 1
+                self.dev_lru.move_to_end(key)
+            else:
+                m.host_hits += 1
+                if not self.promote_on_use or not self._install(key, demand=False):
+                    continue  # stays in RAM; the predictor's prefetches decide what moves
+            self._want(key, self.visits[key[0]] + 1)  # likely reused at this layer's next visit
+            self._touch(key)
+
+    # Function: enable_table
+    # Params:
+    #     none
+    # Returns:
+    #     bool: True if the table is now maintained (CUDA, and the RAM tier holds every expert).
+    # Description:
+    #     For sync-free decode (TableDecoder). Reads every expert not yet in RAM into the host
+    #     tier (once; no device installs), then builds table[layer, expert] = byte address of
+    #     its record: the VRAM slot if resident, else its pinned RAM row. From then on every
+    #     install / eviction updates it (stream-ordered, see _install and _dev_alloc), so any
+    #     expert is always readable from the GPU. Needs host_slots >= all experts (host rows are
+    #     then never reused). clear() turns it off.
+    # Usage:
+    #     if cache.enable_table(): dec = TableDecoder(cache.layout, cache.table, levels)
+    def enable_table(self) -> bool:
+        if self.table is not None:
+            return True
+        L = self.layout
+        keys = [(l, e) for l in L.moe_layers for e in range(L.num_experts)]
+        if not self.streams.cuda or self.host_slots < len(keys):
+            return False
+        self._poll()
+        for key in keys:
+            if key in self.host_lru or key in self.inflight:
+                continue
+            while not self._start_read(key):  # pool full: finish one and retry
+                wait([f for _, f in self.inflight.values()], return_when=FIRST_COMPLETED)
+                self._poll()
+        self.drain()
+        rows = max(L.moe_layers) + 1
+        host = torch.zeros((rows, L.num_experts), dtype=torch.int64)
+        for (l, e) in keys:
+            host[l, e] = self._host_addr((l, e))
+        self.host_table = host.to(self.device)  # RAM rows never move while the tier holds everything
+        for key, slot in self.dev_lru.items():
+            host[key] = self.dev_buf[slot].data_ptr()
+        self.streams.synchronize()
+        self.table = host.to(self.device)
+        return True
+
+    # Function: _host_addr
+    # Params:
+    #     key ((layer, expert)): an expert in the RAM tier.
+    # Returns:
+    #     int: the byte address of its record in pinned RAM (readable from the GPU via UVA).
+    def _host_addr(self, key: Key) -> int:
+        return self.host_buf[self.host_lru[key]].data_ptr()
+
+    # Function: _table_set
+    # Params:
+    #     key ((layer, expert)), addr (int): new table entry.
+    # Returns:
+    #     None
+    # Description:
+    #     Writes table[key] on the compute stream, after all work queued so far.
+    def _table_set(self, key: Key, addr: int) -> None:
+        self.table[key].fill_(addr)
+
     def _note_prefetch(self, key: Key) -> None:
         self.prefetched.add(key)
         self.metrics.prefetch_issued += 1
@@ -533,6 +633,11 @@ class ExpertCache:
                 raise RuntimeError("device expert budget too small: every slot is in use")
             return None
         slot = self.dev_lru.pop(victim)
+        if self.table is not None:
+            # Point the victim back at its RAM row, then let the next copy into this slot wait
+            # for everything queued so far: kernels the CPU launched ahead may still read it.
+            self._table_set(victim, self._host_addr(victim))
+            self.dev_used[slot] = self.streams.record_on_compute()
         self._stamp.pop(victim, None)
         self.wanted.pop(victim, None)
         self.urgent_installed.pop(victim, None)
@@ -655,6 +760,8 @@ class ExpertCache:
         with self.streams.copy_context():
             self.streams.copy_waits_for(self.dev_used[dslot])
             self.dev_buf[dslot].copy_(src, non_blocking=self.streams.cuda)
+            if self.table is not None:  # after the copy, on the copy stream: VRAM from now on
+                self.table[key].fill_(self.dev_buf[dslot].data_ptr())
             ev = self.streams.record_on_copy()
         self.dev_ready[dslot] = ev
         self.dev_used[dslot] = None

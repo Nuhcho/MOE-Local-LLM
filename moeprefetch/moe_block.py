@@ -10,7 +10,7 @@ The math of one MoE block, for a token x [H] with router W_r [E, H]:
 from __future__ import annotations
 
 import os
-
+from collections import deque
 from contextlib import nullcontext
 
 import torch
@@ -88,6 +88,20 @@ class Runtime:
         # MOE_NF4_EXACT=1 or nf4_fused = False keeps the exact path.
         self.nf4_fused = os.environ.get("MOE_NF4_EXACT", "") in ("", "0")
         self._decoder = None  # nf4_kernel.LayerDecoder, built on first use
+        # Sync-free NF4 decode (nf4_kernel.TableDecoder): when the RAM tier holds every expert,
+        # the GPU finds each expert through cache.table (VRAM slot or pinned RAM row) and the
+        # routing is read back asynchronously for bookkeeping, so no layer waits for the CPU.
+        # MOE_NO_SYNCFREE=1 turns it off.
+        self.syncfree = os.environ.get("MOE_NO_SYNCFREE", "") in ("", "0")
+        self._table_dec = None  # TableDecoder; False = not possible with this cache
+        self._pending: deque = deque()  # routing copies on their way to the host
+        self._pinned: dict = {}  # (numel, dtype) -> free pinned readback buffers
+        # GPU-side lookahead prefetch in sync-free mode (nf4_kernel.Stager): the lookahead guess
+        # is copied into VRAM staging slots on a side stream, with no CPU decision in between.
+        # MOE_NO_GPU_STAGE=1 turns it off (then the CPU prefetches the guesses, ~1 layer late).
+        self.gpu_stage = os.environ.get("MOE_NO_GPU_STAGE", "") in ("", "0")
+        self._stager = None  # Stager; False = not possible with this predictor / cache
+        self._no_stage = None  # (table, predictor) that _stager = False was decided for
 
     # Function: begin_request
     # Params:
@@ -100,6 +114,7 @@ class Runtime:
     # Usage:
     #     runtime.begin_request(); model(prompt_ids, ...)   # before every prompt
     def begin_request(self, prompt=None) -> None:
+        self.drain_async()
         self.decoding = False
         self.predicted.clear()
         self.predictor.begin_request(prompt)
@@ -158,6 +173,10 @@ class Runtime:
                     act) -> torch.Tensor:
         cache = self.cache
         residual = self.residuals.get(layer)
+        dec = self._table_decoder(h, act)
+        if dec:
+            return self._run_syncfree(dec, layer, h, topi, topw, residual)
+        self.drain_async()  # leaving sync-free mode: finish its bookkeeping first
         # The predictor queues its GPU work (e.g. the next layer's router) before the sync, so
         # its answer comes back in the same copy as the routing: one wait per layer, not two.
         with label(self, "moe.predictor_queue"):
@@ -242,6 +261,224 @@ class Runtime:
             else:
                 out.index_add_(0, tok, y.to(out.dtype))
         return out
+
+    # Function: _table_decoder
+    # Params:
+    #     h (Tensor [T, H]): the layer's input.  act: the expert activation.
+    # Returns:
+    #     TableDecoder | None: the sync-free decoder if this call can use it, else None.
+    # Description:
+    #     Sync-free needs: decode, one token, the fused NF4 path, a supported shape/activation,
+    #     and a cache whose RAM tier holds every expert (cache.enable_table(), which also
+    #     preloads the RAM tier the first time). Decided once per cache table.
+    def _table_decoder(self, h, act):
+        if not (self.syncfree and self.decoding and self.nf4_fused and h.shape[0] == 1):
+            return None
+        cache = self.cache
+        dec = self._table_dec
+        if dec is False or (dec is not None and dec.table is cache.table):
+            return dec or None
+        if (cache.dequant is None or not nf4_kernel.AVAILABLE
+                or not nf4_kernel.LayerDecoder.supports(cache.layout, cache.dev_buf, act, h)
+                or not cache.enable_table()):
+            self._table_dec = False
+            return None
+        self._table_dec = nf4_kernel.TableDecoder(cache.layout, cache.table, cache.dequant.levels)
+        return self._table_dec
+
+    # Function: _run_syncfree
+    # Params:
+    #     dec (TableDecoder), layer (int), h (Tensor [1, H]), topi / topw (Tensor [1, k], GPU),
+    #     residual (Tensor | None): as in run_experts.
+    # Returns:
+    #     Tensor [1, H]: Σ_e w_e · expert_e(h), experts summed in ascending id order.
+    # Description:
+    #     No host sync: the predictor queues its GPU work, the experts run through the address
+    #     table (resident ones from VRAM, the rest straight from pinned RAM), and the routing
+    #     plus the predictor's guess are copied to pinned memory with an event. The CPU does the
+    #     bookkeeping (_process_routing) for copies that have landed, usually a layer or so
+    #     later; at most MAX_PENDING copies wait, then it blocks on the oldest.
+    MAX_PENDING = 64
+
+    def _run_syncfree(self, dec, layer, h, topi, topw, residual):
+        with label(self, "moe.predictor_queue"):
+            queued = self.predictor.queue(layer, residual, self.decoding)
+            self.stage_after(layer, queued)
+        with label(self, "moe.expert_matmul"):
+            self.stage_wait(layer)
+            out = self.syncfree_experts(dec, layer, h, topi, topw)
+        self.syncfree_finish(layer, topi, queued, residual)
+        return out
+
+    # Function: syncfree_experts
+    # Params:
+    #     dec (TableDecoder), layer (int), h (Tensor [1, H]), topi / topw (Tensor [1, k], GPU).
+    # Returns:
+    #     Tensor [1, H]: the routed experts' weighted sum, in ascending expert id order.
+    # Description:
+    #     GPU work only, no host reads: DecodeStep records it into a CUDA graph.
+    def syncfree_experts(self, dec, layer, h, topi, topw):
+        eids, perm = topi.reshape(-1).sort()  # ascending ids: the synchronous path's sum order
+        st = self._stager
+        return dec.run(h, layer, eids, topw.reshape(-1)[perm], st.set_for(layer) if st else None)
+
+    # Function: get_stager
+    # Params:
+    #     none
+    # Returns:
+    #     Stager | None: the GPU-side prefetcher, if this runtime can use one: sync-free mode
+    #     (cache.table enabled) and a lookahead predictor with folded routers.
+    # Description:
+    #     Built once per (cache table, predictor); call it outside graph capture.
+    def get_stager(self):
+        st, cache, p = self._stager, self.cache, self.predictor
+        if not self.gpu_stage or cache.table is None:
+            self._stager = None  # off: stop using its slots
+            return None
+        if st and st.table is cache.table and st.predictor is p:
+            return st
+        if st is False and self._no_stage == (cache.table, p):
+            return None
+        from .predictors.lookahead_gate import LookaheadGatePredictor
+        if not (isinstance(p, LookaheadGatePredictor) and p.folded):
+            self._stager, self._no_stage = False, (cache.table, p)
+            return None
+        st = nf4_kernel.Stager(cache, self.ctx.top_k + p.extra, p.depth, self.ctx.moe_layers)
+        st.table, st.predictor = cache.table, p
+        self._stager = st
+        return st
+
+    # Function: stage_after
+    # Params:
+    #     layer (int): the layer about to run its experts.
+    #     queued (Tensor | None): the lookahead's queued guess, [n_next, top_k + extra] expert
+    #         ids for the next MoE layers in order.
+    # Returns:
+    #     None
+    # Description:
+    #     Copies the guess for the layer `depth` ahead into its staging set (the first MoE
+    #     layer also stages the nearer ones, which no earlier layer of this token did).
+    def stage_after(self, layer, queued) -> None:
+        if queued is None or not self.decoding:
+            return
+        st = self.get_stager()
+        if st is None:
+            return
+        nxts = self.ctx.next_layers(layer, st.depth)
+        first = layer == self.ctx.moe_layers[0]
+        for j, t in enumerate(nxts):
+            if j == st.depth - 1 or first:
+                st.stage(t, queued[j])
+
+    # Function: stage_wait
+    # Params:
+    #     layer (int): the layer about to run its experts.
+    # Returns:
+    #     None
+    # Description:
+    #     The current stream waits for that layer's staging copy, if one is in flight.
+    def stage_wait(self, layer) -> None:
+        if self._stager:
+            self._stager.wait(layer)
+
+    # Function: syncfree_finish
+    # Params:
+    #     layer (int), topi (Tensor [1, k], GPU), queued (Tensor | None): the predictor's
+    #         queued guess, residual (Tensor | None).
+    # Returns:
+    #     None
+    # Description:
+    #     Copies routing + guess into a pinned buffer (no wait) with an event, then does the
+    #     bookkeeping (_process_routing) of every earlier copy that has landed; past
+    #     MAX_PENDING waiting copies it blocks on the oldest.
+    def syncfree_finish(self, layer, topi, queued, residual):
+        with label(self, "moe.readback"):
+            parts = [topi.reshape(-1)]
+            qinfo = None
+            if queued is not None:
+                parts.append(queued.reshape(-1))
+                qinfo = (queued.shape, queued.dtype)
+            st = self._stager
+            if st:  # which experts were staged for this layer (global keys, -1 = none)
+                parts.append(st.set_for(layer)[0])
+            n_staged = st.k if st else 0
+            if len(parts) == 1:
+                src = parts[0]
+            else:
+                dt = topi.dtype if all(t.dtype == topi.dtype for t in parts) else torch.float32  # exact < 2^24
+                src = torch.cat([t.to(dt) for t in parts])
+            free = self._pinned.setdefault((src.numel(), src.dtype), [])
+            host = free.pop() if free else torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
+            host.copy_(src, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()
+            self._pending.append((layer, ev, host, topi.shape, topi.dtype, qinfo, residual, n_staged))
+        with label(self, "moe.bookkeeping"):
+            while self._pending and (len(self._pending) > self.MAX_PENDING or self._pending[0][1].query()):
+                self._process_routing(self._pending.popleft())
+
+    # Function: _process_routing
+    # Params:
+    #     entry (tuple): (layer, event, pinned host tensor, topi shape, topi dtype,
+    #         (queued shape, dtype) or None, residual), from _run_syncfree. The residual is
+    #         only passed on (predictors read the queued guess; with a queued guess they
+    #         don't touch it, and it may already hold a later token in graph mode).
+    # Returns:
+    #     None
+    # Description:
+    #     The synchronous path's bookkeeping for a layer the GPU already ran: begin_layer,
+    #     use_async (hits, LRU, promotions), prediction scoring, then the predictor's guesses
+    #     for later layers are prefetched (RAM -> VRAM). In layer order, like the GPU ran them.
+    def _process_routing(self, entry):
+        layer, ev, host, ishape, idt, qinfo, residual, n_staged = entry
+        ev.synchronize()
+        n = ishape.numel()
+        topi_cpu = host[:n].view(ishape).to(idt, copy=True)
+        nq = qinfo[0].numel() if qinfo else 0
+        queued = host[n:n + nq].view(qinfo[0]).to(qinfo[1], copy=True) if qinfo else None
+        E = self.cache.layout.num_experts
+        staged = {(layer, int(k) - layer * E) for k in host[n + nq:n + nq + n_staged].tolist()
+                  if layer * E <= k < (layer + 1) * E}
+        self._pinned[(host.numel(), host.dtype)].append(host)  # values copied out above
+        cache = self.cache
+        experts = torch.unique(topi_cpu).tolist()
+        keys = [(layer, e) for e in experts]
+        cache.begin_layer(layer, keys)
+        cache.use_async(keys, staged)
+        if self.decoding:
+            m = cache.metrics
+            if staged:
+                used = len(staged.intersection(keys))
+                m.prefetch_issued += len(staged)
+                m.prefetch_used += used
+                m.prefetch_wasted += len(staged) - used
+            m.pred_demand += len(experts)
+            m.pred_hits += len(self.predicted.pop(layer, set()).intersection(experts))
+        with label(self, "moe.predictor"):
+            if queued is None:
+                predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding)
+            else:
+                predicted = self.predictor.on_layer(layer, topi_cpu, residual, self.decoding, queued=queued)
+            for l, e in predicted:
+                self.predicted.setdefault(l, set()).add(e)
+            if not self._stager:  # with GPU staging the guesses are already being copied
+                cache.prefetch(predicted)
+        cache.unprotect()
+
+    # Function: drain_async
+    # Params:
+    #     none
+    # Returns:
+    #     None
+    # Description:
+    #     Finishes the bookkeeping of every routing copy still pending (waits for them). Called
+    #     before anything that needs the cache up to date: the synchronous path, a new request,
+    #     the end of generation (so metrics are complete).
+    # Usage:
+    #     runtime.drain_async()
+    def drain_async(self) -> None:
+        while self._pending:
+            self._process_routing(self._pending.popleft())
 
     # Function: _run_packed
     # Params:

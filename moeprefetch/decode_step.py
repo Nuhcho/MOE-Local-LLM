@@ -86,8 +86,8 @@ class _Graph:
     #     owner (DecodeStep): gives the memory pool and whether to record at all.
     # Returns:
     #     None
-    def __init__(self, fn, owner):
-        self.fn, self.owner = fn, owner
+    def __init__(self, fn, owner, pool=None):
+        self.fn, self.owner, self.pool = fn, owner, pool
         self.graph = self.out = None
 
     # Function: __call__
@@ -115,7 +115,7 @@ class _Graph:
                     self.fn()
                 torch.cuda.current_stream().wait_stream(side)
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=o.pool, capture_error_mode="thread_local"):
+                with torch.cuda.graph(g, pool=self.pool or o.pool, capture_error_mode="thread_local"):
                     self.out = self.fn()
                 self.graph = g
             finally:
@@ -176,6 +176,8 @@ class DecodeStep:
         self.attn_in: list = [None] * len(self.layers)  # attention output (graph B input)
         self.x_in: list = [None] * len(self.layers)  # residual stream entering each layer
         self.checked = False
+        self.c_dec = self.c_stage = self.c_pool = None  # sync-free graphs C: one TableDecoder + Stager
+        self.exp: list = []
 
     # Function: _residual_add
     # Params:
@@ -274,6 +276,16 @@ class DecodeStep:
     #     Tensor [1, vocab]: the next-token logits.
     # Description:
     #     Last graph: the last layer's output, final norm, lm_head (Granite: / logits_scaling).
+    # Function: _experts
+    # Params:
+    #     l (int): an MoE layer, in sync-free mode.
+    # Returns:
+    #     Tensor: moe_out[l], now holding the routed experts' sum (graph C, its own pool so
+    #     it can be recorded later than graphs A/B).
+    def _experts(self, l):
+        _, h, topi, topw, _ = self.b_out[l]
+        return self.moe_out[l].copy_(self.runtime.syncfree_experts(self.c_dec, l, h, topi, topw))
+
     def _head(self):
         x = self._layer_input(len(self.layers))
         logits = self.model.lm_head(self.model.model.norm(x))
@@ -329,6 +341,20 @@ class DecodeStep:
             if l in self.blocks:
                 x2, h, topi, topw, _ = self.b_out[l]
                 rt.residuals[l] = x2.reshape(-1, x2.shape[-1])
+                dec = rt._table_decoder(h, self.blocks[l].act)
+                if dec and self.graphs:  # sync-free: the routed experts are graph C
+                    st = rt.get_stager()
+                    if dec is not self.c_dec or st is not self.c_stage:
+                        self.c_dec, self.c_stage, self.c_pool = dec, st, torch.cuda.graph_pool_handle()
+                        self.exp = [_Graph(lambda l=l: self._experts(l), self, self.c_pool)
+                                    for l in range(len(self.layers))]
+                    with label(rt, "moe.block"):
+                        queued = rt.predictor.queue(l, rt.residuals[l], rt.decoding)
+                        rt.stage_after(l, queued)
+                        rt.stage_wait(l)
+                        self.exp[l]()
+                        rt.syncfree_finish(l, topi, queued, rt.residuals[l])
+                    continue
                 with label(rt, "moe.block"):  # route + shared expert ran inside graph B
                     out = rt.run_experts(l, h, topi, topw, self.blocks[l].act)
                 if self.graphs:

@@ -126,6 +126,79 @@ if triton is not None:
         tl.store(out_ptr + rows64, out.to(ty), mask=rmask)
 
 
+    # ---- table-driven variants (sync-free decode) ---------------------------------------------
+    # Same math as _moe_gate_up / _moe_down_sum, but each expert's record is found through a
+    # GPU table of byte addresses, addr[layer * E + expert]: a VRAM slot when the expert is
+    # resident, its pinned RAM row otherwise (read over PCIe, "zero-copy"). The expert ids come
+    # from a GPU tensor, so no host-side lists are needed and nothing waits for the CPU.
+
+    @triton.jit
+    def _expert_addr(tab_ptr, key, sid_ptr, SBASE, SSTRIDE, NS: tl.constexpr):
+        # where to read expert `key` (= layer·E + expert): a staging slot if the GPU-side
+        # lookahead copied it there for this layer, else the cache table (VRAM slot or RAM row)
+        addr = tl.load(tab_ptr + key)
+        for j in tl.static_range(NS):
+            addr = tl.where(tl.load(sid_ptr + j) == key, SBASE + j * SSTRIDE, addr)
+        return addr
+
+    @triton.jit
+    def _stage_copy(tab_ptr, host_ptr, gid_ptr, sid_ptr, DST, DST_STRIDE, n_words, LO, HI,
+                    PROGS: tl.constexpr, BLOCK: tl.constexpr):
+        # program (p, k): copy guessed expert gid[k] from pinned RAM into staging slot k, unless
+        # it's already in VRAM (its table address lies in the device tier); sid[k] = its key, or
+        # -1 if nothing was copied. Readers run after this kernel, never during it.
+        k = tl.program_id(1)
+        key = tl.load(gid_ptr + k)
+        addr = tl.load(tab_ptr + key)
+        resident = (addr >= LO) & (addr < HI)
+        if tl.program_id(0) == 0:
+            tl.store(sid_ptr + k, tl.where(resident, -1, key))
+        if not resident:
+            src = tl.load(host_ptr + key).to(tl.pointer_type(tl.int32))
+            dst = (DST + k * DST_STRIDE).to(tl.pointer_type(tl.int32))
+            for start in range(tl.program_id(0) * BLOCK, n_words, PROGS * BLOCK):
+                offs = start + tl.arange(0, BLOCK)
+                m = offs < n_words
+                tl.store(dst + offs, tl.load(src + offs, mask=m), mask=m)
+
+    @triton.jit
+    def _moe_gate_up_t(x_ptr, tab_ptr, eid_ptr, levels_ptr, a_ptr, H, I, ROW0, SCALE0,
+                       sid_ptr, SBASE, SSTRIDE, NS: tl.constexpr,
+                       GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr):
+        e = tl.program_id(1)
+        addr = _expert_addr(tab_ptr, ROW0 + tl.load(eid_ptr + e), sid_ptr, SBASE, SSTRIDE, NS)
+        codes = addr.to(tl.pointer_type(tl.uint8))
+        scales = addr.to(tl.pointer_type(tl.float32))
+        rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+        rmask = rows < I
+        rows64 = rows.to(tl.int64)
+        ty = a_ptr.dtype.element_ty
+        g = _row_dot(codes, scales, levels_ptr, 0, SCALE0, rows64, rmask, x_ptr, H, ty, GROUP, BLOCK_P)
+        u = _row_dot(codes, scales, levels_ptr, 0, SCALE0, rows64 + I, rmask, x_ptr, H, ty, GROUP, BLOCK_P)
+        g = g.to(ty).to(tl.float32)
+        u = u.to(ty).to(tl.float32)
+        act = (g / (1.0 + tl.exp(-g))).to(ty).to(tl.float32)
+        tl.store(a_ptr + e * I + rows64, (act * u).to(ty), mask=rmask)
+
+    @triton.jit
+    def _moe_down_sum_t(a_ptr, tab_ptr, eid_ptr, w_ptr, levels_ptr, out_ptr, NE, H, I, ROW0,
+                        CODE0, SCALE0, sid_ptr, SBASE, SSTRIDE, NS: tl.constexpr,
+                        GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr):
+        rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+        rmask = rows < H
+        rows64 = rows.to(tl.int64)
+        ty = out_ptr.dtype.element_ty
+        out = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for e in range(NE):  # experts in the order given (ascending ids: the unpacked path's order)
+            addr = _expert_addr(tab_ptr, ROW0 + tl.load(eid_ptr + e), sid_ptr, SBASE, SSTRIDE, NS)
+            w = tl.load(w_ptr + e).to(tl.float32)
+            y = _row_dot(addr.to(tl.pointer_type(tl.uint8)), addr.to(tl.pointer_type(tl.float32)),
+                         levels_ptr, CODE0, SCALE0, rows64, rmask, a_ptr + e * I, I, ty, GROUP, BLOCK_P)
+            y = (y.to(ty).to(tl.float32) * w).to(ty).to(tl.float32)
+            out = (out + y).to(ty).to(tl.float32)
+        tl.store(out_ptr + rows64, out.to(ty), mask=rmask)
+
+
 MAX_EXPERTS = 64  # routed experts per layer and token that one launch handles
 BLOCK_N = 16
 BLOCK_P = 128  # pairs per step = 256 weights of a row
@@ -261,3 +334,137 @@ def dequantize_into(codes, absmax, levels, out, group_size: int):
     _nf4_dequant[(triton.cdiv(n, BLOCK),)](codes, absmax, levels, out, n,
                                            GROUP=group_size, BLOCK=BLOCK)
     return out
+
+
+class TableDecoder:
+    """One token through a layer's routed NF4 experts, found through a GPU address table.
+
+    The sync-free twin of LayerDecoder (same per-expert math and rounding): expert ids and
+    weights stay on the GPU, and each expert's record is read from wherever the table says,
+    VRAM or pinned RAM. All experts go in one batch in ascending id order, so the result is the
+    same from run to run whatever the cache holds (LayerDecoder's ready/rest split isn't).
+    """
+
+    # Function: __init__
+    # Params:
+    #     layout (StoreLayout): expert shapes and the NF4 record layout.
+    #     table (Tensor int64 [layers, E], CUDA): byte address of each expert's record.
+    #     levels (Tensor float32 [16], CUDA): the NF4 table.
+    # Returns:
+    #     None
+    # Usage:
+    #     dec = TableDecoder(cache.layout, cache.table, cache.dequant.levels)
+    def __init__(self, layout, table, levels):
+        self.H, self.I, self.G = layout.hidden, layout.intermediate, layout.group_size
+        self.table, self.levels, self.E = table, levels, table.shape[1]
+        self.code0 = 2 * self.I * self.H // 2  # bytes: down's codes start after gate_up's
+        self.scale0 = (layout.numel // 2) // 4  # float32 units: absmax after all codes
+        self.down_scale0 = self.scale0 + 2 * self.I * self.H // self.G
+
+    # Function: run
+    # Params:
+    #     x (Tensor [1, H]): the token's hidden state.
+    #     layer (int): the layer (row of the table).
+    #     eids (Tensor int64 [n], CUDA): the routed expert ids, ascending.
+    #     w (Tensor [n], CUDA): their routing weights, same order.
+    #     stage ((ids, base, stride, n) | None): a Stager set for this layer: experts whose key
+    #         is in ids are read from staging slot j (base + j·stride) instead of the table.
+    # Returns:
+    #     Tensor [1, H]: Σ_e w_e · expert_e(x), summed in the order of eids.
+    # Description:
+    #     Two launches, nothing read back to the host: graph-capturable. Where the bytes come
+    #     from never changes the result.
+    # Usage:
+    #     out = dec.run(h, layer, eids, w)
+    def run(self, x, layer, eids, w, stage=None):
+        H, I, ne = self.H, self.I, eids.numel()
+        row0 = layer * self.E
+        sid, sbase, sstride, ns = stage if stage is not None else (self.table, 0, 0, 0)
+        a = torch.empty((ne, I), dtype=x.dtype, device=x.device)
+        _moe_gate_up_t[(triton.cdiv(I, BLOCK_N), ne)](x, self.table, eids, self.levels, a, H, I, row0,
+                                                      self.scale0, sid, sbase, sstride, ns, GROUP=self.G,
+                                                      BLOCK_N=BLOCK_N, BLOCK_P=BLOCK_P)
+        out = torch.empty((1, H), dtype=x.dtype, device=x.device)
+        _moe_down_sum_t[(triton.cdiv(H, BLOCK_N),)](a, self.table, eids, w, self.levels, out, ne, H, I, row0,
+                                                   self.code0, self.down_scale0, sid, sbase, sstride, ns,
+                                                   GROUP=self.G, BLOCK_N=BLOCK_N, BLOCK_P=BLOCK_P)
+        return out
+
+
+class Stager:
+    """GPU-side lookahead prefetch: copies guessed experts into VRAM staging slots.
+
+    A ring of `sets` staging sets of K slots each (sets = depth + 1). MoE layer number t
+    reads set t % sets. While layer l runs, the guess for layer t = l + depth is copied from pinned
+    RAM into set t % sets on a side stream, overlapping the dense work of the layers in between.
+    Experts already in VRAM aren't copied. Each slot's id is the global key layer·E + expert
+    (or -1), so a set holding another layer's experts never matches. The bytes of an expert
+    never change, so a staged copy stays valid until its slot is overwritten.
+    """
+
+    PROGS = 8  # blocks per expert: enough for PCIe, few enough to leave the SMs to compute
+    BLOCK = 1024
+
+    # Function: __init__
+    # Params:
+    #     cache (ExpertCache): with its table enabled (cache.table / cache.host_table).
+    #     k (int): guesses per layer (top_k + extra).
+    #     depth (int): how many MoE layers ahead the copy is made.
+    #     moe_layers (list[int]): the MoE layer indices, in order.
+    # Returns:
+    #     None
+    def __init__(self, cache, k: int, depth: int, moe_layers):
+        self.cache, self.k, self.depth, self.sets = cache, k, depth, depth + 1
+        self.pos = {l: i for i, l in enumerate(moe_layers)}  # sets go by MoE position, not layer index
+        self.E = cache.table.shape[1]
+        self.n_words = (cache.layout.payload_bytes + 3) // 4  # whole int32 words per record
+        self.stride = (self.n_words * 4 + 15) // 16 * 16  # bytes per staging slot
+        self.buf = torch.empty((self.sets, k, self.stride), dtype=torch.uint8, device=cache.table.device)
+        self.ids = torch.full((self.sets, k), -1, dtype=torch.int64, device=cache.table.device)
+        lo = cache.dev_buf.data_ptr()
+        self.lo, self.hi = lo, lo + cache.dev_buf.numel() * cache.dev_buf.element_size()
+        self.stream = torch.cuda.Stream(device=cache.table.device)
+        self.ready: dict[int, torch.cuda.Event] = {}  # target layer -> copy finished
+
+    # Function: set_for
+    # Params:
+    #     layer (int): the layer whose experts are about to run.
+    # Returns:
+    #     tuple: (ids, base address, stride, k) for TableDecoder.run(stage=...).
+    def set_for(self, layer: int):
+        s = self.pos[layer] % self.sets
+        return (self.ids[s], self.buf[s].data_ptr(), self.stride, self.k)
+
+    # Function: stage
+    # Params:
+    #     target (int): the layer the guess is for.
+    #     guess (Tensor int64 [k], CUDA): its guessed expert ids.
+    # Returns:
+    #     None
+    # Description:
+    #     Queues the copy on the side stream after everything queued so far on the current
+    #     stream (so earlier readers of the set are done), and records when it's finished.
+    def stage(self, target: int, guess: torch.Tensor) -> None:
+        s = self.pos[target] % self.sets
+        keys = guess.reshape(-1)[: self.k] + target * self.E
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            _stage_copy[(self.PROGS, keys.numel())](self.cache.table, self.cache.host_table, keys, self.ids[s],
+                                                    self.buf[s].data_ptr(), self.stride, self.n_words,
+                                                    self.lo, self.hi, PROGS=self.PROGS, BLOCK=self.BLOCK)
+            ev = torch.cuda.Event()
+            ev.record(self.stream)
+        keys.record_stream(self.stream)
+        self.ready[target] = ev
+
+    # Function: wait
+    # Params:
+    #     layer (int): the layer whose experts are about to run.
+    # Returns:
+    #     None
+    # Description:
+    #     Makes the current stream wait for that layer's staging copy, if one was queued.
+    def wait(self, layer: int) -> None:
+        ev = self.ready.pop(layer, None)
+        if ev is not None:
+            torch.cuda.current_stream().wait_event(ev)

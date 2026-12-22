@@ -146,6 +146,7 @@ class Engine:
             if stop or tok in eos or len(out) == max_new_tokens:
                 break
             logits = self.decode_logits(nxt, kv)
+        self.runtime.drain_async()  # sync-free decode: finish the cache bookkeeping
         self.cache.streams.synchronize()
         m.decode_s += time.perf_counter() - t0
         m.tokens += len(out)

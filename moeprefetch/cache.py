@@ -445,6 +445,14 @@ class ExpertCache:
             self._want(key, self.visits[key[0]] + 1)  # likely reused at this layer's next visit
             self._touch(key)
 
+    # Function: all_on_device
+    # Params:
+    #     none
+    # Returns:
+    #     bool: True if every expert is in a device slot (then nothing ever needs prefetching).
+    def all_on_device(self) -> bool:
+        return len(self.dev_lru) == len(self.layout.moe_layers) * self.layout.num_experts
+
     # Function: enable_table
     # Params:
     #     none
@@ -452,7 +460,7 @@ class ExpertCache:
     #     bool: True if the table is now maintained (CUDA, and the RAM tier holds every expert).
     # Description:
     #     For sync-free decode (TableDecoder). Reads every expert not yet in RAM into the host
-    #     tier (once; no device installs), then builds table[layer, expert] = byte address of
+    #     tier (once), copies experts into any free device slots, then builds table[layer, expert] = byte address of
     #     its record: the VRAM slot if resident, else its pinned RAM row. From then on every
     #     install / eviction updates it (stream-ordered, see _install and _dev_alloc), so any
     #     expert is always readable from the GPU. Needs host_slots >= all experts (host rows are
@@ -474,6 +482,11 @@ class ExpertCache:
                 wait([f for _, f in self.inflight.values()], return_when=FIRST_COMPLETED)
                 self._poll()
         self.drain()
+        for key in keys:  # free VRAM slots cost nothing: fill them (all experts, if they fit)
+            if not self.dev_free:
+                break
+            if key not in self.dev_lru:
+                self._install(key, demand=False)
         rows = max(L.moe_layers) + 1
         host = torch.zeros((rows, L.num_experts), dtype=torch.int64)
         for (l, e) in keys:

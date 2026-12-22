@@ -302,13 +302,24 @@ class Runtime:
 
     def _run_syncfree(self, dec, layer, h, topi, topw, residual):
         with label(self, "moe.predictor_queue"):
-            queued = self.predictor.queue(layer, residual, self.decoding)
+            queued = self.syncfree_queue(layer, residual)
             self.stage_after(layer, queued)
         with label(self, "moe.expert_matmul"):
             self.stage_wait(layer)
             out = self.syncfree_experts(dec, layer, h, topi, topw)
         self.syncfree_finish(layer, topi, queued, residual)
         return out
+
+    # Function: syncfree_queue
+    # Params:
+    #     layer (int), residual (Tensor | None): as in run_experts.
+    # Returns:
+    #     Tensor | None: the predictor's queued guess, or None when every expert is already in
+    #     VRAM (nothing to prefetch: skip its kernels, staging and bookkeeping).
+    def syncfree_queue(self, layer, residual):
+        if self.cache.all_on_device():
+            return None
+        return self.predictor.queue(layer, residual, self.decoding)
 
     # Function: syncfree_experts
     # Params:
@@ -445,6 +456,10 @@ class Runtime:
         keys = [(layer, e) for e in experts]
         cache.begin_layer(layer, keys)
         cache.use_async(keys, staged)
+        if cache.all_on_device():  # nothing to prefetch; the predictor would only cost time
+            self.predicted.pop(layer, None)
+            cache.unprotect()
+            return
         if self.decoding:
             m = cache.metrics
             if staged:

@@ -118,6 +118,7 @@ run time:
 | `moeprefetch/adapters.py` | Per-architecture names and rules (OLMoE, Qwen2-MoE, Mixtral, GraniteMoE) |
 | `moeprefetch/convert.py` | HF checkpoint → store (optionally NF4) |
 | `moeprefetch/quant.py` | NF4 levels, quantize, nibble packing, `Dequantizer` |
+| `moeprefetch/qlinear.py` | Quantized resident weights (`--resident-quant`): `QuantLinear` (NF4 / int8, fused GEMV for decode, exact dequant + `F.linear` otherwise), `PinnedEmbedding` (table in pinned RAM) |
 | `moeprefetch/store.py` | `StoreLayout` (index.json), `ExpertStore` (record reads, page-cache bypass) |
 | `moeprefetch/device.py` | Device choice, `Streams` (CUDA copy stream + events; no-ops on CPU/MPS) |
 | `moeprefetch/cache.py` | `ExpertCache`: VRAM + RAM tiers, async disk reads, eviction policy |
@@ -1374,6 +1375,72 @@ Depth 2 (63.7 / 39.7) and extra=2 (63.2 / 37.1, more wasted copies) were no bett
 default predictor stays `lookahead:depth=1,min_prob=0,extra=0`. Tokens identical to `none`.
 Profile (`profile-gpustage`, default budgets): 15.7 ms per token; `_stage_copy` 3.4 ms of GPU
 time of which ~2.7 ms overlaps other kernels; bf16 GEMVs still 7.1 ms (the next lever).
+
+### Quantized resident weights (2026-12-21, `qlinear.py`, `--resident-quant`)
+
+After sync-free decode and staging, the biggest GPU cost was the bf16 weights every token reads:
+attention q/k/v/o, Qwen's 5632-wide shared expert and lm_head (~3 GB per token, 7.1 of 15.7 ms).
+They also took ~3.7 GB of VRAM, so only 1069 of 1440 NF4 experts fit.
+
+| Weights (Qwen) | before | `--resident-quant nf4` |
+|---|---|---|
+| attention q/k/v/o (24 layers) | bf16 0.8 GB | NF4 0.23 GB |
+| shared expert gate/up/down | bf16 1.66 GB | NF4 0.47 GB |
+| lm_head 151936 × 2048 | bf16 0.62 GB | int8 per row 0.31 GB |
+| embedding table | bf16 0.62 GB in VRAM | pinned RAM (one 4 KB row read per token) |
+| norms, routers, shared-expert gate | bf16 | bf16 (tiny; routers decide which experts run) |
+
+* **`QuantLinear`** replaces `nn.Linear` in place, so HF's forward and `DecodeStep` use it
+  unchanged. NF4 reuses the expert format (codes + float32 absmax per 64 weights, flat element
+  order); int8 has one float32 scale per output row (`max|w| / 127`). Decode (one token, CUDA):
+  a fused GEMV (`_nf4_gemv` reuses `_row_dot`; `_int8_gemv`) reads the codes and rounds each
+  weight and output like the exact path. Otherwise (prefill, `MOE_NF4_EXACT=1`): dequantize and
+  `F.linear`, **equal to HF with the dequantized weights** (`tests/test_qlinear.py`). lm_head's
+  exact path dequantizes 32768 rows at a time.
+* **`PinnedEmbedding`**: `_pinned_gather` copies the token's row from pinned RAM over PCIe
+  (bitwise exact).
+* **Loading** (`load_offloaded_model(resident_quant=)`): the skeleton is built first;
+  `quant_targets` picks the linears; `_quantized_resident_gb` gives `default_budgets` the smaller
+  resident size, so the freed VRAM goes to expert slots; empty `QuantLinear` / `PinnedEmbedding`
+  shells are swapped in **before** `to_empty`, so the bf16 weights never touch the GPU; each weight
+  is quantized on the GPU while loading (~3 s for Qwen).
+* **Free slots are filled:** `enable_table` copies experts into any free device slot, and when
+  every expert is resident (`cache.all_on_device()`) the runtime skips the predictor's kernels,
+  staging and bookkeeping: there is nothing left to prefetch.
+
+Qwen NF4, default budgets, everything else unchanged (separate processes for the resident
+format; predictors in one process):
+
+| | bf16 resident | **NF4 resident** | int8 resident |
+|---|---|---|---|
+| experts in VRAM | 1069 / 1440 | **1440 / 1440** | 1440 / 1440 |
+| decode tok/s (lookahead, default; same-process predictor A/B) | 66.2 | **102.4** | **102.3** |
+| GPU memory used on the card | 10.6 GiB | 10.4 GiB | 10.9 GiB |
+
+**Quality** (`main.py quality`, 6 prompts × 64 tokens, teacher-forced on the bf16 model's text):
+
+| vs bf16 model | KL | top-1 | perplexity (bf16 1.366) |
+|---|---|---|---|
+| NF4 experts, bf16 resident | 0.0214 | 95.1% | 1.383 |
+| NF4 experts + **NF4 resident** | 0.0606 | 93.2% | 1.437 |
+| NF4 experts + **int8 resident** | **0.0205** | 95.6% | 1.375 |
+
+4-bit attention / shared expert triples the KL; **int8 adds nothing measurable at the same speed**
+(the int8 GEMV reaches ~470 GB/s, so its extra 0.4 GB per token costs little). **`--resident-quant int8` is the default** for generate / bench / profile / chat / suite (`none` turns it
+off); `load_offloaded_model` and `Engine` default to bf16 resident weights (exact vs HF).
+
+Suite (`suite-resq-qwen-20261221`, 18 prompts, 7 GB RAM tier; reference = NF4 with bf16 resident):
+NF4 66.2 tok/s, + int8 resident 89.9 (KL 0.0014, hit rate 0.94: loaded third in one process, so
+less VRAM was free and not every expert fit), + NF4 resident 103.4 (KL 0.0178). Accuracy 12/13
+for all three. LM Studio Q4_K_M on the same prompts, rerun on a clean GPU with `-c 8192`:
+**188.6 tok/s**, accuracy 11/13 (the earlier 144 came from server-log medians on a GPU that later
+hung).
+
+Profile (`profile-resq`, NF4 resident, `none`): 9.7 ms per token (102.8 tok/s), GPU busy 9.0 ms:
+resident NF4 GEMVs 3.2 ms (~220 GB/s), routed experts 3.3 ms (~130 GB/s), int8 lm_head 0.66 ms
+(~470 GB/s), the rest small kernels. **Next:** the NF4 GEMV kernels run at a third to a half of
+the card's bandwidth (the int8 one shows what's possible): per-group scale loads, 32-bit code
+loads, better tiling.
 
 ### Predictor overhead (2026-12-21, #6)
 

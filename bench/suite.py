@@ -39,12 +39,13 @@ import traceback
 from pathlib import Path
 
 from moeprefetch.predictors import DEFAULT_PREDICTOR
+from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, resident_quant
 
 HERE = Path(__file__).parent
 
 # variant option -> parser
 VARIANT_KEYS = {"store": str, "hf": str, "predictor": str, "kv": float, "gpu": float, "host": float,
-                "exact": int}
+                "exact": int, "rq": str}
 
 SUMMARY_COLS = ["variant", "kind", "format", "predictor", "kv_gpu_gb", "gpu_budget", "error",
                 "load_s", "peak_vram_gb", "ram_gb", "prompts", "prompt_tokens", "new_tokens",
@@ -84,7 +85,7 @@ def parse_variant(spec: str) -> dict:
         v[key] = VARIANT_KEYS[key](val.strip())
     if ("store" in v) == ("hf" in v):
         raise ValueError(f"variant {spec!r}: needs exactly one of store= or hf=")
-    if "hf" in v and {"predictor", "kv", "host", "exact"} & v.keys():
+    if "hf" in v and {"predictor", "kv", "host", "exact", "rq"} & v.keys():
         raise ValueError(f"variant {spec!r}: hf variants only take gpu=")
     v["kind"] = "hf" if "hf" in v else "offload"
     return v
@@ -246,13 +247,17 @@ class OffloadRunner:
         self.engine = Engine(v["store"], device=args.device, predictor=v.get("predictor", DEFAULT_PREDICTOR),
                              gpu_expert_gb=v.get("gpu", args.gpu_gb),
                              host_expert_gb=v.get("host", args.host_gb), workers=args.workers,
-                             bypass_page_cache=not args.page_cache, kv_gpu_gb=v.get("kv"))
+                             bypass_page_cache=not args.page_cache, kv_gpu_gb=v.get("kv"),
+                             resident_quant=resident_quant(v.get("rq", getattr(args, "resident_quant", DEFAULT_RESIDENT_QUANT))))
         self.device = self.engine.device
         cache = self.engine.cache
         layout = cache.layout
         if v.get("exact"):
             self.engine.runtime.nf4_fused = False  # NF4: unpack + F.linear (bitwise exact)
         fmt = layout.quant or layout.dtype
+        rq = resident_quant(v.get("rq", getattr(args, "resident_quant", DEFAULT_RESIDENT_QUANT)))
+        if rq:
+            fmt += f"+res-{rq}"
         if layout.quant and not self.engine.runtime.nf4_fused:
             fmt += "-exact"
         self.info = {"format": fmt,
@@ -825,6 +830,8 @@ def main(argv=None):
     p.add_argument("--gpu-gb", type=float, help="default expert VRAM budget for offloaded variants")
     p.add_argument("--host-gb", type=float, help="default expert RAM tier for offloaded variants")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (disk reads look free)")
+    p.add_argument("--resident-quant", choices=["int8", "nf4", "none"], default=DEFAULT_RESIDENT_QUANT,
+                   help="non-expert weights of offloaded variants without their own rq= (default int8; none = bf16)")
     p.add_argument("--out", help="results directory (default bench/results/suite-<time>)")
     p.add_argument("--db", help="dashboard database URL (default: $MOE_DB_URL or the compose Postgres)")
     p.add_argument("--no-db", action="store_true", help="don't write the dashboard database")

@@ -1,6 +1,5 @@
 """Compare the outputs of two stores of the same model (e.g. bf16 vs NF4).
 
-  python main.py quality --store D:/store/qwen15moe --store-b D:/store/qwen15moe-nf4
   python -m bench.quant_quality --store store/granite --store-b store/granite-nf4 --limit 4
 
 Store A is the reference. For each prompt, A greedily generates a continuation; then both

@@ -14,6 +14,8 @@ import json
 import time
 from pathlib import Path
 
+from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, resident_quant
+
 HERE = Path(__file__).parent
 
 
@@ -60,7 +62,8 @@ def run_config(store, predictor, fraction, prompts, args) -> dict:
     host_slots = int(args.host_gb * 2**30 // layout.payload_bytes)  # host_gb * 2^30 / expert bytes
     engine = Engine(store, device=args.device, predictor=predictor, device_slots=slots,
                     host_slots=host_slots, workers=args.workers, bypass_page_cache=not args.page_cache,
-                    kv_gpu_gb=getattr(args, "kv_gpu_gb", None))
+                    kv_gpu_gb=getattr(args, "kv_gpu_gb", None),
+                    resident_quant=resident_quant(getattr(args, "resident_quant", "none")))
     for item in prompts:
         engine.generate_ids(engine.encode(item["prompt"]), args.max_new_tokens, stop_at_eos=False)
     row = {"predictor": predictor, "budget": fraction, "device_slots": slots,
@@ -120,6 +123,8 @@ def main(argv=None) -> None:
     p.add_argument("--host-gb", type=float, default=0.0, help="host RAM tier for experts (0 = staging only)")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (not a fair test)")
     p.add_argument("--kv-gpu-gb", type=float, help="VRAM budget for the KV cache (default: no limit)")
+    p.add_argument("--resident-quant", choices=["int8", "nf4", "none"], default=DEFAULT_RESIDENT_QUANT,
+                   help="non-expert weights: attention / shared experts int8 (default, no measurable quality loss) or nf4 (3x the KL), lm_head int8, embedding in RAM; none = bf16")
     p.add_argument("--out", default=str(HERE / "results" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.csv"))
     args = p.parse_args(argv)
 

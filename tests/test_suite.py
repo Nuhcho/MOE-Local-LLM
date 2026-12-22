@@ -94,7 +94,9 @@ def run_suite(tiny, extra, out):
     argv = ["--variant", f"ref:store={store}", "--variant", f"kv0:store={store},kv=0",
             "--variant", f"noprefetch:store={store},predictor=none", "--variant", f"nf4:store={nf4}",
             "--variant", f"hf:hf={root / 'hf'}", "--prompts", str(prompts), "--device", "cpu",
-            "--workers", "2", "--out", str(out), *extra]
+            "--workers", "2", "--out", str(out),
+            "--resident-quant", "none",  # exactness vs plain HF needs bf16/fp32 resident weights
+            *extra]
     return suite.main(argv)
 
 

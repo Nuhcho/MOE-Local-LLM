@@ -349,7 +349,7 @@ class DecodeStep:
                         self.exp = [_Graph(lambda l=l: self._experts(l), self, self.c_pool)
                                     for l in range(len(self.layers))]
                     with label(rt, "moe.block"):
-                        queued = rt.predictor.queue(l, rt.residuals[l], rt.decoding)
+                        queued = rt.syncfree_queue(l, rt.residuals[l])
                         rt.stage_after(l, queued)
                         rt.stage_wait(l)
                         self.exp[l]()

@@ -228,3 +228,16 @@ def test_staging_ring_under_churn_with_graphs(tmp_path, monkeypatch):
             _check_table(e.cache)
         e.cache.close()
     assert outs[True] == outs[False]
+
+
+def test_all_experts_fit_preloads_and_skips_the_predictor(tmp_path):
+    store = _store("qwen2_moe", tmp_path)
+    toks, logits, rt = _decode(store, syncfree=True, predictor=LA.format(1, 0), device_slots=10_000)
+    c, m = rt.cache, rt.cache.metrics
+    assert c.all_on_device()  # enable_table filled every free slot
+    _check_table(c)
+    assert m.pred_demand == 0 and m.prefetch_issued == 0  # predictor work skipped entirely
+    c.close()
+    ref_toks, ref_logits, rt = _decode(store, syncfree=True, predictor="none", device_slots=10_000)
+    rt.cache.close()
+    assert toks == ref_toks and torch.equal(logits, ref_logits)

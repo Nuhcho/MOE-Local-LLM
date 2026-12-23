@@ -8,11 +8,12 @@ import torch
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from . import decode_attn
 from .adapters import get_adapter
 from .cache import ExpertCache, slots_for_budget
 from .device import pick_device
 from .metrics import Metrics
-from .qlinear import PinnedEmbedding, QuantLinear, quant_targets, quantized_bytes
+from .qlinear import PinnedEmbedding, QuantLinear, parse_spec, quant_targets, quantized_bytes
 from .moe_block import OffloadedMoEBlock, Runtime
 from .predictors import ModelContext, Predictor, make_predictor
 from .store import ExpertStore
@@ -120,8 +121,7 @@ def load_offloaded_model(
     resident_quant: str | None = None,
 ):
     store_dir = Path(store_dir)
-    if resident_quant not in (None, "nf4", "int8"):
-        raise ValueError(f"resident_quant must be None, 'nf4' or 'int8', not {resident_quant!r}")
+    resident_quant = parse_spec(resident_quant)  # group -> mode, or None (raises on a bad value)
     device = device if isinstance(device, torch.device) else pick_device(device)
     store = ExpertStore(store_dir, bypass_page_cache=bypass_page_cache)
     layout = store.layout
@@ -136,7 +136,7 @@ def load_offloaded_model(
     targets, resident_gb = [], None
     if resident_quant:
         targets = quant_targets(model, layout.moe_layers, adapter.moe_attr, resident_quant)
-        resident_gb = _quantized_resident_gb(store_dir, model, targets, resident_quant, dtype, tied)
+        resident_gb = _quantized_resident_gb(store_dir, model, targets, dtype, tied)
     dev_gb, host_gb = default_budgets(device, store, kv_gpu_gb, resident_gb)
     dev_gb = gpu_expert_gb if gpu_expert_gb is not None else dev_gb
     host_gb = host_expert_gb if host_expert_gb is not None else host_gb
@@ -158,9 +158,9 @@ def load_offloaded_model(
         for i in layout.moe_layers:
             setattr(layers[i], adapter.moe_attr, OffloadedMoEBlock(i, config, adapter, runtime))
         if resident_quant:  # empty shells now, so the bf16 weights are never allocated on the GPU
-            for name in targets:
+            for name, mode in targets.items():
                 lin = model.get_submodule(name)
-                _set_submodule(model, name, QuantLinear(lin.in_features, lin.out_features, resident_quant, runtime))
+                _set_submodule(model, name, QuantLinear(lin.in_features, lin.out_features, mode, runtime))
             emb = model.model.embed_tokens
             model.model.embed_tokens = PinnedEmbedding(emb.num_embeddings, emb.embedding_dim)
             lm = model.lm_head
@@ -195,6 +195,8 @@ def load_offloaded_model(
     with torch.device(device):
         model.model.rotary_emb = type(model.model.rotary_emb)(config=config)
     model.eval()
+    if device.type == "cuda" and decode_attn.register():  # split-K kernel for single-token bf16 decode
+        model.config._attn_implementation = decode_attn.NAME
 
     for i in layout.moe_layers:
         block = getattr(layers[i], adapter.moe_attr)
@@ -217,15 +219,15 @@ def _set_submodule(model, name: str, new) -> None:
 
 # Function: _quantized_resident_gb
 # Params:
-#     store_dir (Path), model (meta HF model), targets (list[str]), mode (str), dtype, tied (bool).
+#     store_dir (Path), model (meta HF model), targets (dict name -> "nf4" / "int8"), dtype, tied (bool).
 # Returns:
 #     float: GiB the resident weights take on the GPU once quantized: resident.safetensors
 #     minus the quantized weights' original size, plus their codes + scales; the embedding
 #     table moves to pinned RAM, lm_head becomes int8.
-def _quantized_resident_gb(store_dir, model, targets, mode, dtype, tied) -> float:
+def _quantized_resident_gb(store_dir, model, targets, dtype, tied) -> float:
     size = (store_dir / "resident.safetensors").stat().st_size
     el = torch.empty((), dtype=dtype).element_size()
-    for name in targets:
+    for name, mode in targets.items():
         w = model.get_submodule(name).weight
         size += quantized_bytes(tuple(w.shape), mode) - w.numel() * el
     emb, lm = model.model.embed_tokens.weight, model.lm_head.weight

@@ -1566,6 +1566,63 @@ between graphs B and C. Capturing them in the graphs is the next step. Benchmark
 several engines in one process run out of VRAM and spill into shared memory (very slow); use one
 process per engine.
 
+### Decode speedups (2026-12-22, branch `decode-speedups`)
+
+Five changes, each measured on its own (Qwen NF4, RTX 4070 SUPER):
+
+* **Fused router** (`fused_ops.route_softmax_topk`, used by `OffloadedMoEBlock.route` for
+  `softmax_topk` models): softmax over E, top-k and the renormalization in one launch (was ~5).
+  Bitwise equal to torch: it replicates `softmax_warp_forward` (lane l holds elements it·WS+l,
+  per-lane sums in order, xor butterfly, libdevice `expf`, IEEE division) and the 4-way sum order
+  `(w0+w2)+(w1+w3)`; ties pick the lowest index (torch's order differs, but tied weights are
+  equal). 21,000 random cases, 0 mismatches. `MOE_NO_FUSED_ROUTE=1` turns it off.
+* **Lookahead glue in graphs** (`DecodeStep._stage`): with GPU staging and not every expert in
+  VRAM, the folded-router guess (`Runtime.queue_guess`: `predictor.queue` + `guess_buf` copy) is
+  a graph G per layer in graph C's pool, and the staging copy (`Stager.copy`) is a graph S
+  replayed on `Stager.stream` with its own pool, synced by reusable events (`ev_g`, `ev_s`).
+  `Stager.stage` calls `guess.record_stream(self.stream)`: without it the allocator reused the
+  guess under the side stream (illegal address, ~1 run in 3).
+* **Resident mixes** (`qlinear.parse_spec`): `--resident-quant int8,shared=nf4` etc. Groups
+  `attn` / `shared` / `mlp` (dense MLP layers; Qwen has none), each `int8` / `nf4` / `none`.
+* **NF4 GEMV inner loop** (`nf4_kernel._row_dot_g`, shared by the expert kernels and
+  `qlinear._nf4_gemv`). A probe kernel that only loads the bytes reached 481 GB/s; ours ran at
+  ~265. Not the level lookup (linear int4 was as slow) but (a) the 3D `tl.reshape` that broadcast
+  each group's scale (Triton compiled it into shuffles; the scale is now indexed per byte, row·K/G
+  + j // (G/2)), (b) masks on the level lookups (masked bytes are 0, a valid index, with scale 0),
+  and (c) the per-weight bf16 rounding (`w.to(bf16).to(float32)`), dropped by user decision:
+  weights stay fp32, the scale multiplies both products of a byte once. Quality, teacher-forced
+  decode path, 8 prompts × 64 tokens: KL vs the exact path 0.00072 → 0.00069 (int8 resident),
+  vs bf16 0.0208 → 0.0203: noise. GEMV 5632×2048: 24.4 → ~20 µs (int8: 28.8). Gate/up tile now
+  `(8, 256, 2, 3)`.
+* **Split-K decode attention** (`decode_attn.py`, registered as HF attention `moe_decode` on
+  CUDA): SDPA gives each head one block (16 of 56 SMs at 3k tokens, 124 µs per layer). Here each
+  head's context is cut into SPLITS chunks (≈128 programs), each does an online softmax, and the
+  last program of a head to finish (per-head atomic counter, acq_rel) combines the chunks in a
+  fixed order: one launch, deterministic, bitwise equal to the earlier two-kernel version.
+  58 µs per layer at 3k, 145 at 8k (SDPA 317). Used for bf16 single-token steps with ≥768 tokens
+  (SDPA is faster below: 25 vs 38 µs at 512); everything else calls HF's sdpa. Not bitwise equal
+  to SDPA (a deliberate exception, like NF4 decode); `DecodeStep == model()` stays bitwise.
+  `MOE_NO_DECODE_ATTN=1` turns it off.
+
+Same machine, one engine per process, 3 alternating runs, 4 prompts × 160 tokens (3k: one prompt,
+128 tokens), int8 resident unless noted, decode tok/s. "round" = the branch before dropping the
+per-weight rounding:
+
+| case | main (848a6af) | round | branch |
+|---|---|---|---|
+| all experts in VRAM, none | 138.1 | 143.0 | 143.2 |
+| all in VRAM, `int8,shared=nf4` (KL 0.033) | — | 161.6 | **163.2** |
+| all in VRAM, `nf4` (KL 0.059) | — | 168.3 | **172.1** |
+| ~5% outside VRAM, none | 129.2 | 128.4 | 128.0 |
+| ~5%, lookahead | 110.6 | 125.0 | **128.2** |
+| ~20% outside VRAM, none | 98.9 | 100.2 | 99.3 |
+| ~20%, lookahead | 98.5 | 109.1 | **109.9** |
+| 3k context (SDPA / split-K) | 103.3 | — | 105.6 / **126.6** |
+
+Lookahead now matches `none` with few experts missing and beats it by 11% at 20%. A whole-token
+CUDA graph was ruled out first: with every expert in VRAM the GPU is idle only ~0.15 ms per
+token. Open: the real NF4 GEMV (20.0 µs) still trails the probe kernel (17.1 µs) on the same data.
+
 ### Predictor overhead (2026-12-21, #6)
 
 Before, `lookahead` cost ~9 launches per layer (norm, matmul, float, softmax, top-k) plus its own

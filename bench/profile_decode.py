@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 
 from moeprefetch.predictors import DEFAULT_PREDICTOR
-from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, resident_quant
+from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, check_spec, resident_quant
 
 HERE = Path(__file__).parent
 LABELS = ["moe.block", "moe.route", "moe.route_sync", "moe.prefetch_urgent", "moe.predictor",
@@ -189,7 +189,7 @@ def main(argv=None):
     p.add_argument("--gpu-expert-gb", type=float, help="VRAM for experts (default: default_budgets)")
     p.add_argument("--host-expert-gb", type=float, help="RAM for experts (default: default_budgets)")
     p.add_argument("--kv-gpu-gb", type=float)
-    p.add_argument("--resident-quant", choices=["int8", "nf4", "none"], default=DEFAULT_RESIDENT_QUANT,
+    p.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT,
                    help="non-expert weights: attention / shared experts int8 (default, no measurable quality loss) or nf4 (3x the KL), lm_head int8, embedding in RAM; none = bf16")
     p.add_argument("--device", default="auto")
     p.add_argument("--workers", type=int, default=4)

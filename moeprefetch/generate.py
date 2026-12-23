@@ -173,8 +173,11 @@ class Engine:
             ok = graphs_enabled(self.device) and supported(self.model, self.config) is None
             self._step = DecodeStep(self.model, self.runtime, self.config, graphs=True) if ok else False
         if self._step:
-            return self._step(nxt.view(1, 1), kv)
-        return self.model(input_ids=nxt.view(1, 1), past_key_values=kv, use_cache=True).logits[:, -1]
+            logits = self._step(nxt.view(1, 1), kv)
+        else:
+            logits = self.model(input_ids=nxt.view(1, 1), past_key_values=kv, use_cache=True).logits[:, -1]
+        self.runtime.end_token()  # sync-free: rebalance the VRAM set every few tokens
+        return logits
 
     # Function: generate
     # Params:

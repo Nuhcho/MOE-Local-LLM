@@ -277,3 +277,68 @@ def test_all_experts_fit_preloads_and_skips_the_predictor(tmp_path):
     ref_toks, ref_logits, rt = _decode(store, syncfree=True, predictor="none", device_slots=10_000)
     rt.cache.close()
     assert toks == ref_toks and torch.equal(logits, ref_logits)
+
+
+# ---- usage counters, GPU-side metrics and rebalancing (#31) -----------------------------------
+
+@pytest.mark.parametrize("predictor", ["none", "lookahead:depth=1,min_prob=0,extra=0"])
+def test_gpu_metrics_equal_the_readback_path(predictor, tmp_path):
+    # route_stats counts on the GPU what _process_routing counts from the per-layer readback
+    store = _store("qwen2_moe", tmp_path)
+    # host_hits is left out: with the readback, an expert the prefill's last install is still
+    # copying counts as late_prefetch or host hit depending on timing (both are RAM reads)
+    keys = ("lookups", "device_hits", "prefetch_issued", "prefetch_used", "prefetch_wasted",
+            "pred_demand", "pred_hits")
+    runs = {}
+    for gpu in (True, False):
+        def patch(rt, gpu=gpu):
+            rt.rebalance = False
+            if not gpu:
+                rt._gpu_routing = lambda: False
+        toks, _, rt = _decode(store, syncfree=True, predictor=predictor, steps=16, device_slots=2, patch=patch)
+        m = rt.cache.metrics
+        runs[gpu] = (toks, {k: getattr(m, k) for k in keys})
+        if gpu:
+            assert not rt._pending and rt.counts.sum() > 0  # no readback; usage was counted
+        rt.cache.close()
+    assert runs[True] == runs[False]
+    assert runs[True][1]["device_hits"] < runs[True][1]["lookups"]  # a partial VRAM set: the comparison means something
+
+
+@pytest.mark.parametrize("predictor", ["none", "lookahead:depth=1,min_prob=0,extra=0", "combined"])
+def test_rebalancing_never_changes_tokens_and_tracks_the_table(predictor, tmp_path, monkeypatch):
+    monkeypatch.delenv("MOE_NO_GRAPHS", raising=False)
+    store = _store("qwen2_moe", tmp_path)
+    outs = {}
+    for on in (True, False):
+        e = Engine(store, device="cuda", predictor=predictor, device_slots=3, host_slots=10_000, workers=2)
+        rt = e.runtime
+        rt.rebalance = on
+        rt.rebalance_period, rt.rebalance_hyst, rt.rebalance_margin = 1, 1.0, 0.0  # maximum churn
+        ids = torch.randint(3, 128, (1, 10), generator=torch.Generator().manual_seed(3)).cuda()
+        outs[on] = [e.generate_ids(ids, 30, stop_at_eos=False) for _ in range(2)]
+        _check_table(e.cache)
+        assert (e.metrics.swaps > 0) == on
+        e.cache.close()
+    assert outs[True] == outs[False]
+
+
+def test_rebalance_swaps_hot_ram_experts_for_cold_vram_ones(tmp_path):
+    store = _store("qwen2_moe", tmp_path)
+    model, runtime, config = load_offloaded_model(store, device="cuda", predictor="none", device_slots=3,
+                                                  host_slots=10_000, workers=2)
+    c = runtime.cache
+    assert c.enable_table()
+    layer = c.layout.moe_layers[0]
+    resident = sorted(e for (l, e) in c.dev_lru if l == layer)
+    others = [e for e in range(c.layout.num_experts) if e not in resident and (layer, e) not in c.dev_lru]
+    counts = torch.zeros(c.table.shape)
+    counts[c.layout.moe_layers, :] = 1.0  # everything else lukewarm
+    counts[layer, resident[0]] = 0.0     # coldest resident
+    counts[layer, others[0]] = 10.0      # hottest in RAM
+    counts[layer, others[1]] = 2.5       # below 2·1 + margin 1 = 3 against the next coldest: stays
+    assert c.rebalance(counts, max_swaps=4, hyst=2.0, margin=1.0) == 1
+    assert (layer, others[0]) in c.dev_lru and (layer, resident[0]) not in c.dev_lru
+    assert (layer, others[1]) not in c.dev_lru
+    _check_table(c)
+    c.close()

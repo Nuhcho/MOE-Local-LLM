@@ -224,6 +224,49 @@ if triton is not None:
                 tl.store(dst + offs, tl.load(src + offs, mask=m), mask=m)
 
     @triton.jit
+    def _route_stats(tab_ptr, ids_ptr, sid_ptr, guess_ptr, counts_ptr, stats_ptr, on_ptr, ROW0, E, LO, HI,
+                     K: tl.constexpr, KP: tl.constexpr, NS: tl.constexpr, NSP: tl.constexpr,
+                     NG: tl.constexpr, NGP: tl.constexpr):
+        # One program per MoE layer and token, graph-capturable (no host reads):
+        #   counts[key] += 1 for the K routed experts (usage, for Runtime.end_token's rebalancing)
+        #   and, when on_ptr[0] >= 1, adds this layer's metrics to stats:
+        #   [lookups, device hits (VRAM or staging slot), staged hits, staged experts,
+        #    guess demand, guess hits]; the guess ones only when on_ptr[0] == 2 (as the readback
+        #   path counts them: demand on every layer, hits against the guess for this layer).
+        #   Experts are named by key = layer·E + expert.
+        j = tl.arange(0, KP)
+        jm = j < K
+        ids = tl.load(ids_ptr + j, mask=jm, other=0)
+        keys = ROW0 + ids
+        c = tl.load(counts_ptr + keys, mask=jm, other=0.0)
+        tl.store(counts_ptr + keys, c + 1.0, mask=jm)
+        on = tl.load(on_ptr)
+        if on >= 1:
+            addr = tl.load(tab_ptr + keys, mask=jm, other=0)
+            dev = (addr >= LO) & (addr < HI) & jm
+            staged = tl.zeros((KP,), dtype=tl.int1)
+            issued = 0
+            if NS > 0:
+                s = tl.arange(0, NSP)
+                sid = tl.load(sid_ptr + s, mask=s < NS, other=-1)
+                staged = (tl.max((keys[:, None] == sid[None, :]).to(tl.int32), axis=1) > 0) & jm
+                issued = tl.sum(((sid >= ROW0) & (sid < ROW0 + E)).to(tl.int32))  # this layer's only
+            ghit = 0
+            gdemand = tl.where(on == 2, K, 0)
+            if NG > 0:  # a guess is used once: cleared after being read (-1 = no guess)
+                g = tl.arange(0, NGP)
+                guess = tl.load(guess_ptr + g, mask=g < NG, other=-1)
+                ghit = tl.sum(((tl.max((ids[:, None] == guess[None, :]).to(tl.int32), axis=1) > 0) & jm).to(tl.int32))
+                ghit = tl.where(on == 2, ghit, 0)
+                tl.store(guess_ptr + g, tl.full((NGP,), -1, tl.int64), mask=g < NG)
+            tl.atomic_add(stats_ptr + 0, K)
+            tl.atomic_add(stats_ptr + 1, tl.sum((dev | staged).to(tl.int32)))
+            tl.atomic_add(stats_ptr + 2, tl.sum(staged.to(tl.int32)))
+            tl.atomic_add(stats_ptr + 3, issued)
+            tl.atomic_add(stats_ptr + 4, gdemand)
+            tl.atomic_add(stats_ptr + 5, ghit)
+
+    @triton.jit
     def _moe_gate_up_t(x_ptr, tab_ptr, eid_ptr, levels_ptr, a_ptr, H, I, ROW0, SCALE0,
                        sid_ptr, SBASE, SSTRIDE, NS: tl.constexpr,
                        GROUP: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr, GROUPED: tl.constexpr):
@@ -502,6 +545,27 @@ class TableDecoder:
                                                                      num_warps=tile[2], num_stages=tile[3]),
                  x, out, ne, H, I, False, eids)
         return out
+
+
+# Function: route_stats
+# Params:
+#     table (Tensor int64 [layers, E]): cache.table.  ids (Tensor int64 [k]): routed expert ids.
+#     row0 (int): layer · E.  lo / hi (int): the device tier's byte range.
+#     counts (Tensor float32 [layers, E]): usage counters (bumped).
+#     stats (Tensor int64 [6]), on (Tensor int32 [1]): metrics, added only while on[0] == 1.
+#     stage ((ids, base, stride, n) | None): the layer's Stager set.  guess (Tensor [n] | None):
+#         the predictor's guess for this layer (expert ids).
+# Returns:
+#     None
+# Description:
+#     One launch, no host reads: DecodeStep records it into graph C after the experts.
+def route_stats(table, ids, row0, lo, hi, counts, stats, on, stage=None, guess=None):
+    k = ids.numel()
+    sid, ns = (stage[0], stage[3]) if stage is not None else (ids, 0)
+    g, ng = (guess, guess.numel()) if guess is not None else (ids, 0)
+    _route_stats[(1,)](table, ids, sid, g, counts, stats, on, row0, table.shape[1], lo, hi,
+                       K=k, KP=triton.next_power_of_2(k), NS=ns, NSP=triton.next_power_of_2(max(ns, 1)),
+                       NG=ng, NGP=triton.next_power_of_2(max(ng, 1)), num_warps=1)
 
 
 class Stager:

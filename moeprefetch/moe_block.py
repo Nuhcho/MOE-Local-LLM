@@ -102,6 +102,16 @@ class Runtime:
         self.gpu_stage = os.environ.get("MOE_NO_GPU_STAGE", "") in ("", "0")
         self._stager = None  # Stager; False = not possible with this predictor / cache
         self._no_stage = None  # (table, predictor) that _stager = False was decided for
+        # Sync-free usage counters and GPU-side metrics (_route_buffers, end_token): the VRAM
+        # set is rebalanced every `rebalance_period` tokens toward the most used experts.
+        self.rebalance = os.environ.get("MOE_NO_REBALANCE", "") in ("", "0")
+        self.rebalance_period, self.rebalance_decay = 4, 0.8  # decay per period: half-life ~12 tokens
+        self.rebalance_swaps, self.rebalance_hyst, self.rebalance_margin = 16, 2.0, 2.0
+        self.counts = self.gstats = self.stats_on = self.guess_buf = None
+        self._stats_flag = 0  # host copy of stats_on
+        self._stats_dirty = False  # route_stats counted something since the last drain
+        self._tok = 0
+        self._counts_host = self._counts_ev = None
 
     # Function: begin_request
     # Params:
@@ -284,7 +294,57 @@ class Runtime:
             self._table_dec = False
             return None
         self._table_dec = nf4_kernel.TableDecoder(cache.layout, cache.table, cache.dequant.levels)
+        self._route_buffers()
         return self._table_dec
+
+    # Function: _route_buffers
+    # Params:
+    #     none
+    # Returns:
+    #     None
+    # Description:
+    #     (Re)creates the sync-free GPU buffers for the current cache table, outside any graph
+    #     capture: usage counters (float32, like the table), metrics [6] with their on/off flag,
+    #     and guess_buf[layer] = the predictor's latest guess for that layer (-1 = none).
+    def _route_buffers(self):
+        t = self.cache.table
+        self.counts = torch.zeros(t.shape, dtype=torch.float32, device=t.device)
+        self.gstats = torch.zeros(6, dtype=torch.int64, device=t.device)
+        self.stats_on = torch.zeros(1, dtype=torch.int32, device=t.device)
+        self._stats_flag = 0
+        n = self.ctx.top_k + getattr(self.predictor, "extra", 0)
+        self.guess_buf = torch.full((t.shape[0], max(n, 1)), -1, dtype=torch.int64, device=t.device)
+        self._counts_host = self._counts_ev = None
+        self._tok = 0
+
+    # Function: _set_stats_flag
+    # Params:
+    #     none
+    # Returns:
+    #     None
+    # Description:
+    #     Before a layer's graph C: tells route_stats whether to count the metrics. 0 = no (the
+    #     host reads the routing back and counts them), 1 = hits only (every expert in VRAM:
+    #     the predictor is skipped), 2 = hits and guesses (demand on every decoded layer, as the
+    #     readback path counts it). Written to the GPU only when it changes.
+    def _set_stats_flag(self):
+        if self.counts is None:
+            return
+        flag = 0 if not self._gpu_routing() else 1 if self.cache.all_on_device() else 2
+        if flag != self._stats_flag:
+            self.stats_on.fill_(flag)
+            self._stats_flag = flag
+
+    # Function: _gpu_routing
+    # Params:
+    #     none
+    # Returns:
+    #     bool: True if the host doesn't need each layer's routing: every expert is in VRAM,
+    #     or the predictor is `none`, or a folded lookahead whose guesses the GPU stages itself.
+    #     Then the GPU counts the metrics (route_stats) and the per-layer readback is skipped.
+    def _gpu_routing(self) -> bool:
+        from .predictors.base import NonePredictor
+        return self.cache.all_on_device() or isinstance(self.predictor, NonePredictor) or bool(self._stager)
 
     # Function: _run_syncfree
     # Params:
@@ -317,9 +377,16 @@ class Runtime:
     #     Tensor | None: the predictor's queued guess, or None when every expert is already in
     #     VRAM (nothing to prefetch: skip its kernels, staging and bookkeeping).
     def syncfree_queue(self, layer, residual):
+        self._set_stats_flag()
         if self.cache.all_on_device():
             return None
-        return self.predictor.queue(layer, residual, self.decoding)
+        queued = self.predictor.queue(layer, residual, self.decoding)
+        if queued is not None and self.guess_buf is not None and queued.dtype == torch.int64:
+            nxts = self.ctx.next_layers(layer, queued.shape[0])  # folded lookahead: [depth, n] ids
+            n = min(queued.shape[1], self.guess_buf.shape[1])
+            for j, t in enumerate(nxts):
+                self.guess_buf[t, :n].copy_(queued[j, :n])
+        return queued
 
     # Function: syncfree_experts
     # Params:
@@ -330,7 +397,17 @@ class Runtime:
     #     GPU work only, no host reads: DecodeStep records it into a CUDA graph.
     def syncfree_experts(self, dec, layer, h, topi, topw):
         st = self._stager  # the decoder sums in ascending id order: the synchronous path's order
-        return dec.run(h, layer, topi.reshape(-1), topw.reshape(-1), st.set_for(layer) if st else None)
+        stage = st.set_for(layer) if st else None
+        ids = topi.reshape(-1)
+        out = dec.run(h, layer, ids, topw.reshape(-1), stage)
+        if self.counts is not None:
+            cache = self.cache
+            lo = cache.dev_buf.data_ptr()
+            guess = self.guess_buf[layer] if getattr(self.predictor, "folded", None) else None
+            nf4_kernel.route_stats(cache.table, ids, layer * dec.E, lo,
+                                   lo + cache.dev_buf.numel() * cache.dev_buf.element_size(),
+                                   self.counts, self.gstats, self.stats_on, stage, guess)
+        return out
 
     # Function: get_stager
     # Params:
@@ -402,13 +479,14 @@ class Runtime:
     #     bookkeeping (_process_routing) of every earlier copy that has landed; past
     #     MAX_PENDING waiting copies it blocks on the oldest.
     def syncfree_finish(self, layer, topi, queued, residual):
-        if queued is None and self.cache.all_on_device():
-            # Every expert is in VRAM and stays there (nothing is evicted, nothing prefetched),
-            # so the host doesn't need the routing: count the hits (top-k ids are distinct) and
-            # skip the copy and the bookkeeping (Qwen NF4: 8.34 -> 7.69 ms per token).
-            self.cache.metrics.device_hits += topi.numel()
-            while self._pending and self._pending[0][1].query():  # copies from before every
-                self._process_routing(self._pending.popleft())    # expert was resident
+        if self._stats_flag:
+            self._stats_dirty = True
+            # The host doesn't need this layer's routing: the GPU counted usage and metrics
+            # (route_stats), the VRAM set changes only in end_token, and guesses are staged on
+            # the GPU. Skip the copy and the bookkeeping (Qwen NF4, all in VRAM: 8.34 -> 7.69
+            # ms per token).
+            while self._pending and self._pending[0][1].query():  # copies from an earlier mode
+                self._process_routing(self._pending.popleft())
             return
         with label(self, "moe.readback"):
             parts = [topi.reshape(-1)]
@@ -501,6 +579,51 @@ class Runtime:
     def drain_async(self) -> None:
         while self._pending:
             self._process_routing(self._pending.popleft())
+        if self._stats_dirty:
+            self._stats_dirty = False
+            lookups, dev, staged, issued, demand, ghits = self.gstats.tolist()  # waits for the GPU
+            if lookups:
+                self.gstats.zero_()
+                m = self.cache.metrics
+                m.device_hits += dev
+                m.host_hits += lookups - dev
+                m.prefetch_issued += issued
+                m.prefetch_used += staged
+                m.prefetch_wasted += issued - staged
+                m.pred_demand += demand
+                m.pred_hits += ghits
+
+    # Function: end_token
+    # Params:
+    #     none
+    # Returns:
+    #     None
+    # Description:
+    #     Called after each decoded token (outside graph capture). In sync-free mode, every
+    #     rebalance_period tokens: hands the counters snapshot taken one period ago to
+    #     cache.rebalance (hot RAM experts in, cold VRAM experts out), takes a new snapshot
+    #     (async copy to pinned RAM) and decays the counters. MOE_NO_REBALANCE=1 turns it off.
+    # Usage:
+    #     runtime.end_token()
+    def end_token(self) -> None:
+        if self.counts is None or not self.rebalance or self.cache.table is None:
+            return
+        self._tok += 1
+        if self._tok % self.rebalance_period:
+            return
+        cache = self.cache
+        if cache.all_on_device():
+            return
+        if self._counts_ev is not None:
+            self._counts_ev.synchronize()  # one period old: long done
+            cache.rebalance(self._counts_host, self.rebalance_swaps, self.rebalance_hyst,
+                            self.rebalance_margin)
+        if self._counts_host is None:
+            self._counts_host = torch.empty(self.counts.shape, dtype=torch.float32, pin_memory=True)
+            self._counts_ev = torch.cuda.Event()
+        self._counts_host.copy_(self.counts, non_blocking=True)
+        self._counts_ev.record()
+        self.counts.mul_(self.rebalance_decay)
 
     # Function: _run_packed
     # Params:

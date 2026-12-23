@@ -25,6 +25,7 @@ class Metrics:
     # predictor accuracy (decode only): of the experts each layer needed, how many were predicted
     pred_demand: int = 0
     pred_hits: int = 0
+    swaps: int = 0  # sync-free rebalancing: experts moved RAM -> VRAM (cache.rebalance)
 
     # KV cache streaming (StreamingKVCache; all zero with the plain DynamicCache)
     kv_steps: int = 0  # forward steps (1 prefill + 1 per decoded token)
@@ -142,6 +143,7 @@ class Metrics:
             "prefetch_issued": self.prefetch_issued,
             "prefetch_precision": round(self.prefetch_precision, 4),
             "pred_recall": round(self.pred_recall, 4),
+            "swaps": self.swaps,
             "gb_read": round(self.bytes_read / 1e9, 3),
             "tokens": self.tokens,
             "prefill_s": round(self.prefill_s, 3),

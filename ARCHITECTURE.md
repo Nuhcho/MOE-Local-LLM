@@ -1308,7 +1308,8 @@ after    [graph B] -> [graph C: sort topi, TableDecoder reads each expert via ca
   (`--host-expert-gb`, the default for Qwen NF4 on 64 GB RAM). Otherwise today's synchronous
   path: disk-bound runs, bf16, prefill, `MOE_NF4_EXACT=1`. `MOE_NO_SYNCFREE=1` turns it off.
 * **No promotion on use** (`cache.promote_on_use = False`): an expert the GPU just read from RAM
-  isn't copied into VRAM as well, which would cross PCIe twice. Only prefetches move experts.
+  isn't copied into VRAM as well, which would cross PCIe twice. Only prefetches and the periodic
+  rebalancing (see "Partial residency", below) move experts.
 
 Same process, Qwen NF4, 7 GB RAM tier, 2 prompts × 96 tokens × 2 rotations, decode tok/s:
 
@@ -1507,8 +1508,63 @@ prompts: 188.6 tok/s, 11/13, so the gap is ~1.3×.
 - Partial residency: with ~4% of experts outside VRAM (the second model loaded in one process),
   lookahead decode drops to ~67 tok/s and is CPU-bound (~14 ms of Python per token in
   bookkeeping, readback and the predictor). That is the regime for models that don't fit.
+  (Addressed next: "Partial residency".)
 - First request: the free VRAM slots fill during the first reply (a 7 GB disk read on Qwen), so a
   short first reply decodes at ~20 tok/s.
+
+### Partial residency (2026-12-22, #31): usage counters and rebalancing
+
+When not every expert fits in VRAM, sync-free decode used to leave the VRAM set at whatever was
+loaded first (no promotion on use), and the host read back every layer's routing for metrics and
+staging bookkeeping. Two changes:
+
+* **Usage counters + metrics on the GPU** (`nf4_kernel.route_stats`, one launch at the end of
+  graph C): `Runtime.counts[layer, E]` (float32) += 1 for each routed expert, and while
+  `stats_on` is set it adds this layer's metrics to `gstats` = [lookups, device hits (VRAM or
+  staging slot), staged hits, staged experts of this layer, guess demand, guess hits]. The
+  predictor's folded-router guess is copied into `guess_buf[next layer]` and cleared once read.
+  `stats_on` (`Runtime._set_stats_flag`): 0 = the host reads routing back as before (CPU-side
+  predictors), 1 = every expert in VRAM (hits only), 2 = predictor `none` or a folded lookahead
+  staged by the GPU. In modes 1/2 `syncfree_finish` skips the readback and the bookkeeping;
+  `drain_async` folds `gstats` into `cache.metrics` (one `.tolist()`, only if something was
+  counted). The counts match the readback path's (`test_gpu_metrics_equal_the_readback_path`).
+* **Rebalancing** (`Runtime.end_token` after each decoded token, `ExpertCache.rebalance`): every
+  `rebalance_period` = 4 tokens, the counters snapshot copied to pinned RAM one period earlier is
+  handed to `rebalance`, a new snapshot is started (async) and the counters decay (×0.8 per
+  period, half-life ~12 tokens). `rebalance` pairs the hottest RAM experts with the coldest VRAM
+  ones and swaps up to 16 pairs while `count_in > 2·count_out + 2` (hysteresis, so experts
+  don't flap). A swap is `_evict` (table back to the RAM row, `dev_used` recorded on the compute
+  stream) + `_install` (copy stream waits for `dev_used`, table switched to VRAM after the
+  copy), so every kernel reads valid bytes and outputs are unchanged
+  (`test_rebalancing_never_changes_tokens_and_tracks_the_table`). `MOE_NO_REBALANCE=1` turns it off.
+
+The policy came from a recorded routing trace (1435 tokens, 1147 of 1440 slots), simulated
+offline; PCIe traffic per token at 4.87 MB per RAM read or swap:
+
+| policy | hit rate | PCIe MB/token |
+|---|---|---|
+| static (before) | 0.805 | 91.0 |
+| promote every miss (LRU) | 0.914 | 80.7 (8.3 swaps/token) |
+| counters, decay, ≤16 swaps, hysteresis 2×+2 | 0.900 | 55.5 (~1.8 swaps/token) |
+| oracle: best fixed set in hindsight | 0.889 | 52.0 |
+
+Qwen NF4 + int8 resident, 4 prompts × 160 tokens after a warmup reply, one engine per process,
+mean of 2 interleaved runs (5% row: 1 run), decode tok/s:
+
+| experts outside VRAM | predictor | before (3f3ae36) | GPU metrics only | + rebalancing |
+|---|---|---|---|---|
+| ~5% (1368 slots) | none | 116.5 | 119.3 | 123.8 |
+| ~5% | lookahead | 95.1 | 110.2 | 107.6 |
+| ~20% (1147) | none | 85.7 | 87.8 | **100.9** (hit 0.81 → 0.87, 2.1 swaps/token) |
+| ~20% | lookahead | 92.1 | 101.6 | **102.4** |
+| ~35% (935) | none | 69.2 | 69.3 | **80.0** (hit 0.63 → 0.74, 3.3 swaps/token) |
+| ~35% | lookahead | 75.8 | 76.9 | **86.1** |
+
+**What's left:** with few experts missing, lookahead is still slower than `none` (107.6 vs
+123.8 at 5%): its folded-router `F.linear` + `topk` + guess copy and the staging copy run eagerly
+between graphs B and C. Capturing them in the graphs is the next step. Benchmarks that load
+several engines in one process run out of VRAM and spill into shared memory (very slow); use one
+process per engine.
 
 ### Predictor overhead (2026-12-21, #6)
 

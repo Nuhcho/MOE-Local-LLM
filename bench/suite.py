@@ -39,7 +39,7 @@ import traceback
 from pathlib import Path
 
 from moeprefetch.predictors import DEFAULT_PREDICTOR
-from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, resident_quant
+from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, check_spec, resident_quant
 
 HERE = Path(__file__).parent
 
@@ -830,7 +830,7 @@ def main(argv=None):
     p.add_argument("--gpu-gb", type=float, help="default expert VRAM budget for offloaded variants")
     p.add_argument("--host-gb", type=float, help="default expert RAM tier for offloaded variants")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (disk reads look free)")
-    p.add_argument("--resident-quant", choices=["int8", "nf4", "none"], default=DEFAULT_RESIDENT_QUANT,
+    p.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT,
                    help="non-expert weights of offloaded variants without their own rq= (default int8; none = bf16)")
     p.add_argument("--out", help="results directory (default bench/results/suite-<time>)")
     p.add_argument("--db", help="dashboard database URL (default: $MOE_DB_URL or the compose Postgres)")

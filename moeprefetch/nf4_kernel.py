@@ -63,8 +63,10 @@ if triton is not None:
     @triton.jit
     def _row_dot(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, K,
                  OUT_TY: tl.constexpr, GROUP: tl.constexpr, BLOCK_P: tl.constexpr):
-        # Σ_k x[k] · w[row, k] in fp32 for BLOCK_N rows of a packed [*, K] weight; each weight
-        # rounded to OUT_TY first, exactly as the unpacked path stores it.
+        # Σ_k x[k] · w[row, k] in fp32 for BLOCK_N rows of a packed [*, K] weight, w = level ·
+        # scale kept in fp32 (the unpacked path rounds each weight to OUT_TY first; not done here
+        # since 2026-12-22: two conversions per weight, ~15% of the kernel, and fp32 is closer to
+        # level · scale). OUT_TY is unused, kept for the callers' signature.
         half = K // 2
         acc = tl.zeros(rows64.shape, dtype=tl.float32)
         for j0 in range(0, half, BLOCK_P):
@@ -75,8 +77,8 @@ if triton is not None:
             e0 = rows64[:, None] * K + 2 * j[None, :]  # flat index of the pair's first weight
             s0 = tl.load(scale_ptr + scale_base + e0 // GROUP, mask=m, other=0.0)
             s1 = tl.load(scale_ptr + scale_base + (e0 + 1) // GROUP, mask=m, other=0.0)
-            w0 = (tl.load(levels_ptr + (byte & 0xF), mask=m, other=0.0) * s0).to(OUT_TY).to(tl.float32)
-            w1 = (tl.load(levels_ptr + (byte >> 4), mask=m, other=0.0) * s1).to(OUT_TY).to(tl.float32)
+            w0 = tl.load(levels_ptr + (byte & 0xF)) * s0  # masked: byte 0 (valid index), scale 0
+            w1 = tl.load(levels_ptr + (byte >> 4)) * s1
             x0 = tl.load(x_ptr + 2 * j, mask=jmask, other=0.0).to(tl.float32)
             x1 = tl.load(x_ptr + 2 * j + 1, mask=jmask, other=0.0).to(tl.float32)
             acc += tl.sum(w0 * x0[None, :] + w1 * x1[None, :], axis=1)
@@ -85,30 +87,27 @@ if triton is not None:
     @triton.jit
     def _row_dot_g(buf_ptr, scale_ptr, levels_ptr, code_base, scale_base, rows64, rmask, x_ptr, K,
                    OUT_TY: tl.constexpr, GROUP: tl.constexpr, BLOCK_P: tl.constexpr):
-        # _row_dot for rows that start on a group boundary (K % GROUP == 0): each group's scale is
-        # loaded once (not once per byte) and broadcast to its GROUP/2 pairs through a reshape.
-        # Same per-weight rounding and per-step partial sums as _row_dot; only the reduction tree
-        # inside a step may differ.
+        # _row_dot for rows that start on a group boundary (K % GROUP == 0): both weights of a
+        # byte share one group, so one scale load per byte instead of two, indexed directly
+        # (row·K/GROUP + j // (GROUP/2)), and the scale multiplies the byte's two products once:
+        # s · (level0 · x0 + level1 · x1). Weights stay fp32 like _row_dot's.
+        # An earlier version broadcast each group's scale through a 3D reshape; Triton turned
+        # that into layout shuffles, and the whole GEMV ran at ~265 GB/s instead of ~370.
         half = K // 2
         GP: tl.constexpr = GROUP // 2  # pairs per group
-        NG: tl.constexpr = BLOCK_P // GP  # groups per step
-        BN: tl.constexpr = rows64.shape[0]
-        acc = tl.zeros((BN,), dtype=tl.float32)
+        acc = tl.zeros(rows64.shape, dtype=tl.float32)
         for j0 in range(0, half, BLOCK_P):
             j = j0 + tl.arange(0, BLOCK_P)
             jmask = j < half
             m = rmask[:, None] & jmask[None, :]
             byte = tl.load(buf_ptr + code_base + rows64[:, None] * half + j[None, :], mask=m, other=0).to(tl.int32)
-            gi = (j0 // GP) + tl.arange(0, NG)
-            gm = rmask[:, None] & (gi < half // GP)[None, :]
-            s = tl.load(scale_ptr + scale_base + rows64[:, None] * (K // GROUP) + gi[None, :], mask=gm, other=0.0)
-            s3 = tl.broadcast_to(tl.reshape(s, (BN, NG, 1)), (BN, NG, GP))
-            b3 = tl.reshape(byte, (BN, NG, GP))
-            w0 = (tl.load(levels_ptr + (b3 & 0xF)) * s3).to(OUT_TY).to(tl.float32)
-            w1 = (tl.load(levels_ptr + (b3 >> 4)) * s3).to(OUT_TY).to(tl.float32)
-            x0 = tl.reshape(tl.load(x_ptr + 2 * j, mask=jmask, other=0.0).to(tl.float32), (1, NG, GP))
-            x1 = tl.reshape(tl.load(x_ptr + 2 * j + 1, mask=jmask, other=0.0).to(tl.float32), (1, NG, GP))
-            acc += tl.sum(tl.reshape(w0 * x0 + w1 * x1, (BN, BLOCK_P)), axis=1)
+            s = tl.load(scale_ptr + scale_base + rows64[:, None] * (K // GROUP) + (j // GP)[None, :], mask=m, other=0.0)
+            # masked bytes are 0, a valid index, and their scale is 0: no mask needed on the lookups
+            l0 = tl.load(levels_ptr + (byte & 0xF))
+            l1 = tl.load(levels_ptr + (byte >> 4))
+            x0 = tl.load(x_ptr + 2 * j, mask=jmask, other=0.0).to(tl.float32)
+            x1 = tl.load(x_ptr + 2 * j + 1, mask=jmask, other=0.0).to(tl.float32)
+            acc += tl.sum((l0 * x0[None, :] + l1 * x1[None, :]) * s, axis=1)
         return acc
 
     @triton.jit
@@ -309,7 +308,7 @@ MAX_EXPERTS = 64  # routed experts per layer and token that one launch handles
 # per layer (4 experts), ~345 / ~300 GB/s. BLOCK_P stays 128 (256 weights per partial sum): the
 # fp32 summation order then stays close to the exact path's (relative error 3.7e-5 vs 1.1e-4
 # with 256 pairs, which would be ~5 us per layer faster).
-GATE_UP_TILE = (8, 128, 1, 3)
+GATE_UP_TILE = (8, 256, 2, 3)
 DOWN_TILE = (8, 128, 1, 3)
 SUM_BLOCK = 1024
 
@@ -622,17 +621,29 @@ class Stager:
     #     Queues the copy on the side stream after everything queued so far on the current
     #     stream (so earlier readers of the set are done), and records when it's finished.
     def stage(self, target: int, guess: torch.Tensor) -> None:
-        s = self.pos[target] % self.sets
-        keys = guess.reshape(-1)[: self.k] + target * self.E
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
-            _stage_copy[(self.PROGS, keys.numel())](self.cache.table, self.cache.host_table, keys, self.ids[s],
-                                                    self.buf[s].data_ptr(), self.stride, self.n_words,
-                                                    self.lo, self.hi, PROGS=self.PROGS, BLOCK=self.BLOCK)
+            self.copy(target, guess)  # its temporaries belong to the side stream
             ev = torch.cuda.Event()
             ev.record(self.stream)
-        keys.record_stream(self.stream)
+        guess.record_stream(self.stream)  # made on the current stream, read on the side stream
         self.ready[target] = ev
+
+    # Function: copy
+    # Params:
+    #     target (int), guess (Tensor int64 [k], CUDA): as in stage.
+    # Returns:
+    #     Tensor: the global keys it copied (keep alive until the copy ran).
+    # Description:
+    #     The copy itself, on the current stream, no events: GPU work only, so DecodeStep can
+    #     record it as a CUDA graph and replay it on self.stream.
+    def copy(self, target: int, guess: torch.Tensor) -> torch.Tensor:
+        s = self.pos[target] % self.sets
+        keys = guess.reshape(-1)[: self.k] + target * self.E
+        _stage_copy[(self.PROGS, keys.numel())](self.cache.table, self.cache.host_table, keys, self.ids[s],
+                                                self.buf[s].data_ptr(), self.stride, self.n_words,
+                                                self.lo, self.hi, PROGS=self.PROGS, BLOCK=self.BLOCK)
+        return keys
 
     # Function: wait
     # Params:

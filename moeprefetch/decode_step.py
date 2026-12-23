@@ -177,8 +177,10 @@ class DecodeStep:
         self.attn_in: list = [None] * len(self.layers)  # attention output (graph B input)
         self.x_in: list = [None] * len(self.layers)  # residual stream entering each layer
         self.checked = False
-        self.c_dec = self.c_stage = self.c_pool = None  # sync-free graphs C: one TableDecoder + Stager
+        self.c_dec = self.c_stage = self.c_pool = self.c_full = None  # sync-free graphs C: TableDecoder + Stager
         self.exp: list = []
+        self.gss: list = []  # graphs G: the lookahead guess, before graph C (with GPU staging)
+        self.stg: dict = {}  # (layer, j) -> graph S: staging copy, replayed on the Stager's stream
 
     # Function: _residual_add
     # Params:
@@ -273,13 +275,6 @@ class DecodeStep:
         topi, topw = block.route(h)
         return x2, h, topi, topw, (block.shared_out(h) if block.has_shared else None)
 
-    # Function: _head
-    # Params:
-    #     none
-    # Returns:
-    #     Tensor [1, vocab]: the next-token logits.
-    # Description:
-    #     Last graph: the last layer's output, final norm, lm_head (Granite: / logits_scaling).
     # Function: _experts
     # Params:
     #     l (int): an MoE layer, in sync-free mode.
@@ -290,6 +285,44 @@ class DecodeStep:
         _, h, topi, topw, _ = self.b_out[l]
         return self.moe_out[l].copy_(self.runtime.syncfree_experts(self.c_dec, l, h, topi, topw))
 
+    # Function: _stage
+    # Params:
+    #     l (int): the MoE layer about to run its experts.  st (Stager).
+    #     queued (Tensor [depth, k]): graph G_l's guess for the next MoE layers.
+    # Returns:
+    #     None
+    # Description:
+    #     Runtime.stage_after with recorded copies: after G_l, the Stager's side stream replays
+    #     graph S (the staging copy for the layer `depth` ahead; the first MoE layer also the
+    #     nearer ones) and records when it's done, so stage_wait makes that layer's graph C wait
+    #     for it. The copy overlaps the next layers' dense work, as in eager mode. S graphs have
+    #     their own pool: they run concurrently with the main stream's graphs.
+    def _stage(self, l, st, queued):
+        rt = self.runtime
+        nxts = rt.ctx.next_layers(l, st.depth)
+        first = l == rt.ctx.moe_layers[0]
+        jobs = [(j, t) for j, t in enumerate(nxts) if j == st.depth - 1 or first]
+        if not jobs:
+            return
+        ev = self.ev_g[l]
+        ev.record()
+        with torch.cuda.stream(st.stream):
+            st.stream.wait_event(ev)
+            for j, t in jobs:
+                g = self.stg.get((l, j))
+                if g is None:
+                    g = self.stg[(l, j)] = _Graph(lambda t=t, j=j: st.copy(t, queued[j]), self, self.s_pool)
+                g()
+                self.ev_s[t].record(st.stream)
+                st.ready[t] = self.ev_s[t]
+
+    # Function: _head
+    # Params:
+    #     none
+    # Returns:
+    #     Tensor [1, vocab]: the next-token logits.
+    # Description:
+    #     Last graph: the last layer's output, final norm, lm_head (Granite: / logits_scaling).
     def _head(self):
         x = self._layer_input(len(self.layers))
         logits = self.model.lm_head(self.model.model.norm(x))
@@ -347,14 +380,25 @@ class DecodeStep:
                 rt.residuals[l] = x2.reshape(-1, x2.shape[-1])
                 dec = rt._table_decoder(h, self.blocks[l].act)
                 if dec and self.graphs:  # sync-free: the routed experts are graph C
-                    st = rt.get_stager()
-                    if dec is not self.c_dec or st is not self.c_stage:
+                    st, full = rt.get_stager(), rt.cache.all_on_device()  # full: no route_stats in C
+                    if dec is not self.c_dec or st is not self.c_stage or full != self.c_full:
                         self.c_dec, self.c_stage, self.c_pool = dec, st, torch.cuda.graph_pool_handle()
-                        self.exp = [_Graph(lambda l=l: self._experts(l), self, self.c_pool)
-                                    for l in range(len(self.layers))]
+                        self.c_full = full
+                        n = len(self.layers)
+                        self.exp = [_Graph(lambda l=l: self._experts(l), self, self.c_pool) for l in range(n)]
+                        self.gss = [_Graph(lambda l=l: rt.queue_guess(l, rt.residuals[l]), self, self.c_pool)
+                                    for l in range(n)]
+                        self.s_pool, self.stg = torch.cuda.graph_pool_handle(), {}
+                        self.ev_g = [torch.cuda.Event() for _ in range(n)]
+                        self.ev_s = [torch.cuda.Event() for _ in range(n)]
                     with label(rt, "moe.block"):
-                        queued = rt.syncfree_queue(l, rt.residuals[l])
-                        rt.stage_after(l, queued)
+                        if st and not full and rt.decoding and rt.ctx.next_layers(l, 1):  # guess + staging as graphs
+                            rt._set_stats_flag()
+                            queued = self.gss[l]()
+                            self._stage(l, st, queued)
+                        else:
+                            queued = rt.syncfree_queue(l, rt.residuals[l])
+                            rt.stage_after(l, queued)
                         rt.stage_wait(l)
                         self.exp[l]()
                         rt.syncfree_finish(l, topi, queued, rt.residuals[l])

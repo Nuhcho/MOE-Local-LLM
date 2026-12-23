@@ -14,7 +14,7 @@ import json
 import time
 from pathlib import Path
 
-from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, resident_quant
+from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, check_spec, resident_quant
 
 HERE = Path(__file__).parent
 
@@ -123,7 +123,7 @@ def main(argv=None) -> None:
     p.add_argument("--host-gb", type=float, default=0.0, help="host RAM tier for experts (0 = staging only)")
     p.add_argument("--page-cache", action="store_true", help="allow the OS page cache (not a fair test)")
     p.add_argument("--kv-gpu-gb", type=float, help="VRAM budget for the KV cache (default: no limit)")
-    p.add_argument("--resident-quant", choices=["int8", "nf4", "none"], default=DEFAULT_RESIDENT_QUANT,
+    p.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT,
                    help="non-expert weights: attention / shared experts int8 (default, no measurable quality loss) or nf4 (3x the KL), lm_head int8, embedding in RAM; none = bf16")
     p.add_argument("--out", default=str(HERE / "results" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.csv"))
     args = p.parse_args(argv)

@@ -27,7 +27,7 @@ import torch
 
 from .adapters import ADAPTERS
 from .predictors import DEFAULT_PREDICTOR
-from .qlinear import DEFAULT_RESIDENT_QUANT, resident_quant
+from .qlinear import DEFAULT_RESIDENT_QUANT, check_spec, resident_quant
 
 SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
              "system volume information", "appdata", "node_modules", "site-packages", "__pycache__",
@@ -919,7 +919,7 @@ def main(argv=None) -> None:
     p.add_argument("--host-gb", type=float, help="RAM for experts (default: from free RAM)")
     p.add_argument("--kv-gpu-gb", type=float,
                    help="VRAM for the KV cache; layers beyond it are streamed from RAM (default: no limit)")
-    p.add_argument("--resident-quant", choices=["int8", "nf4", "none"], default=DEFAULT_RESIDENT_QUANT,
+    p.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT,
                    help="non-expert weights: attention / shared experts int8 (default, no measurable quality loss) or nf4 (3x the KL), lm_head int8, embedding in RAM; none = bf16")
     p.add_argument("--device", default="auto")
     p.add_argument("--mode", choices=["auto", "chat", "raw"], default="auto")

@@ -15,10 +15,13 @@ every cache tier and are dequantized on the device just before compute.
 
 from __future__ import annotations
 
+import ctypes
+import glob
 import json
 import os
 import sys
 import threading
+import weakref
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -240,9 +243,70 @@ class StoreLayout:
 #     host_buf = aligned_empty(host_slots, layout.record_bytes, pin=streams.pin())
 def aligned_empty(rows: int, row_bytes: int, pin: bool = False) -> torch.Tensor:
     stride = StoreLayout.padded(row_bytes)
-    flat = torch.empty(rows * stride + ALIGN, dtype=torch.uint8, pin_memory=pin)
+    n = rows * stride + ALIGN
+    flat = exact_pinned(n) if pin and n >= EXACT_PIN_MIN else None
+    if flat is None:
+        flat = torch.empty(n, dtype=torch.uint8, pin_memory=pin)
     skip = -flat.data_ptr() % ALIGN  # bytes to the next multiple of ALIGN
     return flat[skip : skip + rows * stride].view(rows, stride)
+
+
+# Pinned buffers at least this big skip PyTorch's caching host allocator, which rounds every
+# block up to a power of two: a 17 GiB RAM tier committed 32 GiB, and on Windows (commit limit
+# = RAM + page file) Qwen4's bf16 store then failed to load ("resource already mapped", access
+# violations) with a 24 GB tier.
+EXACT_PIN_MIN = 64 << 20
+_cudart = None
+
+
+# Function: exact_pinned
+# Params:
+#     nbytes (int): buffer size.
+# Returns:
+#     Tensor uint8 [nbytes], page-locked, from cudaHostAlloc at exactly nbytes (freed with
+#     cudaFreeHost once the last view is gone), or None (no CUDA runtime library found, ROCm, or
+#     the allocation failed: the caller falls back to torch's pinned allocator).
+# Description:
+#     cudaHostAlloc with default flags is what torch's allocator uses too: on UVA systems the
+#     GPU can read the memory through the host pointer (the sync-free table relies on that).
+#     The tensor wraps a NumPy view of the memory; the free is tied to that array, which
+#     torch keeps alive as long as any view of the storage exists.
+def exact_pinned(nbytes: int):
+    global _cudart
+    if not torch.cuda.is_available() or torch.version.hip:
+        return None
+    if _cudart is None:
+        _cudart = False
+        lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+        names = glob.glob(os.path.join(lib_dir, "cudart64_*.dll")) + ["libcudart.so.12", "libcudart.so"]
+        for name in names:
+            try:
+                lib = ctypes.CDLL(name)
+                lib.cudaHostAlloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
+                lib.cudaFreeHost.argtypes = [ctypes.c_void_p]
+                _cudart = lib
+                break
+            except (OSError, AttributeError):
+                continue
+    if not _cudart:
+        return None
+    import numpy as np
+
+    torch.cuda.init()
+    p = ctypes.c_void_p()
+    if _cudart.cudaHostAlloc(ctypes.byref(p), nbytes, 0) != 0 or not p.value:
+        return None
+    arr = np.ctypeslib.as_array((ctypes.c_uint8 * nbytes).from_address(p.value))
+    weakref.finalize(arr, _free_pinned, _cudart, p.value)
+    return torch.from_numpy(arr)
+
+
+def _free_pinned(lib, ptr):
+    try:
+        torch.cuda.synchronize()  # no copy may still be reading it
+    except Exception:  # interpreter shutdown: CUDA may already be gone
+        pass
+    lib.cudaFreeHost(ptr)
 
 
 class _WinUnbufferedFile:

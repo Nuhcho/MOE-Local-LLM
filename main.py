@@ -32,7 +32,8 @@ def cmd_convert(args) -> None:
     from moeprefetch.convert import convert
 
     print(f"converting {args.source} -> {args.out}" + (f" ({args.quant})" if args.quant else ""))
-    convert(args.source, args.out, dtype=args.dtype, quant=args.quant, group_size=args.group_size)
+    convert(args.source, args.out, dtype=args.dtype, quant=args.quant, group_size=args.group_size,
+            tables_from=args.tables_from)
 
 
 # Function: cmd_generate
@@ -93,6 +94,8 @@ def main(argv=None) -> None:
                    help="model/compute dtype (default: the checkpoint's)")
     c.add_argument("--quant", choices=["nf4"], help="store experts 4-bit (NormalFloat), ~3.5x smaller")
     c.add_argument("--group-size", type=int, default=64, help="weights per NF4 scale")
+    c.add_argument("--tables-from", help="store converted from the same checkpoint: hard-link its disk "
+                                         "tables (e.g. Qwen4's 38 GB n-gram table) instead of writing them")
     c.set_defaults(fn=cmd_convert)
 
     g = sub.add_parser("generate", help="generate text with offloaded experts")
@@ -161,4 +164,9 @@ def main(argv=None) -> None:
 
 
 if __name__ == "__main__":
+    # a Windows console (cp1252) can't print every character a model writes (e.g. Qwen4's "λ"):
+    # replace those instead of crashing mid-reply
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     main()

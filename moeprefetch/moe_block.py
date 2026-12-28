@@ -105,6 +105,8 @@ class Runtime:
         # Sync-free usage counters and GPU-side metrics (_route_buffers, end_token): the VRAM
         # set is rebalanced every `rebalance_period` tokens toward the most used experts.
         self.rebalance = os.environ.get("MOE_NO_REBALANCE", "") in ("", "0")
+        # #7: guesses >= 2 MoE layers ahead go disk -> RAM only (no VRAM slot, no eviction)
+        self.host_stage = os.environ.get("MOE_NO_HOST_STAGE", "") in ("", "0")
         self.rebalance_period, self.rebalance_decay = 4, 0.8  # decay per period: half-life ~12 tokens
         self.rebalance_swaps, self.rebalance_hyst, self.rebalance_margin = 16, 2.0, 2.0
         self.counts = self.gstats = self.stats_on = self.guess_buf = None
@@ -158,6 +160,30 @@ class Runtime:
         for l, e in predicted:
             self.predicted.setdefault(l, set()).add(e)
         self.cache.prefetch(predicted)
+
+    # Function: _prefetch_guesses
+    # Params:
+    #     layer (int): the MoE layer the predictor was asked at.
+    #     predicted (list[(layer, expert)]): its guesses, nearest layer first.
+    # Returns:
+    #     None
+    # Description:
+    #     Guesses for the next MoE layer are prefetched to VRAM; with host_stage (#7, default),
+    #     guesses for layers further ahead are only read disk -> RAM, so a less accurate guess
+    #     never takes or evicts a VRAM slot. When the predictor runs at the next layer, those
+    #     experts become depth-1 guesses and get promoted from RAM. Without a RAM tier (or with
+    #     MOE_NO_HOST_STAGE=1) everything goes to VRAM as before.
+    # Usage:
+    #     self._prefetch_guesses(layer, predicted)
+    def _prefetch_guesses(self, layer: int, predicted) -> None:
+        nxt = self.ctx.next_layers(layer, 1)
+        if not (self.host_stage and self.cache.host_slots and nxt):
+            self.cache.prefetch(predicted)
+            return
+        near = [k for k in predicted if k[0] == nxt[0]]
+        self.cache.prefetch(near)
+        if len(near) < len(predicted):
+            self.cache.prefetch([k for k in predicted if k[0] != nxt[0]], host_only=True)
 
     # Function: run_experts
     # Params:
@@ -229,7 +255,7 @@ class Runtime:
                                                         queued=queued)
                 for l, e in predicted:
                     self.predicted.setdefault(l, set()).add(e)
-                cache.prefetch(predicted)
+                self._prefetch_guesses(layer, predicted)
 
         # Compute experts that are already resident first, giving the rest time to arrive.
         single = h.shape[0] == 1  # decode: slicing replaces gathers, no index tensors needed
@@ -576,7 +602,7 @@ class Runtime:
             for l, e in predicted:
                 self.predicted.setdefault(l, set()).add(e)
             if not self._stager:  # with GPU staging the guesses are already being copied
-                cache.prefetch(predicted)
+                self._prefetch_guesses(layer, predicted)
         cache.unprotect()
 
     # Function: drain_async

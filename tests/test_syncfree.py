@@ -342,3 +342,81 @@ def test_rebalance_swaps_hot_ram_experts_for_cold_vram_ones(tmp_path):
     assert (layer, others[1]) not in c.dev_lru
     _check_table(c)
     c.close()
+
+
+# ---- token graph (#32): the whole token as one CUDA graph ------------------------------------
+
+@torch.inference_mode()
+def _decode_kv(store, mode, predictor, device_slots, steps=14):
+    """mode: "model" (HF forward), "layers" (DecodeStep per-layer graphs), "token" (one graph per token)."""
+    from moeprefetch.decode_step import DecodeStep
+    from moeprefetch.kv import StreamingKVCache
+
+    model, runtime, config = load_offloaded_model(store, device="cuda", predictor=predictor,
+                                                  device_slots=device_slots, host_slots=10_000, workers=2)
+    ids = torch.randint(3, 128, (1, 10), generator=torch.Generator().manual_seed(0)).cuda()
+    kv = StreamingKVCache(config.num_hidden_layers, torch.device("cuda"), chunk=4)  # grows every 4 tokens
+    runtime.begin_request()
+    got = [model(input_ids=ids, past_key_values=kv, use_cache=True).logits[:, -1]]
+    runtime.end_prefill()
+    step = DecodeStep(model, runtime, config, graphs=True) if mode != "model" else None
+    if step:
+        step.token = mode == "token"
+    for _ in range(steps):
+        nxt = got[-1].argmax(-1).view(1, 1)
+        if step:
+            got.append(step(nxt, kv).clone())
+        else:
+            got.append(model(input_ids=nxt, past_key_values=kv, use_cache=True).logits[:, -1])
+    runtime.drain_async()
+    return torch.stack(got), step, runtime
+
+
+@pytest.mark.parametrize("predictor,device_slots", [("none", 3), (LA.format(1, 0), 3), (LA.format(2, 1), 3),
+                                                    ("none", 10_000)])
+@pytest.mark.parametrize("arch", sorted(CONFIGS))
+def test_token_graph_is_bitwise_equal(arch, predictor, device_slots, tmp_path, monkeypatch):
+    from moeprefetch import decode_attn
+
+    if not decode_attn.AVAILABLE:
+        pytest.skip("needs the split-K kernel")
+    monkeypatch.setattr(decode_attn, "TOKEN_GRAPH", True)
+    monkeypatch.setattr(decode_attn, "MIN_TOKENS", 1)  # model() uses the same kernel at every length
+    store = _store(arch, tmp_path)
+    runs = {}
+    for mode in ("model", "layers", "token"):
+        runs[mode], step, rt = _decode_kv(store, mode, predictor, device_slots)
+        if mode == "token":
+            # one graph per KV size: prefill 10 -> cap 12, then 16, 20, 24 (+ the first per-layer token)
+            assert step.tg is not None and step.tg_captures >= 3
+            if device_slots == 3 and predictor != "none":
+                assert rt._stager and rt.cache.metrics.prefetch_used > 0
+        rt.cache.close()
+    assert torch.equal(runs["token"], runs["layers"])
+    assert torch.equal(runs["token"], runs["model"])
+
+
+@pytest.mark.parametrize("rq", [None, "int8"])
+def test_token_graph_rerecords_for_each_request(rq, tmp_path, monkeypatch):
+    """A new request's KV cache can land partly on the old one's addresses: the graph must be
+    re-recorded anyway (it once replayed into freed buffers: illegal address on Qwen)."""
+    from moeprefetch import decode_attn
+
+    if not decode_attn.AVAILABLE:
+        pytest.skip("needs the split-K kernel")
+    monkeypatch.delenv("MOE_NO_GRAPHS", raising=False)
+    monkeypatch.setattr(decode_attn, "MIN_TOKENS", 1)
+    store = _store("qwen2_moe", tmp_path)
+    outs = {}
+    for token in (False, True):
+        monkeypatch.setattr(decode_attn, "TOKEN_GRAPH", token)
+        e = Engine(store, device="cuda", predictor="none", device_slots=10_000, host_slots=10_000, workers=2,
+                   resident_quant=rq)
+        outs[token] = []
+        for r in range(4):
+            ids = torch.randint(3, 128, (1, 10 + 7 * r), generator=torch.Generator().manual_seed(r)).cuda()
+            outs[token].append(e.generate_ids(ids, 30, stop_at_eos=False))
+            if token:
+                assert e._step.tg_captures == r + 1  # one graph per request (KV fits in one chunk)
+        e.cache.close()
+    assert outs[True] == outs[False]

@@ -181,3 +181,70 @@ def test_stale_heap_matches_lru_scan(store, seed, slots):
     if slots <= 6:  # tight budgets: some prefetches found nothing stale
         assert any(not d and v is None for d, v in log)
     cache.close()
+
+
+# ---- #7: guesses >= 2 layers ahead go disk -> RAM only ------------------------------------------
+
+def test_host_only_prefetch_takes_no_device_slot_and_promotes(store):
+    cache = ExpertCache(store, torch.device("cpu"), device_slots=2, host_slots=4, workers=2)
+    for k in [(0, 0), (0, 1)]:  # fill both device slots
+        cache.prefetch([k], urgent=True)
+    cache.drain()
+    on_dev = set(cache.dev_lru)
+    cache.prefetch([(2, 3), (2, 4), (0, 0)], host_only=True)
+    cache.drain()
+    assert set(cache.dev_lru) == on_dev and cache.metrics.evictions == 0  # nothing touched VRAM
+    assert {(2, 3), (2, 4)} <= set(cache.host_lru) and cache.metrics.host_prefetch == 2
+    cache.prefetch([(2, 3)], host_only=True)  # already in RAM: no second read
+    assert cache.metrics.host_prefetch == 2
+    cache.begin_layer(2, [(2, 3)])
+    gu, down = cache.get((2, 3))  # promoted from RAM: a host hit, counted as a used RAM guess
+    ref_gu, ref_down = store.read(2, 3)
+    assert torch.equal(gu, ref_gu) and torch.equal(down, ref_down)
+    assert cache.metrics.host_hits == 1 and cache.metrics.misses == 0
+    assert cache.metrics.host_prefetch_used == 1
+    cache.close()
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("host_stage", [True, False])
+def test_host_stage_never_changes_outputs(tmp_path, host_stage):
+    from transformers import DynamicCache
+
+    from moeprefetch.model import load_offloaded_model
+
+    from .test_equivalence import greedy
+
+    reference, store_dir = make_tiny("qwen2_moe", tmp_path)
+    ids = torch.randint(3, 128, (1, 12), generator=torch.Generator().manual_seed(1))
+    expected = greedy(reference, ids, 6, DynamicCache(config=reference.config))
+    model, runtime, config = load_offloaded_model(store_dir, device="cpu", predictor="lookahead:depth=2,min_prob=0,extra=1",
+                                                  device_slots=3, host_slots=8, workers=2)
+    runtime.host_stage = host_stage
+    runtime.begin_request()
+    kv = DynamicCache(config=config)
+    out = model(input_ids=ids, past_key_values=kv, use_cache=True)
+    runtime.end_prefill()
+    got = [out.logits[:, -1]]
+    for _ in range(5):
+        out = model(input_ids=got[-1].argmax(-1).view(1, 1), past_key_values=kv, use_cache=True)
+        got.append(out.logits[:, -1])
+    torch.testing.assert_close(torch.stack(got), expected, rtol=1e-5, atol=1e-5)
+    assert (runtime.cache.metrics.host_prefetch > 0) == host_stage
+    runtime.cache.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_big_pinned_buffers_are_exact_size_and_gpu_readable():
+    """Large RAM tiers skip torch's power-of-two rounding (17 GiB used to commit 32 GiB)."""
+    from moeprefetch import store as store_mod
+
+    buf = store_mod.aligned_empty(20, 4 << 20, pin=True)  # 80 MiB: above EXACT_PIN_MIN
+    if store_mod._cudart is False:
+        pytest.skip("no CUDA runtime library found: torch's allocator is used")
+    assert buf.is_pinned() and buf.data_ptr() % store_mod.ALIGN == 0 and buf.shape == (20, 4 << 20)
+    buf.copy_(torch.randint(0, 255, buf.shape, dtype=torch.uint8))
+    gpu = buf.to("cuda", non_blocking=True)
+    assert torch.equal(gpu.cpu(), buf)
+    small = store_mod.aligned_empty(2, 4096, pin=True)  # below the threshold: torch's allocator
+    assert small.is_pinned()

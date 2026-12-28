@@ -21,13 +21,35 @@ CONFIGS = {
 }
 
 
-def make_tiny(model_type: str, root, seed: int = 0):
+def _qwen4_config():
+    # Qwen4-MoE text model: hybrid linear / indexed attention, hyper-connections, a hashed n-gram
+    # table (4 shards) on layer 1; kept out of CONFIGS (the shared `tiny` fixture) since DecodeStep,
+    # StreamingKVCache and the graph tests don't apply to it. Tests: tests/test_qwen4.py.
+    from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+
+    return Qwen4MoeTextConfig(
+        vocab_size=128, hidden_size=32, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=32, num_experts=8, num_experts_per_tok=2, moe_intermediate_size=16,
+        shared_expert_intermediate_size=24, layer_types=["linear_attention"] * 3 + ["full_attention"],
+        linear_key_head_dim=8, linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4,
+        hc_count=4, hc_lowrank=8, ple_embed_dim=32, ple_layer_ids=[2], ngram_vocab_size_base=101,
+        split_ngram_parts=4, make_ngram_vocab_size_divisible_by=4, indexer_n_heads=2, indexer_head_dim=8,
+        indexer_budget=16, max_position_embeddings=64,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25,
+                         "mrope_section": [2, 1, 1], "mrope_interleaved": True},
+        bos_token_id=1, eos_token_id=2, pad_token_id=0)
+
+
+EXTRA_CONFIGS = {"qwen4_moe": _qwen4_config}
+
+
+def make_tiny(model_type: str, root, seed: int = 0, dtype: str = "float32", quant: str | None = None):
     """Save a random tiny model, convert it, and return (reference model, store dir)."""
     torch.manual_seed(seed)
-    model = AutoModelForCausalLM.from_config(CONFIGS[model_type]()).eval()
+    model = AutoModelForCausalLM.from_config({**CONFIGS, **EXTRA_CONFIGS}[model_type]()).eval()
     src, store = root / "hf", root / "store"
     model.save_pretrained(src)
-    convert(str(src), store, dtype="float32", log=lambda *_: None)
+    convert(str(src), store, dtype=dtype, quant=quant, log=lambda *_: None)
     reference = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32).eval()
     return reference, store
 

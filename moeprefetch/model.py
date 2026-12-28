@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import torch
+from torch import nn
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -17,6 +18,7 @@ from .qlinear import PinnedEmbedding, QuantLinear, parse_spec, quant_targets, qu
 from .moe_block import OffloadedMoEBlock, Runtime
 from .predictors import ModelContext, Predictor, make_predictor
 from .store import ExpertStore
+from .tables import load_tables
 
 
 # VRAM kept free beyond the experts and resident weights: prefill activations, HF's KV cache,
@@ -165,6 +167,12 @@ def load_offloaded_model(
             model.model.embed_tokens = PinnedEmbedding(emb.num_embeddings, emb.embedding_dim)
             lm = model.lm_head
             model.lm_head = QuantLinear(lm.in_features, lm.out_features, "int8", runtime)
+        for name, table in load_tables(store_dir).items():  # e.g. Qwen4's n-gram table: stays on disk
+            want = model.get_submodule(name)
+            if (want.num_embeddings, want.embedding_dim) != (table.num_embeddings, table.embedding_dim):
+                raise ValueError(f"table {name}: store has {table.num_embeddings}x{table.embedding_dim}, "
+                                 f"model expects {want.num_embeddings}x{want.embedding_dim}")
+            _set_submodule(model, name, table)
     # Cast on the meta device first: the offloaded blocks' routers / shared experts are created
     # in float32, and casting after to_empty left ~1.8 GB of freed fp32 memory reserved by the
     # allocator on Qwen, enough to push a 12 GB card into shared memory.
@@ -195,16 +203,33 @@ def load_offloaded_model(
     with torch.device(device):
         model.model.rotary_emb = type(model.model.rotary_emb)(config=config)
     model.eval()
-    if device.type == "cuda" and decode_attn.register():  # split-K kernel for single-token bf16 decode
+    full_attn = all(t == "full_attention" for t in (getattr(config, "layer_types", None) or ["full_attention"]))
+    if device.type == "cuda" and full_attn and decode_attn.register():  # split-K kernel for one-token bf16 decode
         model.config._attn_implementation = decode_attn.NAME
 
     for i in layout.moe_layers:
         block = getattr(layers[i], adapter.moe_attr)
         ctx.routers[i] = getattr(block, adapter.router_attr).weight
-        ctx.norms[i] = layers[i].post_attention_layernorm
-        layers[i].post_attention_layernorm.register_forward_pre_hook(_residual_hook(runtime, i))
+        if adapter.norm_attr is None:  # the block's input is already its router input (Qwen4)
+            ctx.norms[i] = UnitRMSNorm(config.hidden_size, device, dtype)
+            block.register_forward_pre_hook(_residual_hook(runtime, i))
+        else:
+            ctx.norms[i] = getattr(layers[i], adapter.norm_attr)
+            ctx.norms[i].register_forward_pre_hook(_residual_hook(runtime, i))
     predictor.bind(ctx)
     return model, runtime, config
+
+
+class UnitRMSNorm(nn.Module):
+    """Identity with an all-ones `weight` (named *RMSNorm so folded_router accepts it), standing in for the post-attention RMSNorm of models
+    whose MoE input is already normalized (Qwen4): lookahead's folded router W·diag(g) is then W."""
+
+    def __init__(self, hidden: int, device, dtype):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden, device=device, dtype=dtype), requires_grad=False)
+
+    def forward(self, x):
+        return x
 
 
 # Function: _set_submodule

@@ -30,12 +30,15 @@ def test_matches_sdpa_and_is_deterministic(H, Hkv, D, n):
     assert torch.equal(got, decode_attn.decode_attention(q, k, v, D ** -0.5))
 
 
-def test_supported_only_for_long_single_token_bf16():
+def test_supported_only_for_long_single_token_bf16(monkeypatch):
+    monkeypatch.setattr(decode_attn, "MIN_TOKENS", 768)  # MOE_NO_TOKEN_GRAPH=1: SDPA below 768 tokens
     q = torch.randn(1, 4, 1, 64, device="cuda").bfloat16()
     long = torch.randn(1, 4, decode_attn.MIN_TOKENS, 64, device="cuda").bfloat16()
     short = long[:, :, :10]
     assert decode_attn.supported(q, long, long, None)
     assert not decode_attn.supported(q, short, short, None)  # SDPA is faster there
+    monkeypatch.setattr(decode_attn, "MIN_TOKENS", 1)  # token graph (default): the kernel at every length
+    assert decode_attn.supported(q, short, short, None)
     assert not decode_attn.supported(q.float(), long.float(), long.float(), None)
     assert not decode_attn.supported(q, long, long, torch.zeros(1, device="cuda"))  # masks: SDPA
     assert not decode_attn.supported(q.expand(1, 4, 2, 64), long, long, None)  # prefill

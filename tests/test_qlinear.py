@@ -14,7 +14,7 @@ from transformers import AutoModelForCausalLM, DynamicCache
 from moeprefetch import nf4_kernel
 from moeprefetch.generate import Engine
 from moeprefetch.model import default_budgets, load_offloaded_model
-from moeprefetch.qlinear import PinnedEmbedding, QuantLinear
+from moeprefetch.qlinear import PinnedEmbedding, QuantLinear, check_spec, parse_spec, quant_targets
 from moeprefetch.store import ExpertStore
 
 from .conftest import CONFIGS, make_tiny
@@ -55,7 +55,7 @@ def test_exact_path_is_f_linear_of_dequantized(mode, device, bias):
 @NEEDS_FUSED
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("mode", ["nf4", "int8"])
-@pytest.mark.parametrize("N,K", [(2048, 2048), (5632, 2048), (96, 128), (40000, 256)])
+@pytest.mark.parametrize("N,K", [(2048, 2048), (5632, 2048), (96, 128), (40000, 256), (64, 100)])
 def test_fused_gemv_matches_exact(mode, dtype, N, K):
     g = torch.Generator().manual_seed(N)
     w = (torch.randn(N, K, generator=g) * 0.05).to(dtype)
@@ -109,7 +109,7 @@ def _decode(model, runtime, config, ids, steps=6):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("mode", ["nf4", "int8"])
+@pytest.mark.parametrize("mode", ["nf4", "int8", "int8,shared=nf4", "nf4,attn=int8,mlp=none"])
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("arch", sorted(CONFIGS))
 def test_resident_quant_matches_dequantized_reference(tiny_stores, arch, device, mode):
@@ -173,3 +173,27 @@ def test_budget_counts_the_smaller_resident_weights(tiny_stores):
     d1, _ = default_budgets(torch.device("cuda"), s, resident_gb=full / 4)
     assert d1 >= d0
     s.close()
+
+
+def test_parse_spec_groups_and_overrides():
+    assert parse_spec("int8") == {"attn": "int8", "shared": "int8", "mlp": "int8"}
+    assert parse_spec("int8,shared=nf4") == {"attn": "int8", "shared": "nf4", "mlp": "int8"}
+    assert parse_spec("shared=nf4") == {"attn": "none", "shared": "nf4", "mlp": "none"}
+    assert parse_spec("none") is None and parse_spec(None) is None and parse_spec("int8,attn=none,shared=none,mlp=none") is None
+    for bad in ("int4", "int8,expert=nf4", "attn=fp8"):
+        with pytest.raises(ValueError):
+            check_spec(bad)
+
+
+def test_quant_targets_follow_the_groups(tiny_stores):
+    _, store = tiny_stores["qwen2_moe"]
+    from transformers import AutoConfig
+    config = AutoConfig.from_pretrained(store)
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(config)
+    moe = list(range(config.num_hidden_layers))
+    t = quant_targets(model, moe, "mlp", "int8,shared=nf4")
+    assert t and all((m == "nf4") == (".shared_expert." in n) for n, m in t.items())
+    assert not any(".shared_expert_gate" in n or n.endswith(".gate") for n in t)  # gates stay
+    t = quant_targets(model, moe, "mlp", "attn=nf4")
+    assert t and all(".self_attn." in n and m == "nf4" for n, m in t.items())

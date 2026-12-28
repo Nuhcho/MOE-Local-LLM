@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 
-from . import nf4_kernel
+from . import fused_ops, nf4_kernel
 from .cache import ExpertCache
 from .predictors import ModelContext, Predictor
 
@@ -110,6 +110,7 @@ class Runtime:
         self.counts = self.gstats = self.stats_on = self.guess_buf = None
         self._stats_flag = 0  # host copy of stats_on
         self._stats_dirty = False  # route_stats counted something since the last drain
+        self._host_hits = 0  # hits counted on the host while every expert is in VRAM
         self._tok = 0
         self._counts_host = self._counts_ev = None
 
@@ -380,6 +381,16 @@ class Runtime:
         self._set_stats_flag()
         if self.cache.all_on_device():
             return None
+        return self.queue_guess(layer, residual)
+
+    # Function: queue_guess
+    # Params:
+    #     layer (int), residual (Tensor | None): as in run_experts.
+    # Returns:
+    #     Tensor | None: predictor.queue's guess; a folded lookahead's ids are also copied to
+    #     guess_buf[next layers] (route_stats scores them). GPU work only for a folded
+    #     lookahead, so DecodeStep can record it as a CUDA graph.
+    def queue_guess(self, layer, residual):
         queued = self.predictor.queue(layer, residual, self.decoding)
         if queued is not None and self.guess_buf is not None and queued.dtype == torch.int64:
             nxts = self.ctx.next_layers(layer, queued.shape[0])  # folded lookahead: [depth, n] ids
@@ -400,7 +411,7 @@ class Runtime:
         stage = st.set_for(layer) if st else None
         ids = topi.reshape(-1)
         out = dec.run(h, layer, ids, topw.reshape(-1), stage)
-        if self.counts is not None:
+        if self.counts is not None and not self.cache.all_on_device():  # all in VRAM: hits counted on the host
             cache = self.cache
             lo = cache.dev_buf.data_ptr()
             guess = self.guess_buf[layer] if getattr(self.predictor, "folded", None) else None
@@ -480,7 +491,10 @@ class Runtime:
     #     MAX_PENDING waiting copies it blocks on the oldest.
     def syncfree_finish(self, layer, topi, queued, residual):
         if self._stats_flag:
-            self._stats_dirty = True
+            if self._stats_flag == 1:  # every expert in VRAM: route_stats isn't run, all hits
+                self._host_hits += topi.numel()
+            else:
+                self._stats_dirty = True
             # The host doesn't need this layer's routing: the GPU counted usage and metrics
             # (route_stats), the VRAM set changes only in end_token, and guesses are staged on
             # the GPU. Skip the copy and the bookkeeping (Qwen NF4, all in VRAM: 8.34 -> 7.69
@@ -579,6 +593,9 @@ class Runtime:
     def drain_async(self) -> None:
         while self._pending:
             self._process_routing(self._pending.popleft())
+        if self._host_hits:
+            self.cache.metrics.device_hits += self._host_hits
+            self._host_hits = 0
         if self._stats_dirty:
             self._stats_dirty = False
             lookups, dev, staged, issued, demand, ghits = self.gstats.tolist()  # waits for the GPU
@@ -773,6 +790,8 @@ class OffloadedMoEBlock(nn.Module):
             # w = softmax(top-k logits)
             top_logits, topi = logits.float().topk(self.top_k, dim=-1)
             return topi, torch.softmax(top_logits, dim=-1).type_as(h)
+        if fused_ops.route_supported(logits, self.top_k, self.norm_topk_prob):
+            return fused_ops.route_softmax_topk(logits, self.top_k, self.norm_topk_prob)  # one launch, bitwise equal
         # p = softmax(z) over all experts, then keep the top k
         probs = torch.softmax(logits.float(), dim=-1)
         topw, topi = torch.topk(probs, self.top_k, dim=-1)

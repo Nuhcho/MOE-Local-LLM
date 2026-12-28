@@ -33,25 +33,28 @@ from .quant import NF4, _pair_table, nf4_quantize
 
 GROUP = 64  # NF4 group size, as for the experts
 # CLI / suite default for --resident-quant: int8 matched experts-only NF4 quality on Qwen (KL vs bf16
-# 0.0205 vs 0.0214) at the same speed as nf4 (0.0606). The library default stays None (bf16).
+# 0.0205 vs 0.0214). nf4 is faster (Qwen 143 -> 172 tok/s, 2026-12-22) at KL 0.06; mixes such as
+# "int8,shared=nf4" sit in between: the user's choice. The library default stays None (bf16).
 DEFAULT_RESIDENT_QUANT = "int8"
+NF4_TILE = (4, 256, 1, 3)  # grouped NF4 GEMV: rows per program, pairs per step, warps, stages (~300 GB/s; int8 ~410)
 LM_CHUNK = 32768  # exact int8 path: rows dequantized at a time (lm_head would be 0.6 GB at once)
 
 if nf4_kernel.triton is not None:
     import triton
     import triton.language as tl
-    from .nf4_kernel import _row_dot
+    from .nf4_kernel import _dot
 
     @triton.jit
     def _nf4_gemv(x_ptr, codes_ptr, scale_ptr, levels_ptr, bias_ptr, out_ptr, N, K,
                   HAS_BIAS: tl.constexpr, GROUP: tl.constexpr, BLOCK_N: tl.constexpr,
-                  BLOCK_P: tl.constexpr):
-        # out[n] = round( Σ_k x[k] · w'[n, k] (+ bias[n]) ),  w' unpacked in registers
+                  BLOCK_P: tl.constexpr, GROUPED: tl.constexpr):
+        # out[n] = round( Σ_k x[k] · w'[n, k] (+ bias[n]) ),  w' unpacked in registers; GROUPED
+        # (rows start on a group boundary) loads each group's scale once, like the experts
         rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
         rmask = rows < N
         rows64 = rows.to(tl.int64)
         ty = out_ptr.dtype.element_ty
-        acc = _row_dot(codes_ptr, scale_ptr, levels_ptr, 0, 0, rows64, rmask, x_ptr, K, ty, GROUP, BLOCK_P)
+        acc = _dot(codes_ptr, scale_ptr, levels_ptr, 0, 0, rows64, rmask, x_ptr, K, ty, GROUP, BLOCK_P, GROUPED)
         if HAS_BIAS:
             acc += tl.load(bias_ptr + rows64, mask=rmask, other=0.0).to(tl.float32)
         tl.store(out_ptr + rows64, acc.to(ty), mask=rmask)
@@ -89,13 +92,71 @@ if nf4_kernel.triton is not None:
         tl.store(out_ptr + t * H + cols, tl.load(src + row * H + cols, mask=m), mask=m)
 
 
+GROUPS = ("attn", "shared", "mlp")  # attention projections, shared experts, dense MLPs
+MODES = ("int8", "nf4", "none")
+
+
+# Function: parse_spec
+# Params:
+#     value (str | None): "int8" / "nf4" / "none" for every group, or a mix: a base mode plus
+#         per-group overrides, e.g. "int8,shared=nf4" or "attn=int8,shared=nf4".
+# Returns:
+#     dict[str, str] | None: group -> "int8" / "nf4" / "none" (none: stays in the model dtype);
+#     None if nothing is quantized at all.
+# Usage:
+#     parse_spec("int8,shared=nf4")  -> {"attn": "int8", "shared": "nf4", "mlp": "int8"}
+def parse_spec(value):
+    if value is None:
+        return None
+    base, over = "none", {}
+    for part in str(value).replace(" ", "").split(","):
+        if not part:
+            continue
+        k, _, v = part.rpartition("=")
+        if v not in MODES or (k and k not in GROUPS):
+            raise ValueError(f"bad resident quant {value!r}: use int8 / nf4 / none, optionally "
+                             f"with overrides like shared=nf4 (groups: {', '.join(GROUPS)})")
+        if k:
+            over[k] = v
+        else:
+            base = v
+    spec = {g: over.get(g, base) for g in GROUPS}
+    return None if all(m == "none" for m in spec.values()) else spec
+
+
 # Function: resident_quant
 # Params:
-#     value (str | None): a --resident-quant value ("int8", "nf4", "none") or None.
+#     value (str | None): a --resident-quant value ("int8", "nf4", "none", or a mix like
+#         "int8,shared=nf4") or None.
 # Returns:
-#     str | None: the load_offloaded_model argument ("none" -> None).
+#     str | None: the load_offloaded_model argument (None if nothing is quantized).
+# Description:
+#     Validates the value (raises ValueError on a typo) and passes it on unchanged.
 def resident_quant(value):
-    return None if value in (None, "none") else value
+    return None if parse_spec(value) is None else value
+
+
+# Function: check_spec
+# Params:
+#     value (str): a --resident-quant value.
+# Returns:
+#     str: value unchanged; raises ValueError (argparse reports it) if parse_spec rejects it.
+# Usage:
+#     p.add_argument("--resident-quant", type=check_spec, ...)
+def check_spec(value: str) -> str:
+    parse_spec(value)
+    return value
+
+
+# Function: target_group
+# Params:
+#     name (str): a quant target's module name.
+# Returns:
+#     str: its group in GROUPS.
+def target_group(name: str) -> str:
+    if ".shared_expert." in name:
+        return "shared"
+    return "attn" if ".self_attn." in name else "mlp"
 
 
 # Function: quantized_bytes
@@ -198,9 +259,12 @@ class QuantLinear(nn.Module):
             bias = self.bias if self.bias is not None else xf
             N, K = self.out_features, self.in_features
             if self.mode == "nf4":
-                _nf4_gemv[(triton.cdiv(N, 16),)](xf, self.codes, self.scales, self.levels, bias, out, N, K,
+                grouped = K % GROUP == 0
+                bn, bp, warps, stages = NF4_TILE if grouped else (16, 128, 4, 3)
+                _nf4_gemv[(triton.cdiv(N, bn),)](xf, self.codes, self.scales, self.levels, bias, out, N, K,
                                                  HAS_BIAS=self.bias is not None, GROUP=GROUP,
-                                                 BLOCK_N=16, BLOCK_P=128)
+                                                 BLOCK_N=bn, BLOCK_P=bp, GROUPED=grouped,
+                                                 num_warps=warps, num_stages=stages)
             else:
                 _int8_gemv[(triton.cdiv(N, 32),)](xf, self.codes, self.scales, bias, out, N, K,
                                                   HAS_BIAS=self.bias is not None, BLOCK_N=32, BLOCK_K=256)
@@ -245,12 +309,24 @@ class PinnedEmbedding(nn.Module):
 # Params:
 #     model: the HF model (meta is fine).
 #     moe_layers (list[int]), moe_attr (str): which layers are MoE and the block's attribute.
-#     mode (str): "nf4" or "int8" for the linears.
+#     spec (str | dict): the resident quant mode(s), as parse_spec takes / returns them.
 # Returns:
-#     list[str]: names of the nn.Linear modules to quantize: every attention projection, the
-#     shared expert's projections and dense MLPs. Routers and the shared-expert gate stay as
-#     they are (tiny, and they decide which experts run).
-def quant_targets(model, moe_layers, moe_attr: str, mode: str) -> list[str]:
+#     dict[str, str]: name -> "nf4" / "int8" for the nn.Linear modules to quantize: attention
+#     projections, the shared expert's projections and dense MLPs, each by its group's mode
+#     ("none" groups are skipped). Routers and the shared-expert gate stay as they are (tiny,
+#     and they decide which experts run).
+def quant_targets(model, moe_layers, moe_attr: str, spec) -> dict[str, str]:
+    spec = spec if isinstance(spec, dict) else parse_spec(spec) or {}
+    out = {}
+    for name in _linear_targets(model, moe_layers, moe_attr):
+        mode = spec.get(target_group(name), "none")
+        lin = model.get_submodule(name)
+        if mode != "none" and can_quantize((lin.out_features, lin.in_features), mode):
+            out[name] = mode
+    return out
+
+
+def _linear_targets(model, moe_layers, moe_attr: str) -> list[str]:
     out = []
     for i, layer in enumerate(model.model.layers):
         subs = [("self_attn", layer.self_attn)]
@@ -263,6 +339,6 @@ def quant_targets(model, moe_layers, moe_attr: str, mode: str) -> list[str]:
             subs.append(("mlp", mlp))
         for prefix, mod in subs:
             for name, m in mod.named_modules():
-                if isinstance(m, nn.Linear) and can_quantize((m.out_features, m.in_features), mode):
+                if isinstance(m, nn.Linear):
                     out.append(f"model.layers.{i}.{prefix}.{name}")
     return out

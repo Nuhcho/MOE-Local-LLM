@@ -81,7 +81,7 @@ def cmd_generate(args) -> None:
 #     main(["generate", "--store", "store/granite", "-p", "hi"])   # from Python
 def main(argv=None) -> None:
     from moeprefetch.predictors import DEFAULT_PREDICTOR, PREDICTORS
-    from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT
+    from moeprefetch.qlinear import DEFAULT_RESIDENT_QUANT, check_spec
 
     p = argparse.ArgumentParser(prog="moeprefetch")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -106,8 +106,8 @@ def main(argv=None) -> None:
     g.add_argument("--workers", type=int, default=4, help="disk reader threads")
     g.add_argument("--kv-gpu-gb", type=float,
                    help="VRAM budget for the KV cache; layers beyond it are streamed from RAM (default: no limit)")
-    g.add_argument("--resident-quant", choices=["int8", "nf4", "none"], default=DEFAULT_RESIDENT_QUANT,
-                   help="non-expert weights: attention / shared experts int8 (default, no measurable quality loss) or nf4 (3x the KL), lm_head int8, embedding in RAM; none = bf16")
+    g.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT,
+                   help="non-expert weights: int8 (default, no measurable quality loss), nf4 (3x the KL) or none (bf16), for attention / shared experts / dense MLPs; mixes like int8,shared=nf4 set one group; lm_head int8, embedding in RAM")
     g.add_argument("--max-new-tokens", type=int, default=256)
     g.add_argument("--temperature", type=float, default=0.0)
     g.add_argument("--no-chat", action="store_true", help="don't apply the chat template")

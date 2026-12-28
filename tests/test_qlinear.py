@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import AutoModelForCausalLM, DynamicCache
 
-from moeprefetch import nf4_kernel
+from moeprefetch import nf4_kernel, qlinear
 from moeprefetch.generate import Engine
 from moeprefetch.model import default_budgets, load_offloaded_model
 from moeprefetch.qlinear import PinnedEmbedding, QuantLinear, check_spec, parse_spec, quant_targets
@@ -50,6 +50,32 @@ def test_exact_path_is_f_linear_of_dequantized(mode, device, bias):
     assert deq.shape == (96, 128) and deq.dtype == torch.float32
     assert torch.equal(q(x), F.linear(x, deq, q.bias))
     assert (deq - w.to(device)).abs().max() < (0.2 if mode == "nf4" else 0.01) * w.abs().max()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("device", DEVICES)
+def test_int8_in_blocks_equals_all_at_once(device, dtype, monkeypatch):
+    monkeypatch.setattr(qlinear, "INT8_BLOCK", 7 * 64)  # 7 rows at a time: the last block is short
+    w = (torch.randn(100, 64, generator=torch.Generator().manual_seed(0)) * 0.05).to(dtype)
+    w[3] = 0  # an all-zero row
+    q = QuantLinear(64, 100, "int8").load(w, None, device)
+
+    wf = w.to(device).float()
+    scale = wf.abs().amax(dim=1) / 127.0
+    scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+    assert torch.equal(q.scales, scale)
+    assert torch.equal(q.codes, torch.round(wf / scale[:, None]).clamp_(-127, 127).to(torch.int8))
+
+
+@CUDA
+def test_int8_load_needs_little_extra_vram():
+    w = torch.randn(65536, 2048).to(torch.bfloat16)  # 0.5 GB in fp32
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    q = QuantLinear(2048, 65536, "int8").load(w, None, torch.device("cuda"))
+    final = q.codes.numel() + 4 * q.scales.numel()
+    assert torch.cuda.max_memory_allocated() - before - final < 300 * 2**20  # was 1.6 GB
 
 
 @NEEDS_FUSED

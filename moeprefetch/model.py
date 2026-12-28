@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import torch
@@ -27,6 +28,7 @@ from .tables import load_tables
 # beyond experts + resident and ~0.25 GB outside PyTorch (cuBLAS, Triton). 2.0 left almost no margin
 # on a 12 GB card; going over spills into shared memory on Windows (3x slower decode).
 VRAM_RESERVE_GB = 2.5
+VRAM_WARN_GB = 1.0  # warn when loading leaves less than this (measured: ~1 GB before reads slow down 10x)
 HOST_FALLBACK_GB = 8.0  # host tier when free RAM can't be measured (no psutil)
 
 
@@ -82,6 +84,21 @@ def default_budgets(device: torch.device, store: ExpertStore,
     return min(total, 4.0), min(total, 1.0)
 
 
+# VRAM this process can use, in GB: free now plus what PyTorch already holds.
+# Ask before loading: past ~7.5 GB, Windows reports ~2.5 GB less free VRAM than there is.
+def _vram_room_gb(device: torch.device) -> float:
+    free, _ = torch.cuda.mem_get_info(device)
+    return (free + torch.cuda.memory_reserved(device)) / 2**30
+
+
+# Warn if VRAM is nearly full. Windows doesn't fail then, it silently uses slow system RAM.
+def _warn_if_vram_full(room_gb: float, used_gb: float) -> None:
+    if room_gb - used_gb < VRAM_WARN_GB:
+        warnings.warn(f"VRAM is nearly full: the model uses {used_gb:.1f} of the {room_gb:.1f} GB available. "
+                      "Decoding may be very slow. Lower --gpu-expert-gb or close other apps that use the GPU.",
+                      stacklevel=3)
+
+
 # Function: load_offloaded_model
 # Params:
 #     store_dir (str | Path): a store made by `convert`.
@@ -126,6 +143,7 @@ def load_offloaded_model(
     store_dir = Path(store_dir)
     resident_quant = parse_spec(resident_quant)  # group -> mode, or None (raises on a bad value)
     device = device if isinstance(device, torch.device) else pick_device(device)
+    room_gb = _vram_room_gb(device) if device.type == "cuda" else None
     store = ExpertStore(store_dir, bypass_page_cache=bypass_page_cache)
     layout = store.layout
     config = AutoConfig.from_pretrained(store_dir)
@@ -235,6 +253,10 @@ def load_offloaded_model(
             ctx.norms[i] = getattr(layers[i], adapter.norm_attr)
             ctx.norms[i].register_forward_pre_hook(_residual_hook(runtime, i))
     predictor.bind(ctx)
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()  # give back what loading left over
+        _warn_if_vram_full(room_gb, torch.cuda.memory_reserved(device) / 2**30)
     return model, runtime, config
 
 

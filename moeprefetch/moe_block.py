@@ -226,6 +226,8 @@ class Runtime:
             else:
                 topi_cpu, queued = _to_host(topi, queued)
         experts = torch.unique(topi_cpu).tolist()
+        if experts[-1] >= cache.layout.num_experts:  # would silently read another layer's expert
+            raise IndexError(f"layer {layer} routed to expert {experts[-1]} of {cache.layout.num_experts}")
         keys = [(layer, e) for e in experts]
         cache.begin_layer(layer, keys)
         with label(self, "moe.prefetch_urgent"):
@@ -261,7 +263,7 @@ class Runtime:
         single = h.shape[0] == 1  # decode: slicing replaces gathers, no index tensors needed
         if (single and self.nf4_fused and cache.dequant is not None
                 and nf4_kernel.LayerDecoder.supports(cache.layout, cache.dev_buf, act, h)):
-            return self._run_packed(keys, h, topi_cpu, topw, predict)
+            return self._run_packed(keys, h, topi_cpu, topw.to(h.dtype), predict)
         outputs = {}
         ordered = sorted(keys, key=lambda k: not cache.on_device(k))
         n_ready = sum(1 for k in ordered if cache.on_device(k))
@@ -436,7 +438,7 @@ class Runtime:
         st = self._stager  # the decoder sums in ascending id order: the synchronous path's order
         stage = st.set_for(layer) if st else None
         ids = topi.reshape(-1)
-        out = dec.run(h, layer, ids, topw.reshape(-1), stage)
+        out = dec.run(h, layer, ids, topw.reshape(-1).to(h.dtype), stage)  # the kernels take h's dtype
         if self.counts is not None and not self.cache.all_on_device():  # all in VRAM: hits counted on the host
             cache = self.cache
             lo = cache.dev_buf.data_ptr()
@@ -762,6 +764,19 @@ class _MLP(nn.Module):
         return self.down_proj(self.act(self.gate_proj(x)) * self.up_proj(x))  # W_d(act(W_g x) * W_u x)
 
 
+class OffloadedExperts(nn.Module):
+    """Replaces only the experts of a Hugging Face MoE block, which keeps its own routing and shared
+    experts. For models whose block OffloadedMoEBlock doesn't reproduce exactly (see adapters.py)."""
+
+    def __init__(self, layer: int, act, runtime: Runtime):
+        super().__init__()
+        self.layer, self.act, self.runtime = layer, act, runtime
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        with label(self.runtime, "moe.block"):
+            return self.runtime.run_experts(self.layer, hidden_states, top_k_index, top_k_weights, self.act)
+
+
 class OffloadedMoEBlock(nn.Module):
     """Replaces the model's MoE block: routes on the device, runs experts through the cache."""
 
@@ -784,11 +799,12 @@ class OffloadedMoEBlock(nn.Module):
         self.runtime = runtime
         self.router_attr = adapter.router_attr
         self.routing = adapter.routing
-        self.norm_topk_prob = adapter.norm_topk_prob(config)
-        self.top_k = config.num_experts_per_tok
+        self.norm_topk_prob = adapter.norm_topk_prob
+        self.top_k = adapter.top_k
+        self.fp32_weights = adapter.fp32_weights
         self.act = ACT2FN[config.hidden_act]
         hidden = config.hidden_size
-        setattr(self, adapter.router_attr, _Router(adapter.num_experts(config), hidden))
+        setattr(self, adapter.router_attr, _Router(adapter.num_experts, hidden))
         self.has_shared = adapter.has_shared_expert
         if self.has_shared:
             self.shared_expert = _MLP(hidden, config.shared_expert_intermediate_size, self.act)
@@ -815,15 +831,16 @@ class OffloadedMoEBlock(nn.Module):
         if self.routing == "topk_softmax":
             # w = softmax(top-k logits)
             top_logits, topi = logits.float().topk(self.top_k, dim=-1)
-            return topi, torch.softmax(top_logits, dim=-1).type_as(h)
-        if fused_ops.route_supported(logits, self.top_k, self.norm_topk_prob):
+            w = torch.softmax(top_logits, dim=-1)
+            return topi, w if self.fp32_weights else w.type_as(h)
+        if not self.fp32_weights and fused_ops.route_supported(logits, self.top_k, self.norm_topk_prob):
             return fused_ops.route_softmax_topk(logits, self.top_k, self.norm_topk_prob)  # one launch, bitwise equal
         # p = softmax(z) over all experts, then keep the top k
         probs = torch.softmax(logits.float(), dim=-1)
         topw, topi = torch.topk(probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
             topw = topw / topw.sum(dim=-1, keepdim=True)  # w_i = p_i / sum_{j in topk} p_j
-        return topi, topw.to(logits.dtype)
+        return topi, topw if self.fp32_weights else topw.to(logits.dtype)
 
     # Function: shared_out
     # Params:

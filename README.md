@@ -40,7 +40,8 @@ python main.py quality --store store/olmoe --store-b store/olmoe-nf4
 pytest
 ```
 
-Supported architectures: OLMoE, Qwen1.5/2-MoE, Mixtral, GraniteMoE, and the text part of Qwen4-MoE (see `moeprefetch/adapters.py`).
+Supported models: most MoE models that transformers supports, with no per-model setup. `convert` inspects the model, checks its math against Hugging Face's, and refuses it with a reason if it doesn't fit (see `moeprefetch/adapters.py`).
+OLMoE, Qwen1.5/2-MoE, Mixtral and GraniteMoE have the fastest decode path. Real checkpoints tried so far: Granite, Qwen1.5-MoE and Qwen4; other architectures are tested with tiny random models.
 Qwen4 doesn't use the CUDA-graph decode path yet, so it runs much slower than the others (~7 tok/s for Qwen4-35B-A3B NF4 on an RTX 4070 SUPER).
 Its 38 GB n-gram table stays on disk; `convert --tables-from <store>` hard-links it from an existing store of the same checkpoint and dtype.
 Small models for quick experiments: `ibm-granite/granite-3.1-1b-a400m-instruct` (~2.7 GB),

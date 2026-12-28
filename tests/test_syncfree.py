@@ -344,6 +344,27 @@ def test_rebalance_swaps_hot_ram_experts_for_cold_vram_ones(tmp_path):
     c.close()
 
 
+def test_evicting_right_after_an_install_keeps_the_table_right(tmp_path):
+    """The install writes the table on the copy stream, the eviction on the compute stream. With the
+    copy stream busy, the install's write used to land last and leave a stale VRAM address."""
+    _, runtime, _ = load_offloaded_model(_store("qwen2_moe", tmp_path), device="cuda", predictor="none",
+                                         device_slots=3, host_slots=10_000, workers=2)
+    c = runtime.cache
+    assert c.enable_table()
+    big = torch.rand(4000, 4000, device="cuda")
+    for _ in range(5):
+        key = next(k for k in c.host_lru if k not in c.dev_lru)
+        c.dev_free.append(c._evict(next(iter(c.dev_lru))))
+        with c.streams.copy_context():
+            torch.mm(big, big)  # keeps the copy stream busy
+        c._install(key, demand=False)
+        c.dev_free.append(c._evict(key))
+        _check_table(c)
+        c._install(key, demand=False)
+        _check_table(c)
+    c.close()
+
+
 # ---- token graph (#32): the whole token as one CUDA graph ------------------------------------
 
 @torch.inference_mode()

@@ -720,7 +720,8 @@ class ExpertCache:
     #     int: its device slot, now free (not put back in dev_free).
     # Description:
     #     Forgets the expert's device copy. With the sync-free table, points it back at its RAM
-    #     row first and records dev_used, so the slot's next copy waits for kernels queued so
+    #     row first (after waiting, on the GPU, for the install's own table write on the copy
+    #     stream) and records dev_used, so the slot's next copy waits for kernels queued so
     #     far (the CPU runs ahead of the GPU).
     def _evict(self, victim: Key) -> int:
         slot = self.dev_lru.pop(victim)
@@ -728,6 +729,9 @@ class ExpertCache:
         if self.table is not None:
             # Point the victim back at its RAM row, then let the next copy into this slot wait
             # for everything queued so far: kernels the CPU launched ahead may still read it.
+            # _install wrote this entry on the copy stream: wait for that write first, or it
+            # could land after ours and leave the entry on a slot that holds another expert.
+            self.streams.compute_waits_for(self.dev_ready[slot])
             self._table_set(victim, self._host_addr(victim))
             self.dev_used[slot] = self.streams.record_on_compute()
         self._stamp.pop(victim, None)

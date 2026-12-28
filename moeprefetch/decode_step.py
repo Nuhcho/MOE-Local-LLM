@@ -8,7 +8,7 @@ from transformers.masking_utils import create_causal_mask
 
 from . import decode_attn, fused_ops
 from .kv import StreamingKVCache
-from .moe_block import label
+from .moe_block import OffloadedExperts, label
 
 SUPPORTED = {"olmoe", "qwen2_moe", "mixtral", "granitemoe"}
 
@@ -16,6 +16,8 @@ SUPPORTED = {"olmoe", "qwen2_moe", "mixtral", "granitemoe"}
 def supported(model, config) -> str | None:
     if config.model_type not in SUPPORTED:
         return f"model type {config.model_type}"
+    if any(isinstance(m, OffloadedExperts) for m in model.modules()):
+        return "the model's own MoE block"
     if getattr(config, "sliding_window", None) is not None and getattr(config, "use_sliding_window", True):
         return "sliding-window attention"
     if any(t != "full_attention" for t in (getattr(config, "layer_types", None) or [])):

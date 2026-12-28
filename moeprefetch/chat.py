@@ -25,7 +25,6 @@ from pathlib import Path
 
 import torch
 
-from .adapters import ADAPTERS
 from .predictors import DEFAULT_PREDICTOR
 from .qlinear import DEFAULT_RESIDENT_QUANT, check_spec, resident_quant
 
@@ -200,6 +199,19 @@ def _dir_size_gb(d: Path, pattern: str) -> float:
     return total / 2**30
 
 
+# Whether get_adapter can handle the checkpoint in `d` (reads config.json only, never its code).
+def _supported(d: Path) -> bool:
+    from transformers import AutoConfig
+
+    from .adapters import get_adapter
+
+    try:
+        get_adapter(AutoConfig.from_pretrained(d, trust_remote_code=False))
+        return True
+    except Exception:  # unknown architecture, broken config, ...
+        return False
+
+
 # Function: classify
 # Params:
 #     d (Path): a directory.
@@ -210,7 +222,7 @@ def _dir_size_gb(d: Path, pattern: str) -> float:
 #     store       = index.json + experts.bin + config.json (made by `convert`, ready to chat;
 #                   `quant` is read from index.json)
 #     checkpoint  = config.json + *.safetensors of a supported MoE architecture
-#     unsupported = an MoE checkpoint whose architecture has no adapter yet
+#     unsupported = an MoE checkpoint this project can't offload (adapters.get_adapter says why)
 #     Dense models (no experts in config.json) are ignored.
 # Usage:
 #     f = classify(path, {e.name for e in os.scandir(path)})
@@ -231,7 +243,7 @@ def classify(d: Path, names: set[str]) -> Found | None:
     if not n:
         return None
     mtype = cfg.get("model_type", "?")
-    kind = "checkpoint" if mtype in ADAPTERS else "unsupported"
+    kind = "checkpoint" if _supported(d) else "unsupported"
     return Found(d, kind, mtype, _dir_size_gb(d, "*.safetensors"), f"{n} experts, top {k}")
 
 
@@ -417,8 +429,8 @@ def print_models(models: list[Found], C: _Colors) -> None:
 def choose_model(models: list[Found], C: _Colors) -> Found | None:
     usable = [f for f in models if f.kind != "unsupported"]
     if not usable:
-        print(C.yellow("No supported MoE models found.") + " Supported architectures: "
-              + ", ".join(sorted(ADAPTERS)) + ".\nDownload one (e.g. allenai/OLMoE-1B-7B-0924) or pass --store.")
+        print(C.yellow("No supported MoE models found.") + " Most MoE models that transformers "
+              "supports work.\nDownload one (e.g. allenai/OLMoE-1B-7B-0924) or pass --store.")
         return None
     print(C.bold("\nMoE models found:"))
     print_models(models, C)

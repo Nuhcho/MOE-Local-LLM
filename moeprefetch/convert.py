@@ -11,7 +11,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import AutoConfig
 
-from .adapters import get_adapter
+from .adapters import ExpertTensor, TableShard, get_adapter, text_config
 from .quant import QUANT_FORMATS, nf4_quantize
 from .store import DTYPES, StoreLayout
 
@@ -90,8 +90,7 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
     out.mkdir(parents=True, exist_ok=True)
     config = AutoConfig.from_pretrained(src)
     adapter = get_adapter(config)
-    if adapter.text_config and hasattr(config, "text_config"):  # multimodal checkpoint: keep the text model
-        config = config.text_config
+    config = text_config(config)  # multimodal checkpoint: keep the text model
 
     if dtype is None:
         cfg_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
@@ -102,13 +101,12 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
     es = torch.empty((), dtype=tdtype).element_size()  # s = bytes per element
 
     H = config.hidden_size
-    I = adapter.expert_intermediate(config)
-    E = adapter.num_experts(config)
+    I, E = adapter.intermediate, adapter.num_experts
     if quant and (I * H) % group_size:
         raise ValueError(f"expert parts have {I * H} weights, not a multiple of group size {group_size}")
     layout = StoreLayout(
         model_type=config.model_type, dtype=dtype, hidden=H, intermediate=I, num_experts=E,
-        moe_layers=adapter.moe_layers(config), record_bytes=0,
+        moe_layers=adapter.moe_layers, record_bytes=0,
         quant=quant, group_size=group_size,
     )
     layout.record_bytes = StoreLayout.padded(layout.payload_bytes)  # round_up(payload, 4096)
@@ -118,6 +116,11 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
     shards = sorted(src.glob("*.safetensors"))
     if not shards:
         raise FileNotFoundError(f"no .safetensors files in {src}")
+    raw_keys = []
+    for shard in shards:  # names only: a problem shows up now, not after hours of converting
+        with safe_open(shard, framework="pt") as st:
+            raw_keys += st.keys()
+    plan = adapter.plan(raw_keys)
 
     written: dict[tuple[int, int], set[str]] = {}
     resident: dict[str, torch.Tensor] = {}
@@ -131,30 +134,29 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
             log(f"  reading {shard.name}")
             with safe_open(shard, framework="pt") as st:
                 for raw_key in st.keys():
-                    key = adapter.normalize_key(raw_key)
-                    if key is None:
+                    et = plan[raw_key]
+                    if et is None:  # the model doesn't use it (vision tower, MTP head, ...)
                         continue
-                    tk = adapter.parse_table_key(key)
-                    if tk is not None:
+                    if isinstance(et, TableShard):
                         if tables_from is None:
-                            _write_table_shard(table_dir, tables, tk, st.get_tensor(raw_key).to(tdtype))
+                            _write_table_shard(table_dir, tables, (et.name, et.index),
+                                               st.get_tensor(raw_key).to(tdtype))
                         continue
-                    et = adapter.parse_expert_key(key)
-                    if et is None:
+                    if not isinstance(et, ExpertTensor):  # a resident weight: `et` is its name
                         t = st.get_tensor(raw_key)
                         if t.is_floating_point():
-                            t = t.to(tdtype)
+                            t = t.to(adapter.weight_dtype(et, tdtype))
                         # clone: get_tensor can return a view of the shard's memory map, and
                         # keeping it would keep the whole shard mapped (on Windows a copy-on-
                         # write map counts against committed memory: Qwen4 hit 70 of 73 GB)
-                        resident[adapter.rename_resident(key)] = t.contiguous().clone()
+                        resident[et] = t.contiguous().clone()
                         continue
                     t = st.get_tensor(raw_key)
                     t = t.float() if quant else t.to(tdtype)  # quantize from the checkpoint values
                     experts = [(et.expert, t)] if et.expert is not None else list(enumerate(t))
                     elem_off, n = part_elems[et.part]
                     for e, w in experts:
-                        assert w.numel() == n, (key, w.shape)
+                        assert w.numel() == n, (raw_key, w.shape)
                         base = layout.offset(et.layer, e)
                         if quant:
                             codes, absmax = nf4_quantize(w, group_size)

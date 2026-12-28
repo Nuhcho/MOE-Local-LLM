@@ -1,30 +1,3 @@
-"""One batch-1 decode step with the fixed-shape parts replayed as CUDA graphs (#4).
-
-Decode is CPU-bound: per token the CPU launches ~1,300 small kernels and runs HF's Python
-around each one, while the GPU idles. Most of that work has the same shapes every token, so it
-can be recorded once as a CUDA graph and replayed with a single launch. Two things can't be:
-
-* attention: the KV cache grows every token (shapes change), and
-* the routed experts: which ones run is only known after the host reads the routing, and the
-  cache decides which slots they are in.
-
-So each layer is cut into
-
-    [graph A_l]  x = x2_{l-1} + mult * (moe_{l-1} (+ shared_{l-1}));  input norm; q/k/v; RoPE
-    eager        k, v = kv.update(k, v);  attention (HF's attention function)
-    [graph B_l]  o_proj; x2 = x + mult * o; post-attention norm; router + top-k; shared expert
-    eager        Runtime.run_experts (the one sync, cache lookups, expert kernels)
-
-plus a first graph (embedding, RoPE cos/sin) folded into A_0 and a last graph (final norm,
-lm_head, logit scaling). Graphs replay exactly the kernels they recorded, so logits stay
-bitwise equal to `model(...)` (tests/test_decode_step.py). Every op mirrors the HF modeling
-code of the four supported architectures in the same order.
-
-Used by Engine.generate_ids for decode on CUDA; prefill, other devices, batch > 1, sliding
-windows and MOE_NO_GRAPHS=1 use the plain HF forward. `graphs=False` runs the same split eagerly
-(for tests on CPU).
-"""
-
 from __future__ import annotations
 
 import os
@@ -33,21 +6,13 @@ import sys
 import torch
 from transformers.masking_utils import create_causal_mask
 
-from . import fused_ops
+from . import decode_attn, fused_ops
+from .kv import StreamingKVCache
 from .moe_block import label
 
 SUPPORTED = {"olmoe", "qwen2_moe", "mixtral", "granitemoe"}
 
-
-# Function: supported
-# Params:
-#     model: the offloaded HF causal LM.  config: its HF config.
-# Returns:
-#     str | None: None if DecodeStep can run this model, else the reason it can't.
-# Description:
-#     The split mirrors the four supported architectures with full (non-sliding) attention.
-# Usage:
-#     if supported(model, config) is None: step = DecodeStep(model, runtime, config)
+# Check whether this model is supported.
 def supported(model, config) -> str | None:
     if config.model_type not in SUPPORTED:
         return f"model type {config.model_type}"
@@ -181,6 +146,12 @@ class DecodeStep:
         self.exp: list = []
         self.gss: list = []  # graphs G: the lookahead guess, before graph C (with GPU staging)
         self.stg: dict = {}  # (layer, j) -> graph S: staging copy, replayed on the Stager's stream
+        # token graph (#32): one graph per token once the per-layer path ran sync-free everywhere
+        self.token = self.graphs and decode_attn.TOKEN_GRAPH and self.dtype == torch.bfloat16
+        self.tg = self.tg_key = self.tg_out = None
+        self.tg_fin: dict = {}  # MoE layer -> (topi, queued, residual) static tensors of the token graph
+        self.sf_all = False  # the last per-layer token ran every MoE layer sync-free (graph C)
+        self.tg_captures = 0
 
     # Function: _residual_add
     # Params:
@@ -364,7 +335,10 @@ class DecodeStep:
         self.pos.fill_(kv.get_seq_length())
         if not self.checked:
             self._check_mask(kv)
+        if self.token and self._token_ok(kv):
+            return self._token_step(kv)
         rt = self.runtime
+        n_sf = 0
         for l, layer in enumerate(self.layers):
             attn = layer.self_attn
             q, k, v = self.pre[l]()
@@ -402,6 +376,7 @@ class DecodeStep:
                         rt.stage_wait(l)
                         self.exp[l]()
                         rt.syncfree_finish(l, topi, queued, rt.residuals[l])
+                    n_sf += 1
                     continue
                 with label(rt, "moe.block"):  # route + shared expert ran inside graph B
                     out = rt.run_experts(l, h, topi, topw, self.blocks[l].act)
@@ -409,4 +384,104 @@ class DecodeStep:
                     self.moe_out[l].copy_(out)
                 else:
                     self.moe_out[l] = out
+        self.sf_all = n_sf == len(self.blocks) > 0
         return self.head()
+
+    # ---- token graph (#32) ------------------------------------------------------------------
+
+    def _token_ok(self, kv) -> bool:
+        """Can this token be the one-graph replay? (No side effects.)"""
+        rt = self.runtime
+        if not (self.sf_all and rt.decoding and isinstance(kv, StreamingKVCache) and kv.dev[0] is not None
+                and kv.n_gpu == kv.num_layers and not rt._pending and rt._gpu_routing()):
+            return False
+        if rt._table_dec is not self.c_dec or self.c_dec.table is not rt.cache.table:
+            return False
+        impl = self.layers[0].self_attn.config._attn_implementation
+        return impl == decode_attn.NAME and decode_attn.AVAILABLE
+
+    def _token_step(self, kv):
+        rt = self.runtime
+        kv.begin_step(1, None)  # grows the buffers if this token doesn't fit, counts the step
+        st, full = rt.get_stager(), rt.cache.all_on_device()
+        rt._set_stats_flag()
+        # kv.version: unique per buffer set (a new cache may reuse a freed cache's addresses for
+        # some layers only, so pointers alone can't tell a recorded graph is still valid)
+        key = (id(self.c_dec), id(st), full, rt._stats_flag, kv.version, id(rt.cache.table))
+        if key != self.tg_key:
+            self._token_capture(kv, st, full)
+            self.tg_key = key
+        self.tg.replay()
+        for l, (topi, queued, res) in self.tg_fin.items():
+            rt.residuals[l] = res
+            rt.syncfree_finish(l, topi, queued, res)  # counters only (GPU routing): no GPU work
+        for lay in kv.layers:
+            lay.length += 1
+        return self.tg_out
+
+    def _token_capture(self, kv, st, full):
+        rt = self.runtime
+        self.tg = self.tg_out = None  # free the old graph (its KV buffers may be gone)
+        self.tg_fin = {}
+        attn0 = self.layers[0].self_attn
+        K, V = kv.dev[0]
+        q = torch.zeros(1, attn0.config.num_attention_heads, 1, K.shape[-1], dtype=K.dtype, device=K.device)
+        decode_attn.decode_attention(q, K, V, attn0.scaling, n_ptr=self.pos, n_add=1)  # compile + scratch
+        saved = (self.b_out, self.attn_in, self.x_in, self.cos_sin)
+        n = len(self.layers)
+        self.b_out, self.attn_in, self.x_in = [None] * n, [None] * n, [None] * n
+        prof, rt.profile = rt.profile, False
+        g = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle(), capture_error_mode="thread_local"):
+                self.tg_out = self._token_body(kv, st, full)
+        finally:
+            rt.profile = prof
+            self.b_out, self.attn_in, self.x_in, self.cos_sin = saved
+        self.tg = g
+        self.tg_captures += 1
+
+    def _token_body(self, kv, st, full):
+        rt = self.runtime
+        idx = self.pos.view(1)
+        for l, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            q, k, v = self._pre(l)
+            K, V = kv.dev[l]
+            K.index_copy_(2, idx, k)  # row pos of the fixed-address buffers
+            V.index_copy_(2, idx, v)
+            self.attn_in[l] = decode_attn.decode_attention(q, K, V, attn.scaling, n_ptr=self.pos, n_add=1)
+            self.b_out[l] = self._post(l)
+            if l not in self.blocks:
+                continue
+            x2, h, topi, topw, _ = self.b_out[l]
+            res = x2.reshape(-1, x2.shape[-1])
+            rt.residuals[l] = res
+            if st and not full and rt.ctx.next_layers(l, 1):
+                queued = rt.queue_guess(l, res)
+                self._stage_raw(l, st, queued)
+            else:
+                queued = rt.syncfree_queue(l, res)
+                rt.stage_after(l, queued)
+            rt.stage_wait(l)
+            self._experts(l)
+            self.tg_fin[l] = (topi, queued, res)
+        return self._head()
+
+    def _stage_raw(self, l, st, queued):
+        """_stage without graph S (a graph can't be launched inside another graph's capture)."""
+        rt = self.runtime
+        nxts = rt.ctx.next_layers(l, st.depth)
+        first = l == rt.ctx.moe_layers[0]
+        jobs = [(j, t) for j, t in enumerate(nxts) if j == st.depth - 1 or first]
+        if not jobs:
+            return
+        ev = torch.cuda.Event()
+        ev.record()
+        with torch.cuda.stream(st.stream):
+            st.stream.wait_event(ev)
+            for j, t in jobs:
+                st.copy(t, queued[j])
+                e = torch.cuda.Event()
+                e.record(st.stream)
+                st.ready[t] = e

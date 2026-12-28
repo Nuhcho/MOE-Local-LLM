@@ -52,6 +52,9 @@ def resolve_source(source: str) -> Path:
 #         (see moeprefetch/quant.py). Resident weights always stay in `dtype`, which is also
 #         the compute dtype experts are dequantized to.
 #     group_size (int): weights per NF4 scale (G); every part's size I*H must divide by it.
+#     tables_from (str | Path | None): a store converted from the same checkpoint whose disk
+#         tables (tables/*.bin, e.g. Qwen4's 38 GB n-gram table) are hard-linked instead of
+#         written again (copied if the link fails).
 # Returns:
 #     StoreLayout: the layout written to out/index.json.
 # Description:
@@ -61,7 +64,10 @@ def resolve_source(source: str) -> Path:
 #         where each record is [gate (I*H) | up (I*H) | down (H*I)] elements, i.e.
 #             part_offset(gate) = 0, part_offset(up) = I*H*s, part_offset(down) = 2*I*H*s
 #         (s = bytes per element), and record_bytes = round_up(3*I*H*s, 4096).
-#       * every other tensor goes to resident.safetensors (renamed per the adapter).
+#       * every other tensor goes to resident.safetensors (renamed per the adapter), except
+#         keys the adapter skips (vision tower, MTP head) and shards of disk tables, which are
+#         concatenated in shard order into tables/<module path>.bin (raw rows, `dtype`) and
+#         described in tables.json; the model memory-maps them (tables.DiskEmbedding).
 #       * with quant="nf4" each part is quantized on its own (in float32 from the checkpoint
 #         values) and written as codes at  offset + elem_offset / 2  and scales at
 #             offset + numel / 2 + 4 * elem_offset / G
@@ -73,14 +79,19 @@ def resolve_source(source: str) -> Path:
 #     convert("ibm-granite/granite-3.1-1b-a400m-instruct", "store/granite")
 #     convert("D:/Qwen1.5-MoE-A2.7B", "D:/store/qwen15moe-nf4", quant="nf4")
 def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
-            quant: str | None = None, group_size: int = 64) -> StoreLayout:
+            quant: str | None = None, group_size: int = 64,
+            tables_from: str | Path | None = None) -> StoreLayout:
     if quant is not None and quant not in QUANT_FORMATS:
         raise ValueError(f"unknown quant format {quant!r}; choose from {QUANT_FORMATS}")
     src = resolve_source(source)
     out = Path(out)
+    if tables_from is not None and Path(tables_from).resolve() == out.resolve():
+        raise ValueError("tables_from is the output store itself: linking would delete its tables")
     out.mkdir(parents=True, exist_ok=True)
     config = AutoConfig.from_pretrained(src)
     adapter = get_adapter(config)
+    if adapter.text_config and hasattr(config, "text_config"):  # multimodal checkpoint: keep the text model
+        config = config.text_config
 
     if dtype is None:
         cfg_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
@@ -110,6 +121,8 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
 
     written: dict[tuple[int, int], set[str]] = {}
     resident: dict[str, torch.Tensor] = {}
+    tables: dict[str, dict] = {}  # module path -> {rows_per_shard, dim, shards seen}
+    table_dir = out / "tables"
     bin_path = out / "experts.bin"
     with open(bin_path, "wb") as f:
         f.truncate(layout.total_bytes)
@@ -117,15 +130,26 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
         for shard in shards:
             log(f"  reading {shard.name}")
             with safe_open(shard, framework="pt") as st:
-                for key in st.keys():
+                for raw_key in st.keys():
+                    key = adapter.normalize_key(raw_key)
+                    if key is None:
+                        continue
+                    tk = adapter.parse_table_key(key)
+                    if tk is not None:
+                        if tables_from is None:
+                            _write_table_shard(table_dir, tables, tk, st.get_tensor(raw_key).to(tdtype))
+                        continue
                     et = adapter.parse_expert_key(key)
                     if et is None:
-                        t = st.get_tensor(key)
+                        t = st.get_tensor(raw_key)
                         if t.is_floating_point():
                             t = t.to(tdtype)
-                        resident[adapter.rename_resident(key)] = t.contiguous()
+                        # clone: get_tensor can return a view of the shard's memory map, and
+                        # keeping it would keep the whole shard mapped (on Windows a copy-on-
+                        # write map counts against committed memory: Qwen4 hit 70 of 73 GB)
+                        resident[adapter.rename_resident(key)] = t.contiguous().clone()
                         continue
-                    t = st.get_tensor(key)
+                    t = st.get_tensor(raw_key)
                     t = t.float() if quant else t.to(tdtype)  # quantize from the checkpoint values
                     experts = [(et.expert, t)] if et.expert is not None else list(enumerate(t))
                     elem_off, n = part_elems[et.part]
@@ -147,12 +171,28 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
     if incomplete:
         raise ValueError(f"{len(incomplete)} experts incomplete in checkpoint, e.g. {incomplete[:3]}")
 
+    if tables_from is not None:
+        _link_tables(Path(tables_from), out)
+    elif tables:
+        meta = {}
+        for name, tb in tables.items():
+            n = len(tb["shards"])
+            if sorted(tb["shards"]) != list(range(n)):
+                raise ValueError(f"table {name}: shards missing, got {sorted(tb['shards'])[:5]}...")
+            meta[name] = {"rows": n * tb["rows"], "dim": tb["dim"], "dtype": dtype, "file": f"{name}.bin"}
+        (table_dir / "tables.json").write_text(json.dumps(meta, indent=2))
+
     save_file(resident, str(out / "resident.safetensors"))
     layout.save(out / "index.json")
     # remember where the store came from (chat.py uses it to link checkpoints to stores)
     (out / "source.json").write_text(json.dumps({"source": source, "path": str(src.resolve())}, indent=2))
+    tok = src / adapter.tokenizer_dir if adapter.tokenizer_dir else src
     for name in _COPY_FILES:
-        if (src / name).exists():
+        if name == "config.json" and adapter.text_config:
+            config.save_pretrained(out)  # the text config (model_type e.g. qwen4_moe_text)
+        elif (tok / name).exists():
+            shutil.copy(tok / name, out / name)
+        elif (src / name).exists():
             shutil.copy(src / name, out / name)
 
     res_bytes = sum(t.numel() * t.element_size() for t in resident.values())
@@ -175,3 +215,51 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
 def _write(f, pos: int, t: torch.Tensor) -> None:
     f.seek(pos)
     f.write(memoryview(t.contiguous().view(torch.uint8).numpy()).cast("B"))
+
+
+# Function: _write_table_shard
+# Params:
+#     table_dir (Path): out/tables.  tables (dict): per-table state, updated.
+#     tk ((str, int)): (module path, shard index).  t (Tensor [rows, dim]): the shard.
+# Returns:
+#     None
+# Description:
+#     Shard i lands at byte offset i * rows * dim * s of tables/<module path>.bin, so the file
+#     is the tables' rows concatenated in shard order (what transformers' Concatenate(dim=0)
+#     builds). All shards of a table must have the same shape.
+def _write_table_shard(table_dir: Path, tables: dict, tk, t: torch.Tensor) -> None:
+    name, idx = tk
+    path = table_dir / f"{name}.bin"
+    if name not in tables:  # an old file may be hard-linked to another store: never write into it
+        path.unlink(missing_ok=True)
+    tb = tables.setdefault(name, {"rows": t.shape[0], "dim": t.shape[1], "shards": set()})
+    if tuple(t.shape) != (tb["rows"], tb["dim"]):
+        raise ValueError(f"table {name}: shard {idx} has shape {tuple(t.shape)}, expected {(tb['rows'], tb['dim'])}")
+    table_dir.mkdir(exist_ok=True)
+    with open(path, "r+b" if path.exists() else "wb") as f:
+        _write(f, idx * t.numel() * t.element_size(), t)
+    tb["shards"].add(idx)
+
+
+# Function: _link_tables
+# Params:
+#     src_store (Path): a store with tables/ (converted from the same checkpoint and dtype).
+#     out (Path): the store being written.
+# Returns:
+#     None
+# Description:
+#     Hard-links (or copies, if linking fails) tables.json and every table file.
+def _link_tables(src_store: Path, out: Path) -> None:
+    import os
+
+    src_dir, dst_dir = src_store / "tables", out / "tables"
+    meta = json.loads((src_dir / "tables.json").read_text())
+    dst_dir.mkdir(exist_ok=True)
+    for name in ["tables.json"] + [m["file"] for m in meta.values()]:
+        dst = dst_dir / name
+        if dst.exists():
+            dst.unlink()
+        try:
+            os.link(src_dir / name, dst)
+        except OSError:
+            shutil.copy(src_dir / name, dst)

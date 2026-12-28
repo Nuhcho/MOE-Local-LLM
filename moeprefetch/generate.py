@@ -77,7 +77,10 @@ class Engine:
     #     kv = engine.new_kv(); engine.model(input_ids=ids, past_key_values=kv, use_cache=True)
     def new_kv(self):
         self.close_kv()
-        if self.kv_gpu_gb is None and self.device.type != "cuda":
+        hybrid = any(t != "full_attention" for t in (getattr(self.config, "layer_types", None) or []))
+        if hybrid:  # linear-attention / recurrent layers (Qwen4): HF's cache keeps their states
+            self.kv = DynamicCache(config=self.config)
+        elif self.kv_gpu_gb is None and self.device.type != "cuda":
             self.kv = DynamicCache(config=self.config)
         else:
             self.kv = StreamingKVCache(self.config.num_hidden_layers, self.device, self.kv_gpu_gb,

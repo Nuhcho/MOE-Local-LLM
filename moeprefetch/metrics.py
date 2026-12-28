@@ -21,6 +21,9 @@ class Metrics:
     prefetch_issued: int = 0  # prefetches that caused new work (disk read or copy)
     prefetch_used: int = 0  # ...that were used by a later demand lookup
     prefetch_wasted: int = 0  # ...evicted before being used
+    host_prefetch: int = 0  # disk -> RAM only reads for guesses >= 2 layers ahead (#7)
+    host_prefetch_used: int = 0  # ...later needed in VRAM (promoted by a prefetch or a demand lookup)
+    evictions: int = 0  # experts removed from VRAM (prefetch, demand or rebalancing)
 
     # predictor accuracy (decode only): of the experts each layer needed, how many were predicted
     pred_demand: int = 0
@@ -142,6 +145,10 @@ class Metrics:
             "stall_s": round(self.stall_s, 3),
             "prefetch_issued": self.prefetch_issued,
             "prefetch_precision": round(self.prefetch_precision, 4),
+            "prefetch_wasted": self.prefetch_wasted,
+            "host_prefetch": self.host_prefetch,
+            "host_prefetch_used": self.host_prefetch_used,
+            "evictions": self.evictions,
             "pred_recall": round(self.pred_recall, 4),
             "swaps": self.swaps,
             "gb_read": round(self.bytes_read / 1e9, 3),

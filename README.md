@@ -40,7 +40,9 @@ python main.py quality --store store/olmoe --store-b store/olmoe-nf4
 pytest
 ```
 
-Supported architectures: OLMoE, Qwen1.5/2-MoE, Mixtral, GraniteMoE (see `moeprefetch/adapters.py`).
+Supported architectures: OLMoE, Qwen1.5/2-MoE, Mixtral, GraniteMoE, and the text part of Qwen4-MoE (see `moeprefetch/adapters.py`).
+Qwen4 doesn't use the CUDA-graph decode path yet, so it runs much slower than the others (~7 tok/s for Qwen4-35B-A3B NF4 on an RTX 4070 SUPER).
+Its 38 GB n-gram table stays on disk; `convert --tables-from <store>` hard-links it from an existing store of the same checkpoint and dtype.
 Small models for quick experiments: `ibm-granite/granite-3.1-1b-a400m-instruct` (~2.7 GB),
 `allenai/OLMoE-1B-7B-0924` (~14 GB).
 
@@ -87,6 +89,10 @@ Predictors:
 - **lookahead**: runs the next layers' routers on the current hidden state. Hidden states change slowly from layer to layer, so this predicts the next layers' experts well.
 - **combined**: lookahead scores plus the request profile.
 
+Two debugging switches (environment variables), both for features that are on by default:
+- `MOE_NO_TOKEN_GRAPH=1`: replay CUDA graphs per layer instead of one graph per decoded token.
+- `MOE_NO_HOST_STAGE=1`: prefetch guesses two or more layers ahead into VRAM, instead of only into RAM.
+
 ## Status / what to work on next
 
 Verified so far:
@@ -106,5 +112,4 @@ Prefetching used to make things ~45% slower: wrong guesses evicted experts that 
 Next steps:
 1. Benchmark a larger model (OLMoE, Qwen1.5-MoE) from an NVMe drive.
 2. Cut predictor overhead: fuse the lookahead routers into one matmul, or predict asynchronously. When everything fits in RAM, the predictor currently costs ~18%.
-3. Stage deeper predictions into the host tier only.
-4. Not built yet: offline trace recording and replay, a learned predictor, and quantized experts (needed for Mixtral-sized models).
+3. Not built yet: offline trace recording and replay, a learned predictor, and quantized experts (needed for Mixtral-sized models).

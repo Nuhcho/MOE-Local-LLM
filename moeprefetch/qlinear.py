@@ -156,7 +156,7 @@ def check_spec(value: str) -> str:
 def target_group(name: str) -> str:
     if ".shared_expert." in name:
         return "shared"
-    return "attn" if ".self_attn." in name else "mlp"
+    return "attn" if (".self_attn." in name or ".linear_attn." in name) else "mlp"
 
 
 # Function: quantized_bytes
@@ -329,7 +329,8 @@ def quant_targets(model, moe_layers, moe_attr: str, spec) -> dict[str, str]:
 def _linear_targets(model, moe_layers, moe_attr: str) -> list[str]:
     out = []
     for i, layer in enumerate(model.model.layers):
-        subs = [("self_attn", layer.self_attn)]
+        # full attention, or linear attention (Qwen4's gated delta-net layers)
+        subs = [(n, getattr(layer, n)) for n in ("self_attn", "linear_attn") if hasattr(layer, n)]
         mlp = getattr(layer, moe_attr, None) if i in moe_layers else getattr(layer, "mlp", None)
         if i in moe_layers:
             se = getattr(mlp, "shared_expert", None)

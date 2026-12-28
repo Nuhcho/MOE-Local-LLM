@@ -125,6 +125,7 @@ class ExpertCache:
         self.pinned: set[Key] = set()  # in use by compute right now
         self.protected: set[Key] = set()  # needed by the current layer; prefetches won't evict
         self.prefetched: set[Key] = set()  # prefetched and not yet used
+        self.host_prefetched: set[Key] = set()  # read into RAM only (host_only), not yet promoted
         self.urgent: set[Key] = set()  # reads in flight for the current layer
         # installed for the current layer before get(): key -> "host_hits" | "misses" (what get() counts)
         self.urgent_installed: dict[Key, str] = {}
@@ -162,6 +163,10 @@ class ExpertCache:
     # Params:
     #     keys (iterable[(layer, expert)]): experts to bring onto the device, highest priority first.
     #     urgent (bool): True for the experts the current layer needs right now.
+    #     host_only (bool): bring them into host RAM only (disk -> RAM, no device slot, no
+    #         eviction): for guesses >= 2 layers ahead (#7). A later prefetch or get() of the
+    #         key promotes it from RAM. Keys already on the device, in RAM or in flight are left
+    #         as they are (a RAM hit is refreshed in the host LRU).
     # Returns:
     #     None
     # Description:
@@ -177,8 +182,17 @@ class ExpertCache:
     # Usage:
     #     cache.prefetch(predicted)                # speculative
     #     cache.prefetch(keys, urgent=True)        # this layer's experts
-    def prefetch(self, keys, urgent: bool = False) -> None:
+    def prefetch(self, keys, urgent: bool = False, host_only: bool = False) -> None:
         self._poll()
+        if host_only:
+            for key in keys:
+                if key in self.host_lru:
+                    self.host_lru.move_to_end(key)
+                elif (key not in self.dev_lru and key not in self.inflight
+                      and len(self.inflight) < self.max_inflight and self._start_read(key)):
+                    self.host_prefetched.add(key)
+                    self.metrics.host_prefetch += 1
+            return
         for key in keys:
             if not urgent:
                 # wanted = max(wanted, visits[layer] + 1): expected at this layer's next visit
@@ -374,6 +388,7 @@ class ExpertCache:
         self.pinned.clear()
         self.protected.clear()
         self.prefetched.clear()
+        self.host_prefetched.clear()
         self.urgent.clear()
         self.urgent_installed.clear()
         self.visits = dict.fromkeys(self.visits, 0)
@@ -659,7 +674,8 @@ class ExpertCache:
             return self.host_free.pop()
         if not self.host_lru:
             return None
-        _, slot = self.host_lru.popitem(last=False)
+        old, slot = self.host_lru.popitem(last=False)
+        self.host_prefetched.discard(old)
         return slot
 
     # Function: _stale
@@ -708,6 +724,7 @@ class ExpertCache:
     #     far (the CPU runs ahead of the GPU).
     def _evict(self, victim: Key) -> int:
         slot = self.dev_lru.pop(victim)
+        self.metrics.evictions += 1
         if self.table is not None:
             # Point the victim back at its RAM row, then let the next copy into this slot wait
             # for everything queued so far: kernels the CPU launched ahead may still read it.
@@ -843,4 +860,7 @@ class ExpertCache:
         self.host_copied[hslot] = ev
         self.dev_lru[key] = dslot
         self._touch(key)
+        if key in self.host_prefetched:  # a RAM-only guess (#7) promoted to VRAM
+            self.host_prefetched.discard(key)
+            self.metrics.host_prefetch_used += 1
         return True

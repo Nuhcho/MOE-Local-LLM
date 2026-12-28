@@ -50,6 +50,36 @@ class Adapter:
     routing: str  # "softmax_topk" or "topk_softmax"
     renames: list[tuple[str, str]] = field(default_factory=list)  # checkpoint -> module names
     has_shared_expert: bool = False
+    # applied to every checkpoint key before anything else (e.g. Qwen4's `model.language_model.`)
+    source_renames: list[tuple[str, str]] = field(default_factory=list)
+    skip: list[str] = field(default_factory=list)  # regexes of checkpoint keys to drop (vision, MTP)
+    text_config: bool = False  # the checkpoint is multimodal: the store keeps config.text_config
+    # residual-stream norm in front of the MoE block (lookahead hook); None: the block's input is
+    # already its router input (Qwen4's hyper-connection mix), hooked on the block itself
+    norm_attr: str | None = "post_attention_layernorm"
+    # big embedding tables kept on disk (memory-mapped): regex with groups (module path, shard index)
+    tables: str | None = None
+    tokenizer_dir: str | None = None  # subfolder with the tokenizer files to copy, if not the root
+
+    # Function: normalize_key
+    # Params:
+    #     key (str): a raw checkpoint tensor name.
+    # Returns:
+    #     str | None: the key after source_renames, or None if it matches `skip`.
+    def normalize_key(self, key: str) -> str | None:
+        for pattern, repl in self.source_renames:
+            key = re.sub(pattern, repl, key)
+        return None if any(re.search(p, key) for p in self.skip) else key
+
+    # Function: parse_table_key
+    # Params:
+    #     key (str): a normalized checkpoint tensor name.
+    # Returns:
+    #     (str, int) | None: (module path of the disk table, shard index) if the tensor is a shard
+    #     of one, else None.
+    def parse_table_key(self, key: str) -> tuple[str, int] | None:
+        m = re.match(self.tables, key) if self.tables else None
+        return (m.group(1), int(m.group(2))) if m else None
 
     # Function: parse_expert_key
     # Params:
@@ -161,6 +191,17 @@ ADAPTERS = {
         "mixtral", moe_attr="mlp", router_attr="gate", routing="softmax_topk",
         renames=[(r"\.block_sparse_moe\.", ".mlp.")],
     ),
+    # Qwen4-MoE (text part): MoE block like Qwen2-MoE (softmax -> top-k, shared expert with a
+    # sigmoid gate, fused 3D experts); hyper-connections instead of a post-attention norm, a
+    # hybrid linear/full attention stack and a 38 GB hashed n-gram table (kept on disk)
+    "qwen4_moe": (_qwen4 := Adapter(
+        "qwen4_moe", moe_attr="mlp", router_attr="gate", routing="softmax_topk", has_shared_expert=True,
+        source_renames=[(r"^model\.language_model\.", "model.")],
+        skip=[r"^model\.visual\.", r"^mtp\."], text_config=True, norm_attr=None,
+        tables=r"^(model\.layers\.\d+\.ple\.ple_embedding\.ngram_embedding)\.shard_(\d+)\.weight$",
+        tokenizer_dir="tokenizer-compat",
+    )),
+    "qwen4_moe_text": _qwen4,
     "granitemoe": Adapter(
         "granitemoe", moe_attr="block_sparse_moe", router_attr="router", routing="topk_softmax",
         renames=[(r"\.router\.layer\.weight$", ".router.weight")],

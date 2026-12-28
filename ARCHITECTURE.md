@@ -115,7 +115,7 @@ run time:
 |---|---|
 | `main.py` | CLI: `convert`, `generate`, `bench`, `chat`, `compare`, `quality`, `suite`, `dashboard` |
 | `chat.py`, `compare.py` | Thin wrappers around `moeprefetch.chat.main` / `moeprefetch.compare.main` |
-| `moeprefetch/adapters.py` | Per-architecture names and rules (OLMoE, Qwen2-MoE, Mixtral, GraniteMoE) |
+| `moeprefetch/adapters.py` | Per-architecture names and rules (OLMoE, Qwen2-MoE, Mixtral, GraniteMoE, Qwen4-MoE) |
 | `moeprefetch/convert.py` | HF checkpoint → store (optionally NF4) |
 | `moeprefetch/quant.py` | NF4 levels, quantize, nibble packing, `Dequantizer` |
 | `moeprefetch/qlinear.py` | Quantized resident weights (`--resident-quant`): `QuantLinear` (NF4 / int8, fused GEMV for decode, exact dequant + `F.linear` otherwise), `PinnedEmbedding` (table in pinned RAM) |
@@ -125,7 +125,9 @@ run time:
 | `moeprefetch/cache.py` | `ExpertCache`: VRAM + RAM tiers, async disk reads, eviction policy |
 | `moeprefetch/moe_block.py` | `OffloadedMoEBlock` (routing) and `Runtime.run_experts` (the hot path) |
 | `moeprefetch/model.py` | Builds the offloaded HF model, default memory budgets |
-| `moeprefetch/decode_step.py` | `DecodeStep`: one batch-1 decode token with the fixed-shape parts of each layer replayed as CUDA graphs (#4, §14b) |
+| `moeprefetch/decode_step.py` | `DecodeStep`: one batch-1 decode token with the fixed-shape parts of each layer replayed as CUDA graphs (#4, §14b), or the whole token as one graph (#32) |
+| `moeprefetch/decode_attn.py` | Split-K decode attention (`moe_decode`), length from GPU memory for the token graph |
+| `moeprefetch/tables.py` | `DiskEmbedding`: huge lookup tables (Qwen4's n-gram embedding) memory-mapped from the store's `tables/` |
 | `moeprefetch/predictors/` | `none`, `frequency`, `prompt_profile`, `lookahead`, `combined` |
 | `moeprefetch/metrics.py` | Hit/miss/prefetch counters, timings, derived rates |
 | `moeprefetch/kv.py` | `StreamingKVCache`: KV cache with a VRAM budget, spilled layers streamed from pinned RAM |
@@ -155,6 +157,13 @@ Each supported `model_type` has an `Adapter` that records what differs between a
   `model.layers.L.mlp.experts.gate_up_proj` / `down_proj` (Granite: `input_linear` /
   `output_linear`).
 * `rename_resident`: maps old checkpoint names to the names transformers 5 expects.
+* Multimodal / new-style checkpoints (Qwen4, 2026-12-25): `source_renames` (regex renames applied
+  to every key first, e.g. `model.language_model.` → `model.`), `skip` (keys never converted:
+  vision tower, MTP head), `text_config` (build the text-only config), `norm_attr` (the norm in
+  front of the router; `None` when there is none: lookahead then hooks the MoE block's input and
+  folds with an all-ones `UnitRMSNorm`), `tables` (regex for sharded lookup tables that go to
+  `tables/` on disk instead of VRAM, §5.1) and `tokenizer_dir` (a subfolder with a tokenizer that
+  needs no remote code).
 
 The two routing orders:
 
@@ -179,6 +188,16 @@ model-specific.
 ---
 
 ## 5. The store format (`store.py`, `convert.py`)
+
+**Lookup tables on disk (`tables/`, `tables.py`, 2026-12-25).** Qwen4's per-layer n-gram
+embedding is 160 M rows × 128 (38 GiB bf16, 128 checkpoint shards), far too big for VRAM or a
+pinned buffer, and each token reads only a few rows. The converter writes the shards back to back
+into `tables/<module name>.bin` (row order = HF's `Concatenate(dim=0)`) with `tables.json`
+(`rows`, `dim`, `dtype`, `file`); `convert --tables-from <other store>` hard-links an existing
+table instead of rewriting 38 GiB. At load, `tables.DiskEmbedding` replaces the module: an
+`np.memmap` of the file, rows gathered on the CPU (the OS page cache keeps hot rows) and copied to
+the activations' device. Its `weight` is an empty CPU tensor, because HF's code only reads
+`weight.device`.
 
 ### 5.1 Files
 
@@ -335,7 +354,7 @@ for each group g of G = 64 weights:
 | Tier | Buffer | Shape / dtype |
 |---|---|---|
 | Device | `dev_buf` | `[device_slots, slot_numel]` of `slot_dtype`: model dtype × 3IH, or uint8 × payload_bytes for NF4 |
-| Host | `host_buf` | `[host_slots, record_bytes]` uint8, 4 KiB-aligned rows, pinned on CUDA |
+| Host | `host_buf` | `[host_slots, record_bytes]` uint8, 4 KiB-aligned rows, pinned on CUDA (≥64 MiB: exact size, see below) |
 | NF4 scratch | `scratch` | `[3IH]` in the compute dtype, where `get()` dequantizes into |
 
 Budgets in GB become slot counts:
@@ -353,6 +372,17 @@ slots = floor( GB · 2³⁰ / payload_bytes )
 
 The host tier doubles as the **staging area** for disk reads. It always has at least
 `max_inflight + workers` slots.
+
+**Exact-size pinned memory (2026-12-25).** PyTorch's caching host allocator rounds every pinned
+block up to a power of two: a 17 GiB RAM tier committed 32 GiB. On Windows the commit limit is RAM +
+page file (67.6 GB here), so Qwen4's bf16 store with a 24 GB tier failed at load ("resource already
+mapped" when pinning the embedding, or an access violation in `load_file`). `store.aligned_empty`
+now gets buffers ≥64 MiB from `store.exact_pinned`: `cudaHostAlloc` at the exact size through the
+CUDA runtime library PyTorch ships (ctypes), wrapped as a tensor over a NumPy view and freed with
+`cudaFreeHost` when the last view is gone. Default flags, like torch's allocator, so the GPU still
+reads it through the host pointer (sync-free table). `cudaHostRegister` on ordinary memory was
+tried first: on Windows its device address differs from the host address, so table reads faulted.
+Falls back to torch's allocator on ROCm or if the library isn't found.
 
 ### 7.2 Threads and ordering
 
@@ -1017,8 +1047,8 @@ work moved to idle time); with that detector its recall is 0.772, still below pl
 
 ## 13. Tests (`tests/`)
 
-All tests use tiny random models built by `conftest.make_tiny` (4 architectures, H = 32), so no
-downloads are needed.
+All tests use tiny random models built by `conftest.make_tiny` (4 architectures in the shared
+fixture plus Qwen4 in `EXTRA_CONFIGS`, H = 32), so no downloads are needed.
 
 | File | Covers |
 |---|---|
@@ -1034,6 +1064,8 @@ downloads are needed.
 | `test_db.py` | Recording is idempotent and keeps NULLs/text, old databases get new columns, CSV import == direct recording, SQLite migration (missing columns -> NULL), value coercion, the suite writes the database (default / `--db` / `--no-db`) and keeps going without Postgres, **every dashboard query runs** against a test database (speedup values checked), compose / provisioning / dashboard agree on ports, credentials and uid, CLI. Uses a throwaway schema per test in the compose Postgres (skipped if it isn't running); tests can never write to the real database |
 | `test_suite.py` | Variant parsing, scoring, a full 5-variant run on the tiny model (KV streaming / no predictor give **KL exactly 0**, transformers ≈ 0, NF4 > 0), output files, failure isolation, `--only` / overrides, CLI, CUDA `device_map` path |
 | `test_decode_step.py` | `DecodeStep` logits are **`torch.equal`** to `model(...)`: the eager split on CPU for every architecture, CUDA graphs for every architecture × predictor and with KV streamed from RAM (budget 0, growing buffers); `Engine` uses graphs and `MOE_NO_GRAPHS=1` turns them off with the same tokens |
+| `test_qwen4.py` | Tiny random Qwen4 (hyper-connections, linear attention, n-gram table on disk): store layout, `DiskEmbedding` == the HF embedding, offloaded == HF for every predictor × CPU/CUDA, NF4 == HF with dequantized experts, Engine with int8 resident weights is deterministic |
+| `test_syncfree.py` (token graph) | Token graph == per-layer graphs == `model()` **bitwise** (every architecture × `none` / lookahead depth 1–2 / all in VRAM, KV growing every 4 tokens), and re-recorded for every request |
 | `test_quant.py` | NF4 levels, nibbles, error bounds, the parts-never-share-a-group property, CPU vs CUDA bitwise dequant, layout and back-compat, converter, cache packing, **NF4 model == HF model with dequantized experts** (all architectures × predictors × devices, including 2-slot churn), quality bound, CLI/bench/quality smoke |
 
 Rule: equivalence tests stay exact. A change to numerics in `run_experts` is a bug, not a
@@ -1621,7 +1653,87 @@ per-weight rounding:
 
 Lookahead now matches `none` with few experts missing and beats it by 11% at 20%. A whole-token
 CUDA graph was ruled out first: with every expert in VRAM the GPU is idle only ~0.15 ms per
-token. Open: the real NF4 GEMV (20.0 µs) still trails the probe kernel (17.1 µs) on the same data.
+token. (Built anyway in #32, next section: +4–7%, because the CPU, not GPU idle time, was the
+limit.) Open: the real NF4 GEMV (20.0 µs) still trails the probe kernel (17.1 µs) on the same data.
+
+### Token graph (2026-12-25, #32): one CUDA graph per token
+
+When every MoE layer ran sync-free in the previous token (graph C, `DecodeStep.sf_all`), the
+predictor needs no CPU routing (`Runtime._gpu_routing()`: `none`, GPU-staged lookahead, or all
+experts in VRAM), the KV cache is a `StreamingKVCache` fully in VRAM and attention is `moe_decode`
+in bf16, nothing in a decode token needs the CPU. `DecodeStep._token_step` then replays **one**
+graph for the whole token: embedding, every layer's graphs A/B/G/C (recorded from the same Python
+functions, not as nested graphs: a graph can't be launched inside another capture), the staging
+copies on `Stager.stream` (fork/join with events inside the capture), and the head. Afterwards
+the CPU only runs `syncfree_finish` per MoE layer (counters, no GPU work) and advances the KV
+lengths.
+
+What had to become replayable at any length:
+
+* **KV write:** `K.index_copy_(2, pos, k)` into the preallocated `[1, Hkv, cap, D]` buffers, with
+  `pos` the GPU tensor DecodeStep already filled per token.
+* **Attention:** `decode_attention(q, K_full, V_full, scale, n_ptr=pos, n_add=1)`; the kernel loads
+  `n = *n_ptr + n_add` (the eager path passes `n_add = n` and a zero tensor). The split count now
+  comes from the buffer's **capacity** (`decode_attn.capacity`, read from the head stride), so the
+  grid is the same every token; splits past `n` are empty (`m = -inf`, weight 0 in `_combine`).
+  The kernel is used at every length in this mode (`MIN_TOKENS = 1`), `model()` too, so
+  `DecodeStep == model()` stays bitwise. End to end that costs nothing at short contexts (per-layer
+  path: 150.0 vs 148.2 tok/s with SDPA below 768).
+* **Re-recording:** key `(decoder, stager, all_on_device, stats flag, kv.version, cache.table)`.
+  `StreamingKVCache.version` comes from one global counter, bumped on every (re)allocation
+  (`_grow`, `close`). The first version keyed on layer 0's `data_ptr()`: a new request's cache got
+  the same address for layer 0 but not for the others, and the old graph wrote into freed memory
+  (illegal address, every run on Qwen + int8). `test_token_graph_rerecords_for_each_request`.
+  A re-record costs one capture (~the Python of one eager token); it happens once per request and
+  every `chunk` (256) tokens.
+
+Same machine, one engine per process, 3 alternating runs, Qwen NF4, int8 resident unless noted,
+decode tok/s, per-layer graphs → token graph:
+
+| case | per-layer | token graph |
+|---|---|---|
+| all experts in VRAM, none | 148.5 | **154.4** (+4.0%) |
+| all in VRAM, lookahead | 148.0 | **154.4** (+4.3%) |
+| all in VRAM, `nf4` resident | 170.1 | **179.0** (+5.2%) |
+| ~5% outside VRAM, none / lookahead | 133.3 / 130.0 | **138.7 / 139.4** (+4.0 / +7.2%) |
+| ~20% outside VRAM, none / lookahead | 102.9 / 112.1 | **106.4 / 119.0** (+3.4 / +6.2%) |
+| 3k context | 125.9 | 125.9 |
+
+At 3k tokens attention keeps the GPU busy, so the CPU's gaps were already hidden. On by default;
+`MOE_NO_TOKEN_GRAPH=1` turns it off (and brings back SDPA below 768 tokens). Everything else
+(KV spilled to RAM, CPU-routing predictors, non-NF4 stores, Qwen4) keeps the per-layer path.
+
+### Host-only staging for far guesses (2026-12-25, #7)
+
+`lookahead:depth=2` guesses two MoE layers ahead. Before, every guess took a VRAM slot at once
+(disk → RAM → VRAM), evicting experts needed sooner, and wrong depth-2 guesses wasted the slot
+and the copy. `Runtime._prefetch_guesses` now sends guesses for the next MoE layer to VRAM as
+before and the rest to `cache.prefetch(keys, host_only=True)`: a disk read into a RAM slot, no VRAM
+slot, no eviction (`_finish_read` installs to VRAM only for demand or `want_device`). One layer
+later the same expert is a depth-1 guess and is promoted from RAM (a PCIe copy instead of a disk
+read). Metrics: `host_prefetch`, `host_prefetch_used` (later installed in VRAM), `evictions`,
+`prefetch_wasted`. Inactive without a RAM tier; `MOE_NO_HOST_STAGE=1` turns it off. The sync-free
+path with GPU staging doesn't prefetch on the CPU, so this applies to the synchronous path and
+sync-free without a stager.
+
+Qwen1.5 bf16, RAM tier 8 GB (~470 of 1,440 experts), 300 VRAM slots, page cache bypassed,
+2 prompts × 64 tokens (2 runs, within 0.3%):
+
+| predictor | tok/s | GB read | evictions | wasted VRAM prefetches |
+|---|---|---|---|---|
+| none | 5.67 | 147.4 | 10,601 | 0 |
+| depth 1 | **6.49** | 168.2 | 12,110 | 1,135 / 7,924 |
+| depth 2, host staging off | 5.81 | 187.6 | 13,592 | 2,182 / 9,611 |
+| depth 2, host staging on | 5.89 | 185.5 | 12,135 | 763 / 3,300 (+5,892 RAM-only, 90% used) |
+
+Fewer wasted VRAM prefetches (−65%) and evictions (−11%), but depth 2 still reads more from disk
+than depth 1 (RAM-only reads push other experts out of the 8 GB tier) and disk bandwidth is the
+limit, so depth 1 stays the default.
+
+Qwen4-35B-A3B bf16 (60 GiB of experts), RAM tier 24 GB, 519 VRAM slots: `none` 5.50 tok/s, depth 1
+5.15, depth 2 4.98 → 5.05 with host staging (evictions 52,110 → 38,624, wasted VRAM prefetches
+21,700 → 8,620; 2,194 RAM-only reads, 67% used). Qwen4 decodes eagerly (CPU-bound, ~1 s of disk
+stall per run), so every predictor costs more than it saves there.
 
 ### Predictor overhead (2026-12-21, #6)
 

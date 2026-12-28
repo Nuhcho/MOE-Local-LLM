@@ -44,18 +44,29 @@ ENABLED = AVAILABLE and os.environ.get("MOE_NO_DECODE_ATTN", "") in ("", "0")
 BS = 64  # tokens per tile
 TARGET_PROGRAMS = 128  # ~2 programs per SM on a 56-SM card (more made no difference at 1k-8k)
 MIN_TOKENS = 768  # shorter contexts keep SDPA: faster there (RTX 4070 SUPER, Qwen: 25 vs 38 us at 512)
+# the token graph (#32, DecodeStep's one graph per token; MOE_NO_TOKEN_GRAPH=1 turns it off) needs
+# this kernel at every length, since SDPA can't be replayed at a new length; model() uses it too,
+# to stay bitwise equal. End to end that costs nothing at short contexts (Qwen NF4, per-layer
+# path: 150.0 vs 148.2 tok/s with SDPA below 768 tokens)
+TOKEN_GRAPH = os.environ.get("MOE_NO_TOKEN_GRAPH", "") in ("", "0")
+if TOKEN_GRAPH:
+    MIN_TOKENS = 1
 NAME = "moe_decode"
 
 if triton is not None:
 
     # n and chunk change every token: no value specialization, or Triton compiles new variants
     # mid-generation (seen as 96 -> 126 tok/s over three runs while its disk cache filled)
-    @triton.jit(do_not_specialize=["n", "chunk"])
-    def _attn_part(q_ptr, k_ptr, v_ptr, out_ptr, part_ptr, cnt_ptr, n, chunk, scale, k_sh, k_st, v_sh, v_st,
+    @triton.jit(do_not_specialize=["n_add"])
+    def _attn_part(q_ptr, k_ptr, v_ptr, out_ptr, part_ptr, cnt_ptr, n_ptr, n_add, scale, k_sh, k_st, v_sh, v_st,
                    GROUP: tl.constexpr, D: tl.constexpr, BS: tl.constexpr, SPLITS: tl.constexpr):
         # program (h, s): softmax(scale · K q_h) V over tokens [s·chunk, min((s+1)·chunk, n)) of kv
         # head h // GROUP; one split writes the output, more write (m, l, acc) and the last one
-        # of head h to finish combines them (_combine)
+        # of head h to finish combines them (_combine). n = *n_ptr + n_add: the eager path passes
+        # n in n_add (n_ptr -> 0), the token graph (#32) the position buffer + 1, so a recorded
+        # graph works at any length; chunk = whole tiles per split, from n.
+        n = tl.load(n_ptr).to(tl.int32) + n_add
+        chunk = tl.cdiv(n, SPLITS * BS) * BS
         h = tl.program_id(0)
         sp = tl.program_id(1)
         hk = h // GROUP
@@ -128,7 +139,8 @@ def supported(q, k, v, mask) -> bool:
 
 # Function: splits_for
 # Params:
-#     n (int): context length.  heads (int): query heads.
+#     n (int): context length (decode_attention passes the KV buffer's capacity, so the split
+#         count doesn't change token by token and a CUDA graph can replay it).  heads (int): query heads.
 # Returns:
 #     int: chunks per head, a power of 2 (1 for short contexts), each at least one BS tile.
 def splits_for(n: int, heads: int) -> int:
@@ -143,17 +155,41 @@ def splits_for(n: int, heads: int) -> int:
 #     Tensor [1, 1, H, D]: attention output, laid out like HF's (batch, query, head, dim).
 # Usage:
 #     out = decode_attention(q, k, v, 1 / math.sqrt(D))   # check supported() first
-def decode_attention(q, k, v, scale):
+def decode_attention(q, k, v, scale, n_ptr=None, n_add=None):
     H, D, n = q.shape[1], q.shape[-1], k.shape[2]
     out = torch.empty((1, 1, H, D), dtype=q.dtype, device=q.device)
     q = q.contiguous()
-    splits = splits_for(n, H)
-    chunk = -(-n // (splits * BS)) * BS  # whole tiles per split
+    splits = splits_for(capacity(k), H)
     part, cnt = _scratch(q.device, H, splits, D) if splits > 1 else (out, out)
-    _attn_part[(H, splits)](q, k, v, out, part, cnt, n, chunk, scale, k.stride(1), k.stride(2),
+    if n_ptr is None:
+        n_ptr, n_add = _zero(q.device), n
+    _attn_part[(H, splits)](q, k, v, out, part, cnt, n_ptr, n_add, scale, k.stride(1), k.stride(2),
                             v.stride(1), v.stride(2), GROUP=H // k.shape[1], D=D, BS=BS, SPLITS=splits,
                             num_warps=4)
     return out
+
+
+# Function: capacity
+# Params:
+#     k (Tensor [1, Hkv, n, D]): keys, possibly a view of a longer [1, Hkv, cap, D] buffer
+#         (StreamingKVCache) whose rows past n are ignored.
+# Returns:
+#     int: cap, the buffer's token capacity (n for a plain tensor), read from the head stride.
+def capacity(k) -> int:
+    D = k.shape[-1]
+    if k.stride(2) == D and k.stride(1) % D == 0:
+        return max(k.stride(1) // D, k.shape[2])
+    return k.shape[2]
+
+
+_zeros: dict = {}
+
+
+def _zero(device):
+    z = _zeros.get(device)
+    if z is None:
+        z = _zeros[device] = torch.zeros(1, dtype=torch.int64, device=device)
+    return z
 
 
 _scratch_bufs: dict = {}

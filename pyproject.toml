@@ -5,7 +5,7 @@ description = "Predictive expert prefetching for running Mixture-of-Experts LLMs
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.4",
-    "transformers>=5.0",
+    "transformers>=5.27.1",
     "safetensors",
     "accelerate",
     "huggingface_hub",

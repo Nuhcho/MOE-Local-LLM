@@ -1,14 +1,10 @@
 from __future__ import annotations
-
 import itertools
 import math
-
 import torch
 from transformers.cache_utils import Cache, DynamicLayer
-
 from .device import Streams
 from .metrics import Metrics
-
 
 _buffer_gen = itertools.count(1)  # Count each block of memory for the cache
 
@@ -62,19 +58,37 @@ def plan_gpu_layers(num_layers: int, per_layer_bytes: int, budget: float) -> int
 class StreamingKVCache(Cache):
     def __init__(self, num_layers: int, device: torch.device, budget_gb: float | None = None,
                  chunk: int = 256, metrics: Metrics | None = None):
-        super().__init__(layers=[KVLayer(self, i) for i in range(num_layers)])
+        # Create KVlayer for every layer in the transformer model
+        layers = []
+        for i in range(num_layers):
+            layer = KVLayer(self, i)
+            layers.append(layer)
+        super().__init__(layers=layers)
+
+        # Configs
         self.num_layers = num_layers
         self.device = torch.device(device)
-        self.budget = math.inf if budget_gb is None else budget_gb * 2**30
+        if budget_gb is None:
+            self.budget = math.inf
+        else:
+            self.budget = budget_gb * 2 ** 30 # GB to bytes
         self.chunk = chunk
+
+        # Metrics and Streams
         self.metrics = metrics or Metrics()
         self.streams = Streams(self.device)  # own copy stream, separate from the expert cache's
+
+        # State
         self.cap = 0
         self.version = 0  # buffer generation, unique across caches: DecodeStep's token graph key
         self.n_gpu = num_layers
         self.shape = None  # (B, Hkv, D, dtype) from the first update
-        self.dev: list = [None] * num_layers  # (K, V) on the device, resident layers
-        self.host: list = [None] * num_layers  # (K, V) in pinned RAM, spilled layers
+
+        # Mem Storage (Each KV tensors)
+        self.dev: list = [None] * num_layers  # VRAM
+        self.host: list = [None] * num_layers  # RAM
+
+        # Staging
         self.staging: list = [None, None]  # (K, V) device buffers for streamed layers
         self.stage_ready = [None, None]  # copy-finished events
         self.staged = [None, None]  # which layer each staging buffer currently holds in full

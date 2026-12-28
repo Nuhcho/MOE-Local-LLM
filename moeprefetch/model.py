@@ -12,10 +12,11 @@ from transformers import AutoConfig, AutoModelForCausalLM
 from . import decode_attn
 from .adapters import get_adapter
 from .cache import ExpertCache, slots_for_budget
+from .decode_step import SUPPORTED as DECODE_STEP_MODELS
 from .device import pick_device
 from .metrics import Metrics
 from .qlinear import PinnedEmbedding, QuantLinear, parse_spec, quant_targets, quantized_bytes
-from .moe_block import OffloadedMoEBlock, Runtime
+from .moe_block import OffloadedExperts, OffloadedMoEBlock, Runtime
 from .predictors import ModelContext, Predictor, make_predictor
 from .store import ExpertStore
 from .tables import load_tables
@@ -137,8 +138,14 @@ def load_offloaded_model(
     tied = getattr(config, "tie_word_embeddings", False)
     targets, resident_gb = [], None
     if resident_quant:
-        targets = quant_targets(model, layout.moe_layers, adapter.moe_attr, resident_quant)
-        resident_gb = _quantized_resident_gb(store_dir, model, targets, dtype, tied)
+        targets = {n: m for n, m in quant_targets(model, layout.moe_layers, adapter.moe_attr, resident_quant).items()
+                   if adapter.weight_dtype(f"{n}.weight", dtype) == dtype}
+        # only a plain embedding / lm_head can be swapped (not a scaled embedding or one with a bias)
+        plain_head = (type(model.model.embed_tokens) is nn.Embedding and type(model.lm_head) is nn.Linear
+                      and model.lm_head.bias is None
+                      and all(adapter.weight_dtype(n, dtype) == dtype
+                              for n in ("model.embed_tokens.weight", "lm_head.weight")))
+        resident_gb = _quantized_resident_gb(store_dir, model, targets, dtype, tied, plain_head)
     dev_gb, host_gb = default_budgets(device, store, kv_gpu_gb, resident_gb)
     dev_gb = gpu_expert_gb if gpu_expert_gb is not None else dev_gb
     host_gb = host_expert_gb if host_expert_gb is not None else host_gb
@@ -152,21 +159,27 @@ def load_offloaded_model(
 
     if isinstance(predictor, str):
         predictor = make_predictor(predictor)
-    ctx = ModelContext(layout.moe_layers, layout.num_experts, config.num_experts_per_tok,
+    ctx = ModelContext(layout.moe_layers, layout.num_experts, adapter.top_k,
                        adapter.routing, routers={}, norms={})
     runtime = Runtime(cache, predictor, ctx)
+    runtime.adapter = adapter
     layers = model.model.layers
     with torch.device("meta"):
         for i in layout.moe_layers:
-            setattr(layers[i], adapter.moe_attr, OffloadedMoEBlock(i, config, adapter, runtime))
+            if adapter.native:
+                setattr(layers[i], adapter.moe_attr, OffloadedMoEBlock(i, config, adapter, runtime))
+            else:  # the model's own block, with only its experts offloaded
+                block = getattr(layers[i], adapter.moe_attr)
+                block.experts = OffloadedExperts(i, block.experts.act_fn, runtime)
         if resident_quant:  # empty shells now, so the bf16 weights are never allocated on the GPU
             for name, mode in targets.items():
                 lin = model.get_submodule(name)
                 _set_submodule(model, name, QuantLinear(lin.in_features, lin.out_features, mode, runtime))
-            emb = model.model.embed_tokens
-            model.model.embed_tokens = PinnedEmbedding(emb.num_embeddings, emb.embedding_dim)
-            lm = model.lm_head
-            model.lm_head = QuantLinear(lm.in_features, lm.out_features, "int8", runtime)
+            if plain_head:
+                emb = model.model.embed_tokens
+                model.model.embed_tokens = PinnedEmbedding(emb.num_embeddings, emb.embedding_dim)
+                lm = model.lm_head
+                model.lm_head = QuantLinear(lm.in_features, lm.out_features, "int8", runtime)
         for name, table in load_tables(store_dir).items():  # e.g. Qwen4's n-gram table: stays on disk
             want = model.get_submodule(name)
             if (want.num_embeddings, want.embedding_dim) != (table.num_embeddings, table.embedding_dim):
@@ -177,17 +190,21 @@ def load_offloaded_model(
     # in float32, and casting after to_empty left ~1.8 GB of freed fp32 memory reserved by the
     # allocator on Qwen, enough to push a 12 GB card into shared memory.
     model.to(dtype)
+    for name, t in list(model.named_parameters()) + list(model.named_buffers()):
+        if t.is_floating_point() and adapter.weight_dtype(name, dtype) != dtype:
+            t.data = t.data.float()  # transformers keeps these in fp32 (e.g. a router's bias)
     model.to_empty(device=device)
 
     state = load_file(str(store_dir / "resident.safetensors"))
     if resident_quant:
-        emb_w = state.pop("model.embed_tokens.weight")
-        lm_w = state.pop("lm_head.weight", None)
         for name in targets:
             model.get_submodule(name).load(state.pop(name + ".weight"), state.pop(name + ".bias", None), device)
-        model.lm_head.load(emb_w if tied or lm_w is None else lm_w, None, device)
-        model.model.embed_tokens.load(emb_w.to(dtype))
-        del emb_w, lm_w
+        if plain_head:
+            emb_w = state.pop("model.embed_tokens.weight")
+            lm_w = state.pop("lm_head.weight", None)
+            model.lm_head.load(emb_w if tied or lm_w is None else lm_w, None, device)
+            model.model.embed_tokens.load(emb_w.to(dtype))
+            del emb_w, lm_w
     expected = model.state_dict().keys()
     missing = set(expected) - state.keys()
     unexpected = state.keys() - set(expected)
@@ -197,19 +214,20 @@ def load_offloaded_model(
         raise ValueError(f"resident weights mismatch: missing={sorted(missing)[:5]} "
                          f"unexpected={sorted(unexpected)[:5]}")
     model.load_state_dict(state, strict=False)
-    if tied and not resident_quant:
+    if tied and not (resident_quant and plain_head):
         model.lm_head.weight = model.model.embed_tokens.weight
     # Non-persistent buffers (RoPE frequencies) aren't in the checkpoint: rebuild them.
-    with torch.device(device):
-        model.model.rotary_emb = type(model.model.rotary_emb)(config=config)
+    if hasattr(model.model, "rotary_emb"):
+        with torch.device(device):
+            model.model.rotary_emb = type(model.model.rotary_emb)(config=config)
     model.eval()
     full_attn = all(t == "full_attention" for t in (getattr(config, "layer_types", None) or ["full_attention"]))
-    if device.type == "cuda" and full_attn and decode_attn.register():  # split-K kernel for one-token bf16 decode
+    if device.type == "cuda" and full_attn and config.model_type in DECODE_STEP_MODELS and decode_attn.register():  # split-K kernel for one-token bf16 decode
         model.config._attn_implementation = decode_attn.NAME
 
     for i in layout.moe_layers:
         block = getattr(layers[i], adapter.moe_attr)
-        ctx.routers[i] = getattr(block, adapter.router_attr).weight
+        ctx.routers[i] = block.get_parameter(adapter.router).to(dtype)  # some models keep it in fp32
         if adapter.norm_attr is None:  # the block's input is already its router input (Qwen4)
             ctx.norms[i] = UnitRMSNorm(config.hidden_size, device, dtype)
             block.register_forward_pre_hook(_residual_hook(runtime, i))
@@ -249,12 +267,14 @@ def _set_submodule(model, name: str, new) -> None:
 #     float: GiB the resident weights take on the GPU once quantized: resident.safetensors
 #     minus the quantized weights' original size, plus their codes + scales; the embedding
 #     table moves to pinned RAM, lm_head becomes int8.
-def _quantized_resident_gb(store_dir, model, targets, dtype, tied) -> float:
+def _quantized_resident_gb(store_dir, model, targets, dtype, tied, plain_head=True) -> float:
     size = (store_dir / "resident.safetensors").stat().st_size
     el = torch.empty((), dtype=dtype).element_size()
     for name, mode in targets.items():
         w = model.get_submodule(name).weight
         size += quantized_bytes(tuple(w.shape), mode) - w.numel() * el
+    if not plain_head:  # embedding and lm_head stay as they are
+        return size / 2**30
     emb, lm = model.model.embed_tokens.weight, model.lm_head.weight
     size -= emb.numel() * el  # to pinned RAM
     size += quantized_bytes(tuple(lm.shape), "int8") - (0 if tied else lm.numel() * el)

@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers import AutoModelForCausalLM, DynamicCache
 
-from moeprefetch.adapters import get_adapter
+from moeprefetch.adapters import ExpertTensor, get_adapter
 from moeprefetch.cache import ExpertCache, slots_for_budget
 from moeprefetch.convert import convert
 from moeprefetch.model import load_offloaded_model
@@ -55,8 +55,8 @@ def dequantized_reference(hf_dir, nf4_store):
 
     with torch.no_grad():
         for key, param in ref.state_dict().items():
-            et = adapter.parse_expert_key(key)
-            if et is None:
+            et = adapter.locate(key)
+            if not isinstance(et, ExpertTensor):
                 continue
             experts = range(param.shape[0]) if et.expert is None else [et.expert]
             for e in experts:

@@ -584,27 +584,22 @@ and W_o).
 ## 4. Adapters (`moeprefetch/adapters.py`)
 
 ### 4.1 What problem they solve
-* All supported MoE models do the same *math* (section 3), but each Hugging Face
-  implementation names and stores things differently.
-* Instead of `if model == ...` checks all over the code, **one `Adapter` per architecture**
-  records the differences, and every other module asks the adapter.
-* `get_adapter(config)` picks the right one from `config.model_type`, the model's type name in
-  its `config.json` (e.g. `qwen2_moe`).
+* MoE models do nearly the same *math* (section 3), but each Hugging Face implementation names and
+  stores things differently, and some route differently.
+* An `Adapter` records the differences, and every other module asks the adapter.
+* Nobody writes adapters by hand: `get_adapter(config)` builds the model without weights, reads the
+  answers off it, and checks the math on random inputs.
 
 ### 4.2 What an adapter knows
 
-| Field / method | What it answers | Example |
+| Field | What it answers | Example |
 |---|---|---|
-| `moe_attr` | Which attribute of a decoder layer holds the MoE block. moeprefetch replaces that block with its own `OffloadedMoEBlock`. | `layer.mlp` (Qwen, OLMoE, Mixtral); `layer.block_sparse_moe` (Granite) |
-| `router_attr` | The name of the router inside that block | `gate` (most); `router` (Granite) |
-| `routing` | Softmax then top-k, or top-k then softmax (section 3.2) | `topk_softmax` for Granite only |
-| `norm_topk_prob(config)` | Whether the k weights are rescaled to add up to 1 | always for Mixtral; a config flag otherwise |
-| `has_shared_expert` | Whether there is a shared expert with a sigmoid gate (section 3.3) | Qwen2-MoE |
-| `moe_layers(config)` | Which layers are MoE layers. Qwen can make some layers dense (`mlp_only_layers`, `decoder_sparse_step`). | all 24 for Qwen1.5-MoE |
-| `num_experts(config)` | E, read from whichever config field the model uses | `num_experts` or `num_local_experts` |
-| `expert_intermediate(config)` | The expert's inner width I | `moe_intermediate_size` or `intermediate_size` |
-| `parse_expert_key(name)` | Whether a checkpoint tensor is an expert weight, and which (layer, expert, part) | see 4.3 |
-| `renames`, `rename_resident(name)` | Regex renames from checkpoint names to the names transformers expects | Mixtral: `.block_sparse_moe.` becomes `.mlp.` |
+| `moe_attr` | Which attribute of a decoder layer holds the MoE block | `mlp` (most); `block_sparse_moe` (Granite) |
+| `router` | The router weight inside that block | `gate.weight` (most); `router.weight` (Granite) |
+| `moe_layers`, `num_experts`, `intermediate`, `top_k` | Which layers are MoE, and E, I and k | all 24 layers, 60 experts for Qwen1.5-MoE |
+| `native` | Whether our own `OffloadedMoEBlock` gives exactly the model's result. If not, the model keeps its own block and only the experts are replaced. | true for Qwen, Mixtral; false for DeepSeek-V3 |
+| `routing`, `norm_topk_prob`, `fp32_weights`, `has_shared_expert` | For native blocks: which routing formula matched (section 3.2) | `topk_softmax` for Granite |
+| `locate(name)` | Where a checkpoint tensor goes | see 4.3 |
 
 ### 4.3 Two checkpoint formats
 A **checkpoint** is the set of files a model is distributed in (`*.safetensors` + config +
@@ -628,7 +623,7 @@ model.layers.3.mlp.experts.gate_up_proj            [E x 2I x H]   (gate rows fir
 model.layers.3.mlp.experts.down_proj               [E x H x I]
 ```
 
-* `parse_expert_key` recognizes both with two regular expressions and returns an
+* `Adapter.locate` recognizes both through transformers' own conversion table and returns an
   `ExpertTensor` with the layer, the expert (None for fused tensors, which hold all E) and the
   part.
 * The converter (`convert.py`) uses it to write every expert as one fixed-size record
@@ -637,13 +632,9 @@ model.layers.3.mlp.experts.down_proj               [E x H x I]
   `resident.safetensors`.
 
 ### 4.4 Adding a new architecture
-1. Add an `Adapter(...)` entry to `ADAPTERS` with the model's `model_type`.
-2. Fill in where the MoE block and router live, the routing order, any renames, and whether
-   there's a shared expert.
-3. If the tensor names don't match the two regular expressions, extend `_PER_EXPERT`,
-   `_FUSED` and `_PART`.
-4. Add a tiny config to `tests/conftest.py`. The equivalence tests then check the offloaded
-   model against Hugging Face's own model.
+Usually nothing: if transformers has the model and its experts are SwiGLU MLPs, it works. Otherwise
+`UnsupportedModel` says what doesn't fit. To make a slower (non-native) model fast, teach
+`OffloadedMoEBlock.route` its routing and add the variant to the candidates in `_check_block`.
 
 ---
 

@@ -115,7 +115,7 @@ run time:
 |---|---|
 | `main.py` | CLI: `convert`, `generate`, `bench`, `chat`, `compare`, `quality`, `suite`, `dashboard` |
 | `chat.py`, `compare.py` | Thin wrappers around `moeprefetch.chat.main` / `moeprefetch.compare.main` |
-| `moeprefetch/adapters.py` | Per-architecture names and rules (OLMoE, Qwen2-MoE, Mixtral, GraniteMoE, Qwen4-MoE) |
+| `moeprefetch/adapters.py` | Works out from the model itself how to offload it (structure, names, routing check) |
 | `moeprefetch/convert.py` | HF checkpoint → store (optionally NF4) |
 | `moeprefetch/quant.py` | NF4 levels, quantize, nibble packing, `Dequantizer` |
 | `moeprefetch/qlinear.py` | Quantized resident weights (`--resident-quant`): `QuantLinear` (NF4 / int8, fused GEMV for decode, exact dequant + `F.linear` otherwise), `PinnedEmbedding` (table in pinned RAM) |
@@ -144,28 +144,36 @@ run time:
 
 ## 4. Adapters (`adapters.py`)
 
-Each supported `model_type` has an `Adapter` that records what differs between architectures
-(CONCEPTS.md §4 explains them in detail):
+There is no list of supported models. `get_adapter(config)` works out an `Adapter` from the model
+itself and caches it in `ADAPTERS` (one per distinct config, about 0.1-1 s the first time):
 
-* `moe_attr`: the decoder-layer attribute holding the MoE block (`mlp` or `block_sparse_moe`).
-* `router_attr`: the router's name (`gate` or `router`), so checkpoint keys load unchanged.
-* `routing`: `softmax_topk` (OLMoE, Qwen2-MoE, Mixtral) or `topk_softmax` (Granite), see below.
-* `has_shared_expert` (Qwen2-MoE).
-* `parse_expert_key`: recognizes expert tensors in both checkpoint styles:
-  per-expert names `model.layers.L.mlp.experts.N.gate_proj.weight` (also `up_proj`,
-  `down_proj`, or Mixtral's `w1`, `w3`, `w2`), and fused `[E, …]` tensors
-  `model.layers.L.mlp.experts.gate_up_proj` / `down_proj` (Granite: `input_linear` /
-  `output_linear`).
-* `rename_resident`: maps old checkpoint names to the names transformers 5 expects.
-* Multimodal / new-style checkpoints (Qwen4, 2026-12-25): `source_renames` (regex renames applied
-  to every key first, e.g. `model.language_model.` → `model.`), `skip` (keys never converted:
-  vision tower, MTP head), `text_config` (build the text-only config), `norm_attr` (the norm in
-  front of the router; `None` when there is none: lookahead then hooks the MoE block's input and
-  folds with an all-ones `UnitRMSNorm`), `tables` (regex for sharded lookup tables that go to
-  `tables/` on disk instead of VRAM, §5.1) and `tokenizer_dir` (a subfolder with a tokenizer that
-  needs no remote code).
+1. **Build** the Hugging Face model on the meta device (no memory). Multimodal checkpoints: only
+   `config.text_config`.
+2. **Read the structure:** the MoE block is the decoder layer's child that has `experts`; layers,
+   E, I, H and the router weight `[E, H]` come from the modules and their shapes.
+3. **Names:** checkpoint names are translated with transformers' own conversion table
+   (`get_model_conversion_mapping`). `Adapter.plan` sorts every tensor into expert / resident /
+   disk table / unused, and refuses unexplained or missing ones before anything is written.
+4. **Check the experts:** tiny random experts run through the model's class and through
+   `W_down @ (act(W_gate @ x) * (W_up @ x))`. Different result: refused.
+5. **Check the block:** the model's MoE block (random weights, stub experts, fp32 and bf16) runs
+   next to `OffloadedMoEBlock`.
+   * Bitwise equal → `native`: `OffloadedMoEBlock` replaces it (fused routing kernels; CUDA graphs
+     for the models in `decode_step.SUPPORTED`). OLMoE, Qwen2/3/3.5/4-MoE, Mixtral, Granite, ...
+   * Not equal (sigmoid scores, expert groups, bias terms, ungated shared experts: GLM-4 MoE,
+     DeepSeek-V3, MiniMax-M2, ...) → the model's own block stays and only its `experts` becomes
+     `OffloadedExperts`, so routing is Hugging Face's own code. Decode is eager, so slower.
 
-The two routing orders:
+Anything that fails raises `UnsupportedModel` with the reason (e.g. GPT-OSS: its experts have biases).
+
+Also read from the model: `norm_attr` (the norm lookahead hooks; `None` = the block's own input, with
+an all-ones `UnitRMSNorm`), `plain_kv` (whether `StreamingKVCache` fits; latent attention uses HF's
+cache), `fp32` (weights transformers keeps in fp32 inside a bf16 model) and `fp32_weights` (Mixtral's
+routing weights stay fp32; they were rounded to bf16 before 2026-12-28, so bf16 Mixtral was slightly
+off). `QUIRKS` holds the few things that can't be read from a model: Qwen4's disk table and its
+tokenizer folder.
+
+The two routing orders `OffloadedMoEBlock` knows:
 
 ```
 softmax_topk:   p_i = exp(z_i) / sum_{j = 1..E} exp(z_j),   keep the top k,   w_i = p_i
@@ -182,8 +190,8 @@ topk_softmax:   keep the top-k logits,   w_i = exp(z_i) / sum_{j in topk} exp(z_
 | `w_i` | Final weight of chosen expert i. |
 | `norm_topk_prob` | Config flag: rescale the k weights so they add up to 1 (always on for Mixtral). |
 
-Adding an architecture means adding an entry to `ADAPTERS`. Nothing else in the code is
-model-specific.
+A new architecture needs no code if it passes the checks. `tests/test_adapters.py` compares tiny models
+of eight architectures that have no entry anywhere with Hugging Face, bitwise in bf16.
 
 ---
 

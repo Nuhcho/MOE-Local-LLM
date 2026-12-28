@@ -154,7 +154,7 @@ def check_spec(value: str) -> str:
 # Returns:
 #     str: its group in GROUPS.
 def target_group(name: str) -> str:
-    if ".shared_expert." in name:
+    if ".shared_expert" in name:  # shared_expert or shared_experts
         return "shared"
     return "attn" if (".self_attn." in name or ".linear_attn." in name) else "mlp"
 
@@ -333,9 +333,9 @@ def _linear_targets(model, moe_layers, moe_attr: str) -> list[str]:
         subs = [(n, getattr(layer, n)) for n in ("self_attn", "linear_attn") if hasattr(layer, n)]
         mlp = getattr(layer, moe_attr, None) if i in moe_layers else getattr(layer, "mlp", None)
         if i in moe_layers:
-            se = getattr(mlp, "shared_expert", None)
-            if se is not None:
-                subs.append((f"{moe_attr}.shared_expert", se))
+            for n in ("shared_expert", "shared_experts"):
+                if isinstance(getattr(mlp, n, None), nn.Module):
+                    subs.append((f"{moe_attr}.{n}", getattr(mlp, n)))
         elif mlp is not None:
             subs.append(("mlp", mlp))
         for prefix, mod in subs:

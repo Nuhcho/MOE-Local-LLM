@@ -123,6 +123,24 @@ class Engine:
     def generate_ids(self, input_ids: torch.Tensor, max_new_tokens: int = 128,
                      temperature: float = 0.0, stop_at_eos: bool = True, on_token=None,
                      user_text: str | None = None) -> list[int]:
+        if input_ids.shape[-1] == 0:
+            raise ValueError("the prompt is empty: the model needs at least one token")
+        try:
+            return self._generate_ids(input_ids, max_new_tokens, temperature, stop_at_eos, on_token, user_text)
+        except BaseException:  # also Ctrl+C
+            self._recover()
+            raise
+
+    # After a request stopped halfway: drop its state, so the next one starts clean
+    def _recover(self) -> None:
+        if self._step:
+            self._step.close()
+        self._step = None
+        self.close_kv()
+        self.runtime.abort()
+
+    def _generate_ids(self, input_ids, max_new_tokens, temperature, stop_at_eos, on_token,
+                      user_text) -> list[int]:
         m = self.metrics
         eos = self.config.eos_token_id
         eos = set(eos if isinstance(eos, list) else [eos]) if stop_at_eos and eos is not None else set()
@@ -136,6 +154,9 @@ class Engine:
                             logits_to_keep=1).logits[:, -1]
         self.cache.streams.synchronize()
         m.prefill_s += time.perf_counter() - t0
+        if logits.isnan().any():  # argmax would quietly turn this into wrong text
+            raise RuntimeError("the model's output is NaN, so its store may be damaged. "
+                               "Check it with: python main.py verify --store <store>")
         self.runtime.end_prefill()
 
         out: list[int] = []

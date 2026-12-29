@@ -4,6 +4,7 @@ Layout of a store directory:
   experts.bin            every expert's weights, one fixed-size record each
   index.json             record layout (see StoreLayout)
   resident.safetensors   all non-expert weights (attention, embeddings, routers, ...)
+  checksums.json         CRC32 of the weights (see verify_store)
   config.json, tokenizer files
 
 Each record is [gate_up (2I x H) | down (H x I)] in the model dtype, padded to
@@ -22,6 +23,8 @@ import os
 import sys
 import threading
 import weakref
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -30,6 +33,11 @@ import torch
 ALIGN = 4096
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+
+
+# A store that is damaged, unfinished or doesn't fit its model
+class StoreError(ValueError):
+    pass
 
 
 @dataclass
@@ -212,7 +220,10 @@ class StoreLayout:
     # Usage:
     #     layout.save(out / "index.json")
     def save(self, path: Path) -> None:
-        path.write_text(json.dumps(asdict(self), indent=2))
+        # Written under another name first, so index.json is never half finished
+        part = path.with_name(path.name + ".part")
+        part.write_text(json.dumps(asdict(self), indent=2))
+        os.replace(part, path)
 
     # Function: load
     # Params:
@@ -225,7 +236,35 @@ class StoreLayout:
     #     layout = StoreLayout.load(Path(store) / "index.json")
     @classmethod
     def load(cls, path: Path) -> "StoreLayout":
-        return cls(**json.loads(path.read_text()))
+        if not path.exists():
+            raise StoreError(f"{path} is missing: not a store, or its conversion didn't finish. Run convert again.")
+        try:
+            layout = cls(**json.loads(path.read_text()))
+            problem = layout.problem()
+        except (ValueError, TypeError, KeyError) as error:
+            raise StoreError(f"{path} is damaged: {error}") from error
+        if problem:
+            raise StoreError(f"{path} is damaged: {problem}")
+        return layout
+
+    # What makes this layout impossible, or None
+    def problem(self) -> str | None:
+        sizes = {"hidden": self.hidden, "intermediate": self.intermediate,
+                 "num_experts": self.num_experts, "group_size": self.group_size}
+        for name, value in sizes.items():
+            if type(value) is not int or value < 1:
+                return f"{name} is {value!r}"
+        if self.dtype not in DTYPES:
+            return f"unknown dtype {self.dtype!r}"
+        if self.quant not in (None, "nf4"):
+            return f"unknown quant format {self.quant!r}"
+        if self.quant and self.intermediate * self.hidden % self.group_size:
+            return f"group_size {self.group_size} doesn't divide the expert's weights"
+        if not self.moe_layers or len(set(self.moe_layers)) != len(self.moe_layers):
+            return f"moe_layers is {self.moe_layers}"
+        if self.record_bytes != self.padded(self.payload_bytes):
+            return f"record_bytes is {self.record_bytes!r}, expected {self.padded(self.payload_bytes)}"
+        return None
 
 
 # Function: aligned_empty
@@ -428,6 +467,7 @@ class ExpertStore:
         self.root = Path(root)
         self.layout = StoreLayout.load(self.root / "index.json")
         self.path = self.root / "experts.bin"
+        check_size(self.path, self.layout.total_bytes)
         self.bypass_page_cache = bypass_page_cache
         self._local = threading.local()
         self._handles: list = []
@@ -553,3 +593,77 @@ class ExpertStore:
                 f.close()
             self._handles.clear()
         self._local = threading.local()
+
+
+# Catches files that were cut off, or copied only partly
+def check_size(path: Path, size: int) -> None:
+    if not path.exists():
+        raise StoreError(f"{path} is missing")
+    found = path.stat().st_size
+    if found != size:
+        raise StoreError(f"{path} has {found} bytes, expected {size}: it's cut off or belongs to another store")
+
+
+CHECKSUMS = "checksums.json"
+CHUNK_BYTES = 64 << 20  # checksum piece of the other files; experts.bin has one per expert
+
+
+# CRC32 of every piece of a file
+def chunk_checksums(path: Path, chunk_bytes: int) -> list[int]:
+    def checksum(start):
+        with open(path, "rb", buffering=0) as f:
+            f.seek(start)
+            return zlib.crc32(f.read(chunk_bytes))
+
+    with ThreadPoolExecutor(8) as pool:
+        return list(pool.map(checksum, range(0, path.stat().st_size, chunk_bytes)))
+
+
+# Checksums of every file that holds weights: {file name: one CRC32 per piece}.
+# `known` are checksums that don't have to be computed again.
+def store_checksums(root: Path, layout: StoreLayout, known: dict | None = None) -> dict[str, list[int]]:
+    sums = {"experts.bin": chunk_checksums(root / "experts.bin", layout.record_bytes)}
+    for path in [root / "resident.safetensors", *sorted((root / "tables").glob("*.bin"))]:
+        name = path.relative_to(root).as_posix()
+        sums[name] = (known or {}).get(name) or chunk_checksums(path, CHUNK_BYTES)
+    return sums
+
+
+# The checksums saved by convert
+def load_checksums(root: Path) -> dict[str, list[int]]:
+    path = root / CHECKSUMS
+    if not path.exists():
+        raise StoreError(f"{path} is missing: this store was made before checksums existed. "
+                         "Run convert again to get them.")
+    try:
+        sums = json.loads(path.read_text())
+    except ValueError as error:
+        raise StoreError(f"{path} is damaged: {error}") from error
+    if not isinstance(sums, dict) or "experts.bin" not in sums:
+        raise StoreError(f"{path} is damaged")
+    return sums
+
+
+# Read the whole store and compare it with its checksums. Returns one line per problem.
+def verify_store(root: str | Path) -> list[str]:
+    root = Path(root)
+    layout = ExpertStore(root).layout  # checks index.json and the size of experts.bin
+    want = load_checksums(root)
+    for name in want:
+        if not (root / name).exists():
+            raise StoreError(f"{root / name} is missing")
+
+    problems = []
+    for name, got in store_checksums(root, layout).items():
+        saved = want.get(name, [])
+        if len(saved) != len(got):
+            problems.append(f"{name}: has {len(got)} pieces, expected {len(saved)}")
+        for i, (a, b) in enumerate(zip(got, saved)):
+            if a == b:
+                continue
+            if name == "experts.bin":
+                position, expert = divmod(i, layout.num_experts)
+                problems.append(f"{name}: layer {layout.moe_layers[position]}, expert {expert} is damaged")
+            else:
+                problems.append(f"{name}: damaged between {i * CHUNK_BYTES} and {(i + 1) * CHUNK_BYTES} bytes")
+    return problems

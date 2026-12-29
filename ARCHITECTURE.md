@@ -213,6 +213,7 @@ the activations' device. Its `weight` is an empty CPU tensor, because HF's code 
 |---|---|
 | `experts.bin` | `num_moe_layers × E` records, each padded to a 4 KiB multiple |
 | `index.json` | `StoreLayout`: model_type, dtype, hidden H, intermediate I, E, moe_layers, record_bytes, quant, group_size |
+| `checksums.json` | one CRC32 per expert record and per 64 MiB of the other weight files; read by `main.py verify` |
 | `resident.safetensors` | All non-expert weights in the model dtype |
 | `source.json` | Where the store was converted from (used by chat.py to link checkpoints) |
 | `config.json`, tokenizer files | Copied from the checkpoint |
@@ -300,6 +301,12 @@ scales at  numel / 2 + 4 · elem_off / G
 | `G` | The group size (64). |
 
 Old `index.json` files without `quant`/`group_size` still load: the defaults are `None` and `64`.
+
+An interrupted conversion is never mistaken for a store: the old `index.json` is removed before
+`experts.bin` is touched, and the new one is written last. NaN, infinity and wrong shapes stop it.
+Loading checks file sizes, `index.json`, the header of `resident.safetensors`, and that
+`index.json` and `config.json` describe the same model (`StoreError`). It doesn't check the weights
+themselves, because that means reading the whole store: that's what `main.py verify` is for.
 
 ### 5.4 Reading (`ExpertStore`)
 
@@ -415,6 +422,11 @@ Falls back to torch's allocator on ROCm or if the library isn't found.
 | `unprotect()` | End of layer |
 | `drain()` | Wait for all in-flight reads (compare.py calls it after each turn) |
 | `close()` | Stop workers, close files, drop buffers (frees pinned RAM) |
+
+**When something fails.** A failed read gives its RAM slot back. If it was a guess, nothing else
+happens, and the expert is read again when it's needed; if the expert was needed now, the error is
+raised. After a request stops halfway, `repair()` rebuilds the free lists, events, eviction order and
+the address table from `dev_lru` and `host_lru`, the only state it trusts.
 
 ### 7.4 Eviction policy: "stale-only" prefetching
 

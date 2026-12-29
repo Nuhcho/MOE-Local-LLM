@@ -14,8 +14,8 @@ def greedy(model, ids, steps, kv):
     for _ in range(steps):
         logits = out.logits[:, -1]
         logits_seq.append(logits)
-        nxt = logits.argmax(-1).view(1, 1)
-        out = model(input_ids=nxt, past_key_values=kv, use_cache=True)
+        next_token = logits.argmax(-1).view(1, 1)
+        out = model(input_ids=next_token, past_key_values=kv, use_cache=True)
     return torch.stack(logits_seq)
 
 

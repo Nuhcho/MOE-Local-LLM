@@ -1560,13 +1560,13 @@ staging bookkeeping. Two changes:
 
 * **Usage counters + metrics on the GPU** (`nf4_kernel.route_stats`, one launch at the end of
   graph C): `Runtime.counts[layer, E]` (float32) += 1 for each routed expert, and while
-  `stats_on` is set it adds this layer's metrics to `gstats` = [lookups, device hits (VRAM or
+  `stats_on` is set it adds this layer's metrics to `gpu_stats` = [lookups, device hits (VRAM or
   staging slot), staged hits, staged experts of this layer, guess demand, guess hits]. The
   predictor's folded-router guess is copied into `guess_buf[next layer]` and cleared once read.
   `stats_on` (`Runtime._set_stats_flag`): 0 = the host reads routing back as before (CPU-side
   predictors), 1 = every expert in VRAM (hits only), 2 = predictor `none` or a folded lookahead
   staged by the GPU. In modes 1/2 `syncfree_finish` skips the readback and the bookkeeping;
-  `drain_async` folds `gstats` into `cache.metrics` (one `.tolist()`, only if something was
+  `drain_async` folds `gpu_stats` into `cache.metrics` (one `.tolist()`, only if something was
   counted). The counts match the readback path's (`test_gpu_metrics_equal_the_readback_path`).
 * **Rebalancing** (`Runtime.end_token` after each decoded token, `ExpertCache.rebalance`): every
   `rebalance_period` = 4 tokens, the counters snapshot copied to pinned RAM one period earlier is
@@ -1619,7 +1619,7 @@ Five changes, each measured on its own (Qwen NF4, RTX 4070 SUPER):
 * **Lookahead glue in graphs** (`DecodeStep._stage`): with GPU staging and not every expert in
   VRAM, the folded-router guess (`Runtime.queue_guess`: `predictor.queue` + `guess_buf` copy) is
   a graph G per layer in graph C's pool, and the staging copy (`Stager.copy`) is a graph S
-  replayed on `Stager.stream` with its own pool, synced by reusable events (`ev_g`, `ev_s`).
+  replayed on `Stager.stream` with its own pool, synced by reusable events (`guess_done`, `stage_done`).
   `Stager.stage` calls `guess.record_stream(self.stream)`: without it the allocator reused the
   guess under the side stream (illegal address, ~1 run in 3).
 * **Resident mixes** (`qlinear.parse_spec`): `--resident-quant int8,shared=nf4` etc. Groups
@@ -1666,7 +1666,7 @@ limit.) Open: the real NF4 GEMV (20.0 Âµs) still trails the probe kernel (17.1 Â
 
 ### Token graph (2026-12-25, #32): one CUDA graph per token
 
-When every MoE layer ran sync-free in the previous token (graph C, `DecodeStep.sf_all`), the
+When every MoE layer ran sync-free in the previous token (graph C, `DecodeStep.all_syncfree`), the
 predictor needs no CPU routing (`Runtime._gpu_routing()`: `none`, GPU-staged lookahead, or all
 experts in VRAM), the KV cache is a `StreamingKVCache` fully in VRAM and attention is `moe_decode`
 in bf16, nothing in a decode token needs the CPU. `DecodeStep._token_step` then replays **one**

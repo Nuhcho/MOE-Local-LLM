@@ -43,14 +43,14 @@ def _qwen4_config():
 EXTRA_CONFIGS = {"qwen4_moe": _qwen4_config}
 
 
+# Save a random tiny model and convert it. Returns (reference model, store dir).
 def make_tiny(model_type: str, root, seed: int = 0, dtype: str = "float32", quant: str | None = None):
-    """Save a random tiny model, convert it, and return (reference model, store dir)."""
     torch.manual_seed(seed)
     model = AutoModelForCausalLM.from_config({**CONFIGS, **EXTRA_CONFIGS}[model_type]()).eval()
-    src, store = root / "hf", root / "store"
-    model.save_pretrained(src)
-    convert(str(src), store, dtype=dtype, quant=quant, log=lambda *_: None)
-    reference = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32).eval()
+    hf_dir, store = root / "hf", root / "store"
+    model.save_pretrained(hf_dir)
+    convert(str(hf_dir), store, dtype=dtype, quant=quant, log=lambda *_: None)
+    reference = AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float32).eval()
     return reference, store
 
 
@@ -68,22 +68,15 @@ PG_URL = os.environ.get("MOE_TEST_DB_URL", "postgresql://moe:moe@127.0.0.1:5434/
 NO_DB = "postgresql://nobody:x@127.0.0.1:1/none?connect_timeout=1"  # refuses at once
 
 
+# Tests must not write into the real dashboard database (the suite's default)
 @pytest.fixture(autouse=True)
 def _never_the_real_dashboard_db(monkeypatch):
-    """Tests must not write into the real dashboard database (the suite's default)."""
     import bench.db
 
     monkeypatch.setattr(bench.db, "DEFAULT_DB", NO_DB)
 
 
-# Function: new_db
-# Returns:
-#     callable () -> str: each call creates an empty schema and returns a URL whose
-#         search_path is that schema; all of them are dropped after the test.
-# Description:
-#     Uses the compose Postgres (or $MOE_TEST_DB_URL); skips the test if it isn't running.
-# Usage:
-#     def test_x(new_db): url = new_db()
+# Makes empty test databases. Skips the test if Postgres isn't running.
 @pytest.fixture
 def new_db():
     psycopg = pytest.importorskip("psycopg")
@@ -91,16 +84,16 @@ def new_db():
         admin = psycopg.connect(PG_URL, connect_timeout=3, autocommit=True)
     except psycopg.OperationalError:
         pytest.skip("Postgres not running: docker compose -f grafana/docker-compose.yml up -d")
-    made = []
+    schemas = []
 
     def make():
         schema = f"test_{uuid.uuid4().hex[:12]}"
         admin.execute(f"CREATE SCHEMA {schema}")
-        made.append(schema)
-        sep = "&" if "?" in PG_URL else "?"
-        return f"{PG_URL}{sep}options=-csearch_path%3D{schema}"
+        schemas.append(schema)
+        separator = "&" if "?" in PG_URL else "?"
+        return f"{PG_URL}{separator}options=-csearch_path%3D{schema}"
 
     yield make
-    for schema in made:
+    for schema in schemas:
         admin.execute(f"DROP SCHEMA {schema} CASCADE")
     admin.close()

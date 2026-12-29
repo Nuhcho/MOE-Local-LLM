@@ -51,22 +51,22 @@ def test_old_graphs_are_not_freed_while_recording(recorded, tmp_path, monkeypatc
     gc.collect()
     gc.set_threshold(10**9)  # keep the old engine's garbage until the recording starts
     try:
-        old = _engine(store)
-        want = _tokens(old)
-        assert old._step.tg_captures
-        old.close_kv()
-        old.cache.close()  # not Engine.close(), which would free the graphs
-        del old
+        old_engine = _engine(store)
+        expected = _tokens(old_engine)
+        assert old_engine._step.token_captures
+        old_engine.close_kv()
+        old_engine.cache.close()  # not Engine.close(), which would free the graphs
+        del old_engine
 
         monkeypatch.setattr(DecodeStep, recorded, with_gc)
-        new = _engine(store)
-        got = _tokens(new)
-        new.close()
+        new_engine = _engine(store)
+        got = _tokens(new_engine)
+        new_engine.close()
     finally:
         gc.set_threshold(*threshold)
 
     assert hits
-    assert got == want
+    assert got == expected
 
 
 def test_recording_restores_garbage_collection():
@@ -93,14 +93,14 @@ def test_close_frees_the_graphs_without_garbage_collection(tmp_path):
     engine = _engine(_store("qwen2_moe", tmp_path))
     _tokens(engine)
     step = engine._step
-    graphs = [step.tg, step.head.graph] + [g.graph for g in step.pre + step.post + step.exp]
-    refs = [weakref.ref(g) for g in graphs if g is not None]
-    assert len(refs) > 3
+    graphs = [step.token_graph, step.head.graph] + [graph.graph for graph in step.pre + step.post + step.expert_graphs]
+    weak_refs = [weakref.ref(graph) for graph in graphs if graph is not None]
+    assert len(weak_refs) > 3
     del step, graphs
 
     gc.disable()
     try:
         engine.close()
-        assert not any(ref() for ref in refs)
+        assert not any(weak_ref() for weak_ref in weak_refs)
     finally:
         gc.enable()

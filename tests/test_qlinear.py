@@ -41,39 +41,40 @@ def tiny_stores(tmp_path_factory):
 @pytest.mark.parametrize("mode", ["nf4", "int8"])
 @pytest.mark.parametrize("device", DEVICES)
 def test_exact_path_is_f_linear_of_dequantized(mode, device, bias):
-    g = torch.Generator().manual_seed(0)
-    w, b = torch.randn(96, 128, generator=g) * 0.05, torch.randn(96, generator=g) if bias else None
-    q = QuantLinear(128, 96, mode).load(w, b, device)
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randn(96, 128, generator=generator) * 0.05
+    bias_values = torch.randn(96, generator=generator) if bias else None
+    q = QuantLinear(128, 96, mode).load(weight, bias_values, device)
     q.runtime = type("R", (), {"nf4_fused": False})()
-    x = torch.randn(5, 128, generator=g).to(device)
-    deq = q.dequantized()
-    assert deq.shape == (96, 128) and deq.dtype == torch.float32
-    assert torch.equal(q(x), F.linear(x, deq, q.bias))
-    assert (deq - w.to(device)).abs().max() < (0.2 if mode == "nf4" else 0.01) * w.abs().max()
+    x = torch.randn(5, 128, generator=generator).to(device)
+    dequantized = q.dequantized()
+    assert dequantized.shape == (96, 128) and dequantized.dtype == torch.float32
+    assert torch.equal(q(x), F.linear(x, dequantized, q.bias))
+    assert (dequantized - weight.to(device)).abs().max() < (0.2 if mode == "nf4" else 0.01) * weight.abs().max()
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("device", DEVICES)
 def test_int8_in_blocks_equals_all_at_once(device, dtype, monkeypatch):
     monkeypatch.setattr(qlinear, "INT8_BLOCK", 7 * 64)  # 7 rows at a time: the last block is short
-    w = (torch.randn(100, 64, generator=torch.Generator().manual_seed(0)) * 0.05).to(dtype)
-    w[3] = 0  # an all-zero row
-    q = QuantLinear(64, 100, "int8").load(w, None, device)
+    weight = (torch.randn(100, 64, generator=torch.Generator().manual_seed(0)) * 0.05).to(dtype)
+    weight[3] = 0  # an all-zero row
+    q = QuantLinear(64, 100, "int8").load(weight, None, device)
 
-    wf = w.to(device).float()
-    scale = wf.abs().amax(dim=1) / 127.0
+    weight_fp32 = weight.to(device).float()
+    scale = weight_fp32.abs().amax(dim=1) / 127.0
     scale = torch.where(scale == 0, torch.ones_like(scale), scale)
     assert torch.equal(q.scales, scale)
-    assert torch.equal(q.codes, torch.round(wf / scale[:, None]).clamp_(-127, 127).to(torch.int8))
+    assert torch.equal(q.codes, torch.round(weight_fp32 / scale[:, None]).clamp_(-127, 127).to(torch.int8))
 
 
 @CUDA
 def test_int8_load_needs_little_extra_vram():
-    w = torch.randn(65536, 2048).to(torch.bfloat16)  # 0.5 GB in fp32
+    weight = torch.randn(65536, 2048).to(torch.bfloat16)  # 0.5 GB in fp32
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
-    q = QuantLinear(2048, 65536, "int8").load(w, None, torch.device("cuda"))
+    q = QuantLinear(2048, 65536, "int8").load(weight, None, torch.device("cuda"))
     final = q.codes.numel() + 4 * q.scales.numel()
     assert torch.cuda.max_memory_allocated() - before - final < 300 * 2**20  # was 1.6 GB
 
@@ -83,43 +84,44 @@ def test_int8_load_needs_little_extra_vram():
 @pytest.mark.parametrize("mode", ["nf4", "int8"])
 @pytest.mark.parametrize("N,K", [(2048, 2048), (5632, 2048), (96, 128), (40000, 256), (64, 100)])
 def test_fused_gemv_matches_exact(mode, dtype, N, K):
-    g = torch.Generator().manual_seed(N)
-    w = (torch.randn(N, K, generator=g) * 0.05).to(dtype)
-    b = torch.randn(N, generator=g).to(dtype)
-    q = QuantLinear(K, N, mode).load(w, b, "cuda")
-    x = torch.randn(1, 1, K, generator=g).to(dtype).cuda()
+    generator = torch.Generator().manual_seed(N)
+    weight = (torch.randn(N, K, generator=generator) * 0.05).to(dtype)
+    bias = torch.randn(N, generator=generator).to(dtype)
+    q = QuantLinear(K, N, mode).load(weight, bias, "cuda")
+    x = torch.randn(1, 1, K, generator=generator).to(dtype).cuda()
     got = q(x)
-    want = F.linear(x, q.dequantized(), q.bias)
-    tol = {torch.float32: (1e-5, 1e-6), torch.bfloat16: (3e-2, 1e-2)}[dtype]
+    expected = F.linear(x, q.dequantized(), q.bias)
+    tolerance = {torch.float32: (1e-5, 1e-6), torch.bfloat16: (3e-2, 1e-2)}[dtype]
     assert got.shape == (1, 1, N) and got.dtype == dtype
-    torch.testing.assert_close(got.float(), want.float(), rtol=tol[0], atol=tol[1] * want.abs().max().item())
+    torch.testing.assert_close(got.float(), expected.float(), rtol=tolerance[0],
+                               atol=tolerance[1] * expected.abs().max().item())
 
 
 @CUDA
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_pinned_embedding_is_exact(dtype):
-    w = torch.randn(1000, 96).to(dtype)
-    emb = PinnedEmbedding(1000, 96).load(w)
-    assert emb.table.is_pinned()
+    weight = torch.randn(1000, 96).to(dtype)
+    embedding = PinnedEmbedding(1000, 96).load(weight)
+    assert embedding.table.is_pinned()
     ids = torch.tensor([[5, 999, 0, 5, 17]], device="cuda")
-    assert torch.equal(emb(ids).cpu(), F.embedding(ids.cpu(), w))
-    assert torch.equal(emb(ids.cpu()), F.embedding(ids.cpu(), w))
+    assert torch.equal(embedding(ids).cpu(), F.embedding(ids.cpu(), weight))
+    assert torch.equal(embedding(ids.cpu()), F.embedding(ids.cpu(), weight))
 
 
 def _reference(hf_dir, model):
     """The HF model with every quantized weight replaced by the offloaded model's w'."""
-    ref = AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float32).eval()
-    n = 0
+    reference = AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float32).eval()
+    num_replaced = 0
     with torch.no_grad():
-        for name, mod in model.named_modules():
-            if isinstance(mod, QuantLinear):
-                deq = mod.dequantized().cpu().float()
+        for name, module in model.named_modules():
+            if isinstance(module, QuantLinear):
+                dequantized = module.dequantized().cpu().float()
                 if name == "lm_head":  # untie: the embedding stays unquantized
-                    ref.lm_head.weight = nn.Parameter(deq.clone())
+                    reference.lm_head.weight = nn.Parameter(dequantized.clone())
                 else:
-                    ref.get_submodule(name).weight.copy_(deq)
-                n += 1
-    return ref, n
+                    reference.get_submodule(name).weight.copy_(dequantized)
+                num_replaced += 1
+    return reference, num_replaced
 
 
 def _decode(model, runtime, config, ids, steps=6):
@@ -139,15 +141,15 @@ def _decode(model, runtime, config, ids, steps=6):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("arch", sorted(CONFIGS))
 def test_resident_quant_matches_dequantized_reference(tiny_stores, arch, device, mode):
-    hf, store = tiny_stores[arch]
+    hf_dir, store = tiny_stores[arch]
     model, runtime, config = load_offloaded_model(store, device=device, predictor="none", device_slots=3,
                                                   host_slots=0, workers=2, resident_quant=mode)
     runtime.nf4_fused = False  # the exact path
     assert isinstance(model.model.embed_tokens, PinnedEmbedding)
-    ref, n = _reference(hf, model)
-    assert n >= 1 + 4 * config.num_hidden_layers  # lm_head + q/k/v/o per layer at least
+    reference, num_replaced = _reference(hf_dir, model)
+    assert num_replaced >= 1 + 4 * config.num_hidden_layers  # lm_head + q/k/v/o per layer at least
     ids = torch.randint(3, 128, (1, 12), generator=torch.Generator().manual_seed(1)).to(device)
-    expected = greedy(ref.to(device), ids, 6, DynamicCache(config=ref.config))
+    expected = greedy(reference.to(device), ids, 6, DynamicCache(config=reference.config))
     torch.testing.assert_close(_decode(model, runtime, config, ids), expected, rtol=1e-5, atol=1e-5)
     runtime.cache.close()
 
@@ -174,31 +176,31 @@ def test_fused_resident_decode_same_tokens(tiny_stores, arch):
 @pytest.mark.parametrize("arch", sorted(CONFIGS))
 def test_engine_graphs_with_resident_quant(tiny_stores, arch, monkeypatch):
     _, store = tiny_stores[arch]
-    outs = {}
+    outputs = {}
     for graphs in (True, False):
         if graphs:
             monkeypatch.delenv("MOE_NO_GRAPHS", raising=False)
         else:
             monkeypatch.setenv("MOE_NO_GRAPHS", "1")
-        e = Engine(store, device="cuda", predictor="none", device_slots=3, host_slots=0, workers=2,
-                   resident_quant="nf4")
+        engine = Engine(store, device="cuda", predictor="none", device_slots=3, host_slots=0, workers=2,
+                        resident_quant="nf4")
         ids = torch.randint(3, 128, (1, 10), generator=torch.Generator().manual_seed(3)).cuda()
-        outs[graphs] = e.generate_ids(ids, 12, stop_at_eos=False)
+        outputs[graphs] = engine.generate_ids(ids, 12, stop_at_eos=False)
         if graphs:
-            assert e._step  # graphs recorded with QuantLinear / PinnedEmbedding inside
-        e.cache.close()
-    assert outs[True] == outs[False]
+            assert engine._step  # graphs recorded with QuantLinear / PinnedEmbedding inside
+        engine.cache.close()
+    assert outputs[True] == outputs[False]
 
 
 @CUDA
 def test_budget_counts_the_smaller_resident_weights(tiny_stores):
     _, store = tiny_stores["qwen2_moe"]
-    s = ExpertStore(store)
-    full = (store / "resident.safetensors").stat().st_size / 2**30
-    d0, _ = default_budgets(torch.device("cuda"), s)
-    d1, _ = default_budgets(torch.device("cuda"), s, resident_gb=full / 4)
-    assert d1 >= d0
-    s.close()
+    expert_store = ExpertStore(store)
+    full_gb = (store / "resident.safetensors").stat().st_size / 2**30
+    default_gb, _ = default_budgets(torch.device("cuda"), expert_store)
+    smaller_gb, _ = default_budgets(torch.device("cuda"), expert_store, resident_gb=full_gb / 4)
+    assert smaller_gb >= default_gb
+    expert_store.close()
 
 
 def test_parse_spec_groups_and_overrides():
@@ -217,9 +219,9 @@ def test_quant_targets_follow_the_groups(tiny_stores):
     config = AutoConfig.from_pretrained(store)
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config)
-    moe = list(range(config.num_hidden_layers))
-    t = quant_targets(model, moe, "mlp", "int8,shared=nf4")
-    assert t and all((m == "nf4") == (".shared_expert." in n) for n, m in t.items())
-    assert not any(".shared_expert_gate" in n or n.endswith(".gate") for n in t)  # gates stay
-    t = quant_targets(model, moe, "mlp", "attn=nf4")
-    assert t and all(".self_attn." in n and m == "nf4" for n, m in t.items())
+    moe_layers = list(range(config.num_hidden_layers))
+    targets = quant_targets(model, moe_layers, "mlp", "int8,shared=nf4")
+    assert targets and all((mode == "nf4") == (".shared_expert." in name) for name, mode in targets.items())
+    assert not any(".shared_expert_gate" in name or name.endswith(".gate") for name in targets)  # gates stay
+    targets = quant_targets(model, moe_layers, "mlp", "attn=nf4")
+    assert targets and all(".self_attn." in name and mode == "nf4" for name, mode in targets.items())

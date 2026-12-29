@@ -15,22 +15,22 @@ from .test_smoke import add_tokenizer
 
 @pytest.fixture(scope="module")
 def store(tmp_path_factory):
-    _, s = make_tiny("olmoe", tmp_path_factory.mktemp("cmp"))
-    add_tokenizer(s)
-    return s
+    _, store_dir = make_tiny("olmoe", tmp_path_factory.mktemp("cmp"))
+    add_tokenizer(store_dir)
+    return store_dir
 
 
 @pytest.fixture
 def sessions(tmp_path, monkeypatch):
-    d = tmp_path / "sessions"
-    monkeypatch.setattr(compare, "SESSIONS", d)
-    return d
+    folder = tmp_path / "sessions"
+    monkeypatch.setattr(compare, "SESSIONS", folder)
+    return folder
 
 
 def feed(monkeypatch, lines):
-    it = iter(lines)
-    monkeypatch.setattr("builtins.input", lambda _="": next(it))
-    return it
+    remaining = iter(lines)
+    monkeypatch.setattr("builtins.input", lambda _="": next(remaining))
+    return remaining
 
 
 def run_main(store, *extra):
@@ -47,9 +47,9 @@ def test_record_then_replay(store, sessions, monkeypatch, capsys, first):
     assert next(left) == "never read"
 
     files = sorted(sessions.iterdir())
-    session_file = next(f for f in files if f.suffix == ".jsonl")
-    events = [json.loads(l) for l in session_file.read_text().splitlines()]
-    assert [e["type"] for e in events] == ["prompt", "clear", "prompt", "prompt"]
+    session_file = next(file for file in files if file.suffix == ".jsonl")
+    events = [json.loads(line) for line in session_file.read_text().splitlines()]
+    assert [event["type"] for event in events] == ["prompt", "clear", "prompt", "prompt"]
     assert events[1 + 1]["text"] == "w13 \nw14"  # continued line kept as one prompt
     assert events[3]["max_new_tokens"] == 3
 
@@ -105,24 +105,24 @@ def test_choose_first_quit(store, sessions, monkeypatch, capsys):
 
 
 def test_metrics_helpers_and_table():
-    a = Metrics(tokens=10, decode_s=2.0, device_hits=3, misses=1, bytes_read=2_000_000_000)
-    b = Metrics(tokens=4, decode_s=1.0, device_hits=1, misses=1)
-    d = metrics_diff(a, b)
-    assert (d.tokens, d.decode_s, d.device_hits, d.misses) == (6, 1.0, 2, 0)
-    s = metrics_sum([a, b])
-    assert s.tokens == 14 and s.decode_tps == 14 / 3.0
-    text = table(b, a, ("model only", "model + x"), _Colors(False))
+    after = Metrics(tokens=10, decode_s=2.0, device_hits=3, misses=1, bytes_read=2_000_000_000)
+    before = Metrics(tokens=4, decode_s=1.0, device_hits=1, misses=1)
+    difference = metrics_diff(after, before)
+    assert (difference.tokens, difference.decode_s, difference.device_hits, difference.misses) == (6, 1.0, 2, 0)
+    total = metrics_sum([after, before])
+    assert total.tokens == 14 and total.decode_tps == 14 / 3.0
+    text = table(before, after, ("model only", "model + x"), _Colors(False))
     assert "+25.0%" in text  # decode tok/s 5.0 vs 4.0
     assert "predictor recall" in text and "-" in text
 
 
 def test_recorder_roundtrip(tmp_path):
     path = tmp_path / "s.jsonl"
-    rec = Recorder(path)
-    rec.add({"type": "prompt", "text": "hi", "max_new_tokens": 5, "mode": "raw", "system": None,
-             "tokens": 3, "interrupted": False})
-    rec.add({"type": "clear"})
+    recorder = Recorder(path)
+    recorder.add({"type": "prompt", "text": "hi", "max_new_tokens": 5, "mode": "raw", "system": None,
+                  "tokens": 3, "interrupted": False})
+    recorder.add({"type": "clear"})
     loaded = Recorder.load(path)
-    assert loaded.events == rec.events and len(loaded.prompts()) == 1
+    assert loaded.events == recorder.events and len(loaded.prompts()) == 1
     assert loaded.path is None  # loading never writes to the file
     assert len(path.read_text().splitlines()) == 2

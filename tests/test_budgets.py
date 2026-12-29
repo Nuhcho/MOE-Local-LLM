@@ -18,7 +18,7 @@ class FakeDir:
     """A folder whose files only report a size: `(d / name).stat().st_size` (no disk space used)."""
 
     def __init__(self, **sizes_gb):
-        self.sizes = {k.replace("_", "."): v for k, v in sizes_gb.items()}
+        self.sizes = {name.replace("_", "."): size for name, size in sizes_gb.items()}
 
     def __truediv__(self, name):
         return SimpleNamespace(stat=lambda: SimpleNamespace(st_size=int(self.sizes[name] * GiB)))
@@ -44,26 +44,26 @@ def machine(monkeypatch):
 def test_device_budget_subtracts_resident_and_reserve(machine):
     # Qwen1.5-MoE bf16 on a 12 GB card: 10.8 GiB free, 3.46 GiB resident, 23.2 GiB of experts
     machine(vram=10.8, ram=50)
-    dev, host = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
-    assert dev == pytest.approx(10.8 - 3.46 - VRAM_RESERVE_GB)
-    assert host == pytest.approx(23.2)  # 0.6 * 50 - 4 = 26, capped at the expert total
+    device_gb, host_gb = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert device_gb == pytest.approx(10.8 - 3.46 - VRAM_RESERVE_GB)
+    assert host_gb == pytest.approx(23.2)  # 0.6 * 50 - 4 = 26, capped at the expert total
 
 
 def test_kv_budget_comes_off_the_device_budget(machine):
     machine(vram=10.8)
     store = fake_store(total_gb=23.2, resident_gb=3.46)
-    dev, _ = default_budgets(CUDA, store)
-    dev_kv, _ = default_budgets(CUDA, store, kv_gpu_gb=1.5)
-    assert dev - dev_kv == pytest.approx(1.5)
+    device_gb, _ = default_budgets(CUDA, store)
+    device_gb_with_kv, _ = default_budgets(CUDA, store, kv_gpu_gb=1.5)
+    assert device_gb - device_gb_with_kv == pytest.approx(1.5)
 
 
 def test_device_budget_floor_and_cap(machine):
     machine(vram=4.0)  # less free than resident + reserve
-    dev, _ = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
-    assert dev == 0.5
+    device_gb, _ = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert device_gb == 0.5
     machine(vram=40.0)  # everything fits
-    dev, host = default_budgets(CUDA, fake_store(total_gb=2.25, resident_gb=0.24))
-    assert dev == host == pytest.approx(2.25)
+    device_gb, host_gb = default_budgets(CUDA, fake_store(total_gb=2.25, resident_gb=0.24))
+    assert device_gb == host_gb == pytest.approx(2.25)
 
 
 def test_host_budget_follows_free_ram(machine):
@@ -71,8 +71,8 @@ def test_host_budget_follows_free_ram(machine):
     assert auto_host_gb(23.2) == pytest.approx(0.6 * 20 - 4)
     machine(ram=5)
     assert auto_host_gb(23.2) == 0.0
-    _, host = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
-    assert host == 0.0  # the cache still keeps its minimum staging slots
+    _, host_gb = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert host_gb == 0.0  # the cache still keeps its minimum staging slots
 
 
 def test_host_budget_without_psutil(machine, monkeypatch):
@@ -80,15 +80,15 @@ def test_host_budget_without_psutil(machine, monkeypatch):
     monkeypatch.delitem(sys.modules, "psutil", raising=False)
     real_import = builtins.__import__
 
-    def no_psutil(name, *a, **kw):
+    def no_psutil(name, *args, **kwargs):
         if name == "psutil":
             raise ImportError(name)
-        return real_import(name, *a, **kw)
+        return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", no_psutil)
     assert auto_host_gb(23.2) is None
-    _, host = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
-    assert host == HOST_FALLBACK_GB
+    _, host_gb = default_budgets(CUDA, fake_store(total_gb=23.2, resident_gb=3.46))
+    assert host_gb == HOST_FALLBACK_GB
 
 
 def test_warns_only_when_vram_is_nearly_full(recwarn):

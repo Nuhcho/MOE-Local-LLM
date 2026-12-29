@@ -21,9 +21,9 @@ def q4(tmp_path_factory):
     return make_tiny("qwen4_moe", tmp_path_factory.mktemp("q4"))
 
 
-def _offloaded_greedy(store, device, predictor, ids, steps=6, **kw):
+def _offloaded_greedy(store, device, predictor, ids, steps=6, **options):
     model, runtime, config = load_offloaded_model(store, device=device, predictor=predictor,
-                                                  device_slots=3, host_slots=0, workers=2, **kw)
+                                                  device_slots=3, host_slots=0, workers=2, **options)
     runtime.begin_request()
     kv = DynamicCache(config=config)
     out = model(input_ids=ids, past_key_values=kv, use_cache=True)
@@ -40,18 +40,18 @@ def test_store_layout(q4):
     _, store = q4
     meta = json.loads((store / "tables" / "tables.json").read_text())
     assert list(meta) == [NGRAM] and meta[NGRAM]["rows"] == 4 * 552
-    cfg = json.loads((store / "config.json").read_text())
-    assert cfg["model_type"] == "qwen4_moe_text"
+    config = json.loads((store / "config.json").read_text())
+    assert config["model_type"] == "qwen4_moe_text"
 
 
 def test_disk_table_equals_the_embedding(q4):
     reference, store = q4
     meta = json.loads((store / "tables" / "tables.json").read_text())[NGRAM]
     table = DiskEmbedding(store / "tables" / meta["file"], meta["rows"], meta["dim"], meta["dtype"])
-    want = reference.get_submodule(NGRAM).weight
+    expected = reference.get_submodule(NGRAM).weight
     ids = torch.tensor([[0, 5, 551, 552, 2207]])
-    assert torch.equal(table(ids), want[ids])
-    assert torch.equal(table(torch.arange(meta["rows"])), want)
+    assert torch.equal(table(ids), expected[ids])
+    assert torch.equal(table(torch.arange(meta["rows"])), expected)
 
 
 @torch.inference_mode()
@@ -76,13 +76,14 @@ def test_engine_generates_with_resident_quant(tmp_path):
     from moeprefetch.generate import Engine
 
     _, store = make_tiny("qwen4_moe", tmp_path, dtype="bfloat16", quant="nf4")
-    for rq in (None, "int8"):
-        e = Engine(store, device="cuda", predictor="lookahead:depth=1,min_prob=0,extra=0", resident_quant=rq)
+    for resident_quant in (None, "int8"):
+        engine = Engine(store, device="cuda", predictor="lookahead:depth=1,min_prob=0,extra=0",
+                        resident_quant=resident_quant)
         ids = torch.randint(3, 128, (1, 9), generator=torch.Generator().manual_seed(2)).cuda()
-        a = e.generate_ids(ids, 8, stop_at_eos=False)
-        b = e.generate_ids(ids, 8, stop_at_eos=False)
-        assert len(a) == 8 and a == b  # deterministic, and the hybrid cache is reset per request
-        e.cache.close()
+        first = engine.generate_ids(ids, 8, stop_at_eos=False)
+        second = engine.generate_ids(ids, 8, stop_at_eos=False)
+        assert len(first) == 8 and first == second  # deterministic, and the hybrid cache is reset per request
+        engine.cache.close()
 
 
 @torch.inference_mode()
@@ -108,15 +109,15 @@ def test_linked_tables_are_never_damaged(tmp_path):
     """Re-converting over a hard-linked table, or linking a store to itself, leaves the source intact."""
     from moeprefetch.convert import convert
 
-    _, a = make_tiny("qwen4_moe", tmp_path)
-    src, b = str(tmp_path / "hf"), tmp_path / "b"
-    table = a / "tables" / f"{NGRAM}.bin"
+    _, first_store = make_tiny("qwen4_moe", tmp_path)
+    hf_dir, second_store = str(tmp_path / "hf"), tmp_path / "b"
+    table = first_store / "tables" / f"{NGRAM}.bin"
     before = table.read_bytes()
-    convert(src, b, dtype="float32", tables_from=a, log=lambda *_: None)
-    assert (b / "tables" / table.name).read_bytes() == before
-    convert(src, b, dtype="bfloat16", log=lambda *_: None)  # other dtype, over the link
-    assert (b / "tables" / table.name).stat().st_size == len(before) // 2
+    convert(hf_dir, second_store, dtype="float32", tables_from=first_store, log=lambda *_: None)
+    assert (second_store / "tables" / table.name).read_bytes() == before
+    convert(hf_dir, second_store, dtype="bfloat16", log=lambda *_: None)  # other dtype, over the link
+    assert (second_store / "tables" / table.name).stat().st_size == len(before) // 2
     assert table.read_bytes() == before
     with pytest.raises(ValueError, match="output store itself"):
-        convert(src, a, dtype="float32", tables_from=a, log=lambda *_: None)
+        convert(hf_dir, first_store, dtype="float32", tables_from=first_store, log=lambda *_: None)
     assert table.read_bytes() == before

@@ -32,18 +32,16 @@ SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "
              "system volume information", "appdata", "node_modules", "site-packages", "__pycache__",
              "venv", "steamapps", "recovery", "perflogs"}
 RAW_HEADER = "The following is a conversation between a helpful AI assistant and a user.\n\n"
-# Raw mode stops when the model starts a new speaker line. Base models learned several
-# transcript styles (User/Assistant, Human/Assistant), so any of them ends the reply.
+# Raw mode stops when the model starts a new speaker line, in any of the common transcript styles
 RAW_STOPS = ("\nUser:", "\nUSER:", "\nuser:", "\nHuman:", "\nHUMAN:", "\nhuman:",
              "\nAssistant:", "\nASSISTANT:", "\nassistant:")
 CHAT_HINT = re.compile(r"chat|instruct|-it\b|_it\b|sft|dpo|rlhf", re.I)
 END_TOKENS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<|end|>")
 
 
+# One model folder found on disk
 @dataclass
 class Found:
-    """One model directory found on disk."""
-
     path: Path
     kind: str  # "store" (ready to chat) | "checkpoint" (needs `convert`) | "unsupported"
     model_type: str
@@ -53,108 +51,35 @@ class Found:
     quant: str | None = None  # stores: "nf4" if the experts are quantized
 
 
+# ANSI colors, switched off when the output isn't a terminal
 class _Colors:
-    """ANSI colors, switched off when output isn't a terminal."""
-
-    # Function: __init__
-    # Params:
-    #     enabled (bool): use colors.
-    # Returns:
-    #     None
-    # Description:
-    #     On Windows, os.system("") switches the console into ANSI mode.
-    # Usage:
-    #     C = _Colors(sys.stdout.isatty()); print(C.dim("..."))
     def __init__(self, enabled: bool):
         self.enabled = enabled
         if enabled and os.name == "nt":
-            os.system("")
+            os.system("")  # makes the Windows console understand ANSI codes
 
-    # Function: _wrap
-    # Params:
-    #     code (str): ANSI color code.
-    #     text (str): text to color.
-    # Returns:
-    #     str: colored text (or the text unchanged when colors are off).
-    # Description:
-    #     Shared helper for the color methods below.
-    # Usage:
-    #     internal
     def _wrap(self, code: str, text: str) -> str:
         return f"\033[{code}m{text}\033[0m" if self.enabled else text
 
-    # Function: dim
-    # Params:
-    #     text (str): text to style.
-    # Returns:
-    #     str: dimmed text.
-    # Description:
-    #     Used for status lines and statistics.
-    # Usage:
-    #     print(C.dim("(new conversation)"))
     def dim(self, text: str) -> str:
         return self._wrap("2", text)
 
-    # Function: cyan
-    # Params:
-    #     text (str): text to color.
-    # Returns:
-    #     str: cyan text.
-    # Description:
-    #     Used for the user prompt.
-    # Usage:
-    #     C.cyan("you")
     def cyan(self, text: str) -> str:
         return self._wrap("36", text)
 
-    # Function: green
-    # Params:
-    #     text (str): text to color.
-    # Returns:
-    #     str: green text.
-    # Description:
-    #     Used for the assistant label.
-    # Usage:
-    #     C.green("assistant")
     def green(self, text: str) -> str:
         return self._wrap("32", text)
 
-    # Function: yellow
-    # Params:
-    #     text (str): text to color.
-    # Returns:
-    #     str: yellow text.
-    # Description:
-    #     Used for warnings and notices.
-    # Usage:
-    #     C.yellow("interrupted")
     def yellow(self, text: str) -> str:
         return self._wrap("33", text)
 
-    # Function: bold
-    # Params:
-    #     text (str): text to style.
-    # Returns:
-    #     str: bold text.
-    # Description:
-    #     Used for headings.
-    # Usage:
-    #     C.bold("Models found")
     def bold(self, text: str) -> str:
         return self._wrap("1", text)
 
 
 # ---- finding models ---------------------------------------------------------------------------
 
-# Function: _read_json
-# Params:
-#     path (Path): a JSON file.
-# Returns:
-#     dict: its contents, or {} if it can't be read.
-# Description:
-#     Tolerant JSON loader for scanning arbitrary folders.
-# Usage:
-#     cfg = _read_json(d / "config.json")
+# A JSON file's contents, or {} if it can't be read
 def _read_json(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -162,272 +87,175 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
-# Function: _expert_info
-# Params:
-#     cfg (dict): a Hugging Face config.json.
-# Returns:
-#     (int | None, int | None): (experts per layer, experts per token), None if not MoE.
-# Description:
-#     Looks at the top level and at a nested text_config (multimodal models).
-# Usage:
-#     n_exp, top_k = _expert_info(cfg)
-def _expert_info(cfg: dict) -> tuple[int | None, int | None]:
-    for c in (cfg, cfg.get("text_config") or {}):
-        n = c.get("num_experts") or c.get("num_local_experts") or c.get("n_routed_experts")
-        if n:
-            return n, c.get("num_experts_per_tok")
+# Number of experts and how many each token uses, or (None, None) for a dense model
+def _expert_info(config: dict) -> tuple[int | None, int | None]:
+    for section in (config, config.get("text_config") or {}):
+        num_experts = section.get("num_experts") or section.get("num_local_experts") or section.get("n_routed_experts")
+        if num_experts:
+            return num_experts, section.get("num_experts_per_tok")
     return None, None
 
 
-# Function: _dir_size_gb
-# Params:
-#     d (Path): a directory.
-#     pattern (str): glob for the files to count.
-# Returns:
-#     float: total size of the matching files in GiB.
-# Description:
-#     Used to show model sizes and check free space before converting.
-# Usage:
-#     _dir_size_gb(path, "*.safetensors")
-def _dir_size_gb(d: Path, pattern: str) -> float:
+# Size of the matching files in a folder, in GB
+def _dir_size_gb(folder: Path, pattern: str) -> float:
     total = 0
-    for f in d.glob(pattern):
+    for file in folder.glob(pattern):
         try:
-            total += f.stat().st_size
+            total += file.stat().st_size
         except OSError:
             pass
     return total / 2**30
 
 
-# Whether get_adapter can handle the checkpoint in `d` (reads config.json only, never its code).
-def _supported(d: Path) -> bool:
+# Can this checkpoint be offloaded? Reads only config.json and never runs the checkpoint's code.
+def _supported(folder: Path) -> bool:
     from transformers import AutoConfig
 
     from .adapters import get_adapter
 
     try:
-        get_adapter(AutoConfig.from_pretrained(d, trust_remote_code=False))
+        get_adapter(AutoConfig.from_pretrained(folder, trust_remote_code=False))
         return True
     except Exception:  # unknown architecture, broken config, ...
         return False
 
 
-# Function: classify
-# Params:
-#     d (Path): a directory.
-#     names (set[str]): the names of the files in it.
-# Returns:
-#     Found | None: what kind of model the directory holds, or None if it isn't an MoE model.
-# Description:
-#     store       = index.json + experts.bin + config.json (made by `convert`, ready to chat;
-#                   `quant` is read from index.json)
-#     checkpoint  = config.json + *.safetensors of a supported MoE architecture
-#     unsupported = an MoE checkpoint this project can't offload (adapters.get_adapter says why)
-#     Dense models (no experts in config.json) are ignored.
-# Usage:
-#     f = classify(path, {e.name for e in os.scandir(path)})
-def classify(d: Path, names: set[str]) -> Found | None:
+# What kind of model a folder holds, or None if it isn't a MoE model
+def classify(folder: Path, names: set[str]) -> Found | None:
     if "config.json" not in names:
         return None
+    # Store made by `convert`
     if "index.json" in names and "experts.bin" in names:
-        cfg = _read_json(d / "config.json")
-        n, k = _expert_info(cfg)
-        size = _dir_size_gb(d, "experts.bin") + _dir_size_gb(d, "resident.safetensors")
-        source = _read_json(d / "source.json").get("path") if "source.json" in names else None
-        quant = _read_json(d / "index.json").get("quant")
-        return Found(d, "store", cfg.get("model_type", "?"), size, f"{n} experts, top {k}", source, quant)
-    if not any(n.endswith(".safetensors") for n in names):
+        config = _read_json(folder / "config.json")
+        num_experts, top_k = _expert_info(config)
+        size = _dir_size_gb(folder, "experts.bin") + _dir_size_gb(folder, "resident.safetensors")
+        source = _read_json(folder / "source.json").get("path") if "source.json" in names else None
+        quant = _read_json(folder / "index.json").get("quant")
+        return Found(folder, "store", config.get("model_type", "?"), size,
+                     f"{num_experts} experts, top {top_k}", source, quant)
+
+    # Checkpoint
+    if not any(name.endswith(".safetensors") for name in names):
         return None
-    cfg = _read_json(d / "config.json")
-    n, k = _expert_info(cfg)
-    if not n:
+    config = _read_json(folder / "config.json")
+    num_experts, top_k = _expert_info(config)
+    if not num_experts:
         return None
-    mtype = cfg.get("model_type", "?")
-    kind = "checkpoint" if _supported(d) else "unsupported"
-    return Found(d, kind, mtype, _dir_size_gb(d, "*.safetensors"), f"{n} experts, top {k}")
+    model_type = config.get("model_type", "?")
+    kind = "checkpoint" if _supported(folder) else "unsupported"
+    return Found(folder, kind, model_type, _dir_size_gb(folder, "*.safetensors"), f"{num_experts} experts, top {top_k}")
 
 
-# Function: _walk
-# Params:
-#     root (Path): directory to search.
-#     depth (int): how many levels below root to look (0 = only root itself).
-#     out (list[Found]): results are appended here.
-# Returns:
-#     None
-# Description:
-#     Depth-limited directory walk. Stops descending into a directory once it is a model,
-#     and skips system folders, hidden folders and folders it can't read.
-# Usage:
-#     _walk(Path("D:/"), 3, found)
+# Look for models in a folder and below. Doesn't look inside models, hidden or system folders.
 def _walk(root: Path, depth: int, out: list[Found]) -> None:
     try:
         entries = list(os.scandir(root))
     except OSError:
         return
-    found = classify(root, {e.name for e in entries})
+    found = classify(root, {entry.name for entry in entries})
     if found:
         out.append(found)
         return
     if depth <= 0:
         return
-    for e in entries:
+    for entry in entries:
         try:
-            is_dir = e.is_dir(follow_symlinks=False)
+            is_dir = entry.is_dir(follow_symlinks=False)
         except OSError:
             continue
-        if is_dir and not e.name.startswith((".", "$")) and e.name.lower() not in SKIP_DIRS:
-            _walk(Path(e.path), depth - 1, out)
+        if is_dir and not entry.name.startswith((".", "$")) and entry.name.lower() not in SKIP_DIRS:
+            _walk(Path(entry.path), depth - 1, out)
 
 
-# Function: default_roots
-# Params:
-#     none
-# Returns:
-#     list[(Path, int)]: (directory, search depth) pairs.
-# Description:
-#     Every drive root on Windows (depth 3, e.g. D:\models\qwen\...), your home folder elsewhere,
-#     the Hugging Face hub cache (depth 4: models--*/snapshots/<hash>), and this repo's store/.
-# Usage:
-#     find_models(default_roots())
+# Where to look, and how deep: all drives (or the home folder), the Hugging Face cache and store/
 def default_roots() -> list[tuple[Path, int]]:
     roots: list[tuple[Path, int]] = []
     if os.name == "nt":
-        roots += [(Path(f"{d}:/"), 3) for d in string.ascii_uppercase if os.path.exists(f"{d}:/")]
+        roots += [(Path(f"{drive}:/"), 3) for drive in string.ascii_uppercase if os.path.exists(f"{drive}:/")]
     else:
         roots.append((Path.home(), 4))
-    hub = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ.get("HF_HOME") or
-                                                      Path.home() / ".cache" / "huggingface") / "hub")
-    roots.append((hub, 4))
+    hf_home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
+    hub_cache = Path(os.environ.get("HF_HUB_CACHE") or hf_home / "hub")
+    roots.append((hub_cache, 4))
     roots.append((Path(__file__).resolve().parents[1] / "store", 1))
     return roots
 
 
-# Function: _key
-# Params:
-#     path (Path | str): a path.
-# Returns:
-#     str: a normalized absolute path for comparisons (case-insensitive on Windows).
-# Description:
-#     Lets the same folder reached two ways compare equal.
-# Usage:
-#     _key(a) == _key(b)
+# The same for every way to write a folder's path
 def _key(path) -> str:
     return os.path.normcase(str(Path(path).resolve()))
 
 
-# Function: link_stores
-# Params:
-#     models (list[Found]): search results (modified in place).
-# Returns:
-#     list[Found]: the models without checkpoints that already have a store.
-# Description:
-#     A checkpoint belongs to a store when the store's source.json points at it, or (for
-#     stores made before source.json existed) when both have an identical config.json.
-#     Such checkpoints are dropped from the list and remembered as the store's `source`,
-#     so they aren't converted twice and their original name can guide chat vs raw mode.
-#     One checkpoint can own several stores (e.g. a bf16 and an nf4 one); all get linked.
-# Usage:
-#     models = link_stores(models)
+# Hide checkpoints that already have a store, and remember them as the store's source.
+# Stores without a source.json are matched by having the same config.json.
 def link_stores(models: list[Found]) -> list[Found]:
-    stores = [f for f in models if f.kind == "store"]
-    configs = {id(s): (s.path / "config.json").read_bytes() for s in stores}
+    stores = [model for model in models if model.kind == "store"]
+    configs = {id(store): (store.path / "config.json").read_bytes() for store in stores}
     keep = []
-    for f in models:
-        if f.kind == "checkpoint":
-            cfg = (f.path / "config.json").read_bytes()
-            owners = [s for s in stores if (_key(s.source) == _key(f.path) if s.source
-                                            else configs[id(s)] == cfg)]
+    for model in models:
+        if model.kind == "checkpoint":
+            # Stores made from this checkpoint
+            config = (model.path / "config.json").read_bytes()
+            owners = [store for store in stores if (_key(store.source) == _key(model.path) if store.source
+                                                    else configs[id(store)] == config)]
             for owner in owners:
-                owner.source = str(f.path)
+                owner.source = str(model.path)
             if owners:
                 continue
-        keep.append(f)
+        keep.append(model)
     return keep
 
 
-# Function: find_models
-# Params:
-#     roots (list[(Path, int)]): (directory, depth) pairs to search.
-# Returns:
-#     list[Found]: unique models, ready stores first, then checkpoints, then unsupported.
-# Description:
-#     Runs _walk on every root, removes duplicates (the same folder reached twice), and
-#     folds already-converted checkpoints into their stores (link_stores).
-# Usage:
-#     models = find_models([(Path("D:/"), 3)])
+# Every MoE model below the given folders, stores first
 def find_models(roots: list[tuple[Path, int]]) -> list[Found]:
     out: list[Found] = []
     for root, depth in roots:
         if root.is_dir():
             _walk(root, depth, out)
+
+    # The same folder can be reached in two ways
     seen, unique = set(), []
-    for f in out:
-        key = _key(f.path)
+    for model in out:
+        key = _key(model.path)
         if key not in seen:
             seen.add(key)
-            unique.append(f)
+            unique.append(model)
+
     order = {"store": 0, "checkpoint": 1, "unsupported": 2}
-    return sorted(link_stores(unique), key=lambda f: (order[f.kind], str(f.path).lower()))
+    return sorted(link_stores(unique), key=lambda model: (order[model.kind], str(model.path).lower()))
 
 
-# Function: display_name
-# Params:
-#     path (Path | str): a model folder.
-# Returns:
-#     str: a short name; Hugging Face cache folders (models--org--name/snapshots/<hash>)
-#     become "org/name (HF cache)".
-# Description:
-#     Keeps the model table readable.
-# Usage:
-#     display_name(found.path)
+# A short name for the model table
 def display_name(path) -> str:
     parts = Path(path).parts
-    for p in parts:
-        if p.startswith("models--"):
-            return p[len("models--"):].replace("--", "/") + " (HF cache)"
+    for part in parts:
+        if part.startswith("models--"):
+            return part[len("models--"):].replace("--", "/") + " (HF cache)"
     return str(path)
 
 
 # ---- picking and preparing a model ----------------------------------------------------------
 
-# Function: print_models
-# Params:
-#     models (list[Found]): search results.
-#     C (_Colors): output styling.
-# Returns:
-#     None
-# Description:
-#     Prints a numbered table; unsupported models are listed without a number.
-# Usage:
-#     print_models(models, C)
+# Print a numbered table. Unsupported models get no number.
 def print_models(models: list[Found], C: _Colors) -> None:
     status = {"store": C.green("ready"), "checkpoint": C.yellow("needs convert"),
               "unsupported": C.dim("unsupported")}
-    i = 0
-    for f in models:
-        if f.kind == "unsupported":
+    number = 0
+    for model in models:
+        if model.kind == "unsupported":
             label = "   "
         else:
-            i += 1
-            label = f"{i:>2})"
-        src = C.dim(f"  from {display_name(f.source)}") if f.source else ""
-        mtype = f"{f.model_type} {f.quant}" if f.quant else f.model_type
-        print(f"  {label} {display_name(f.path):44s} {mtype:15s} {f.size_gb:5.1f} GB  "
-              f"{f.experts:20s} {status[f.kind]}{src}")
+            number += 1
+            label = f"{number:>2})"
+        source = C.dim(f"  from {display_name(model.source)}") if model.source else ""
+        model_type = f"{model.model_type} {model.quant}" if model.quant else model.model_type
+        print(f"  {label} {display_name(model.path):44s} {model_type:15s} {model.size_gb:5.1f} GB  "
+              f"{model.experts:20s} {status[model.kind]}{source}")
 
 
-# Function: choose_model
-# Params:
-#     models (list[Found]): search results.
-#     C (_Colors): output styling.
-# Returns:
-#     Found | None: the chosen model, or None if there is nothing usable / the user quits.
-# Description:
-#     Asks for a number (Enter = 1). Exits early when nothing usable was found.
-# Usage:
-#     chosen = choose_model(models, C)
+# Ask which model to use
 def choose_model(models: list[Found], C: _Colors) -> Found | None:
-    usable = [f for f in models if f.kind != "unsupported"]
+    usable = [model for model in models if model.kind != "unsupported"]
     if not usable:
         print(C.yellow("No supported MoE models found.") + " Most MoE models that transformers "
               "supports work.\nDownload one (e.g. allenai/OLMoE-1B-7B-0924) or pass --store.")
@@ -436,55 +264,47 @@ def choose_model(models: list[Found], C: _Colors) -> Found | None:
     print_models(models, C)
     while True:
         try:
-            ans = input(f"\nPick a model [1-{len(usable)}, Enter = 1, q = quit]: ").strip()
+            answer = input(f"\nPick a model [1-{len(usable)}, Enter = 1, q = quit]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return None
-        if ans.lower() in ("q", "quit", "exit"):
+        if answer.lower() in ("q", "quit", "exit"):
             return None
-        if not ans:
+        if not answer:
             return usable[0]
-        if ans.isdigit() and 1 <= int(ans) <= len(usable):
-            return usable[int(ans) - 1]
+        if answer.isdigit() and 1 <= int(answer) <= len(usable):
+            return usable[int(answer) - 1]
         print("Please enter a number from the list.")
 
 
-# Function: ensure_store
-# Params:
-#     found (Found): the chosen model.
-#     C (_Colors): output styling.
-#     store_root (Path | None): where to put a converted store (None = D:/store if D: exists,
-#         else this repo's store/).
-#     assume_yes (bool): convert without asking.
-# Returns:
-#     Path | None: a ready store directory, or None if the user declined.
-# Description:
-#     Stores are returned as-is. A checkpoint is converted once (after checking free space,
-#     about 1.05 x the checkpoint size) into <store_root>/<checkpoint folder name>; if that
-#     store already exists it's reused.
-# Usage:
-#     store = ensure_store(chosen, C)
+# The model's store. A checkpoint is converted first, if there is enough space.
 def ensure_store(found: Found, C: _Colors, store_root: Path | None = None,
                  assume_yes: bool = False) -> Path | None:
     if found.kind == "store":
         return found.path
     if store_root is None:
-        d = Path("D:/store")
-        store_root = d if os.name == "nt" and Path("D:/").exists() else \
-            Path(__file__).resolve().parents[1] / "store"
+        big_drive = Path("D:/store")
+        if os.name == "nt" and Path("D:/").exists():
+            store_root = big_drive
+        else:
+            store_root = Path(__file__).resolve().parents[1] / "store"
+
     out = store_root / found.path.name.lower()
     if (out / "index.json").exists() and (out / "experts.bin").exists():
         print(f"Using existing store {out}")
         return out
-    need = found.size_gb * 1.05
+
+    needed_gb = found.size_gb * 1.05
     store_root.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(store_root).free / 2**30
-    if free < need:
-        print(C.yellow(f"Not enough space on {store_root.anchor}: need ~{need:.0f} GB, {free:.0f} GB free."))
+    free_gb = shutil.disk_usage(store_root).free / 2**30
+    if free_gb < needed_gb:
+        print(C.yellow(f"Not enough space on {store_root.anchor}: "
+                       f"need ~{needed_gb:.0f} GB, {free_gb:.0f} GB free."))
         return None
     if not assume_yes:
-        ans = input(f"{found.path.name} must be converted once (~{need:.0f} GB) to {out}. Convert now? [Y/n] ")
-        if ans.strip().lower() not in ("", "y", "yes"):
+        answer = input(f"{found.path.name} must be converted once (~{needed_gb:.0f} GB) to {out}. "
+                       "Convert now? [Y/n] ")
+        if answer.strip().lower() not in ("", "y", "yes"):
             return None
     from .convert import convert
 
@@ -493,58 +313,24 @@ def ensure_store(found: Found, C: _Colors, store_root: Path | None = None,
     return out
 
 
-# Function: auto_host_gb
-# Params:
-#     store (Path): the store directory.
-# Returns:
-#     float | None: RAM to use for the expert host tier, or None to use the library default.
-# Description:
-#     host_gb = min(total expert size, max(0, 0.6 * available_RAM_GB - 4))
-#     i.e. at most 60% of the RAM that is free right now, keeping 4 GB spare. The more
-#     experts sit in RAM, the fewer slow disk reads (about 2x faster when all fit).
-# Usage:
-#     Engine(store, host_expert_gb=auto_host_gb(store))
+# RAM for this store's experts, from what is free (see model.auto_host_gb)
 def auto_host_gb(store: Path) -> float | None:
     from .model import auto_host_gb as _auto_host_gb
 
     return _auto_host_gb((store / "experts.bin").stat().st_size / 2**30)
 
 
-# Function: guess_mode
-# Params:
-#     names (list[str]): names that may reveal the model variant: the store folder and the
-#         checkpoint it came from (e.g. "granite-3.1-1b-a400m-instruct").
-#     tokenizer: the model's tokenizer.
-# Returns:
-#     str: "chat" (use the chat template) or "raw" (plain User/Assistant transcript).
-# Description:
-#     "chat" only when the tokenizer has a chat template AND a name looks like a
-#     chat/instruct model (chat, instruct, -it, sft, dpo, rlhf). Base models often ship a
-#     chat template too, but don't follow it.
-# Usage:
-#     mode = guess_mode([store.name, found.source or ""], engine.tokenizer)
+# Chat mode needs a chat template and a name that sounds like a chat model. Base models often have a
+# template too, but don't follow it.
 def guess_mode(names: list[str], tokenizer) -> str:
-    hinted = any(CHAT_HINT.search(display_name(n)) for n in names if n)
+    hinted = any(CHAT_HINT.search(display_name(name)) for name in names if name)
     return "chat" if tokenizer.chat_template and hinted else "raw"
 
 
 # ---- the chat itself --------------------------------------------------------------------------
 
+# Prints a reply while it is generated, and stops at stop strings
 class _Stream:
-    """Turns generated token ids into printed text, handling stop strings and partial characters."""
-
-    # Function: __init__
-    # Params:
-    #     tokenizer: decodes token ids.
-    #     emit (callable(str)): prints a piece of text.
-    #     stop_ids (set[int]): token ids that end the reply (not printed).
-    #     stop_strings (tuple[str]): strings that end the reply (not printed), e.g. "\nUser:".
-    # Returns:
-    #     None
-    # Description:
-    #     Keeps the reply so far; prints only text that can no longer turn into a stop string.
-    # Usage:
-    #     s = _Stream(tok, print_piece, stop_ids, RAW_STOPS); engine.generate_ids(..., on_token=s.push)
     def __init__(self, tokenizer, emit, stop_ids: set[int], stop_strings: tuple[str, ...]):
         self.tokenizer, self.emit = tokenizer, emit
         self.stop_ids, self.stop_strings = stop_ids, stop_strings
@@ -553,64 +339,43 @@ class _Stream:
         self.printed = 0
         self.stopped = False
 
-    # Function: push
-    # Params:
-    #     tok (int): the newly generated token id.
-    # Returns:
-    #     bool: True when the reply is finished (stop token or stop string).
-    # Description:
-    #     Re-decodes the whole reply (so multi-token characters come out right), cuts it at the
-    #     first stop string, and prints everything except:
-    #       * a tail that could still be the start of a stop string, e.g. "\nUs";
-    #       * a trailing "\ufffd" (half of a character split across tokens).
-    # Usage:
-    #     passed as on_token
-    def push(self, tok: int) -> bool:
-        if tok in self.stop_ids:
+    # Add a token. Returns True when the reply is finished.
+    def push(self, token: int) -> bool:
+        if token in self.stop_ids:
             self.stopped = True
             self.flush()
             return True
-        self.ids.append(tok)
+
+        # Decode everything again, so characters made of several tokens come out right
+        self.ids.append(token)
         text = self.tokenizer.decode(self.ids, skip_special_tokens=True,
                                      clean_up_tokenization_spaces=False).lstrip()
-        cuts = [text.find(s) for s in self.stop_strings if s in text]
+
+        # Cut at the first stop string
+        cuts = [text.find(stop) for stop in self.stop_strings if stop in text]
         if cuts:
             text = text[: min(cuts)]
             self.stopped = True
         self.text = text
-        safe = len(text)
+
+        safe_end = len(text)
         if not self.stopped:
-            # hold back a tail that might be the beginning of a stop string
-            hold = max((k for s in self.stop_strings for k in range(1, len(s)) if text.endswith(s[:k])),
-                       default=0)
-            safe -= hold
-            while safe > self.printed and text[safe - 1] == "\ufffd":
-                safe -= 1
-        self._emit_to(safe)
+            # Hold back an end that could be the start of a stop string
+            held_back = max((length for stop in self.stop_strings for length in range(1, len(stop))
+                             if text.endswith(stop[:length])), default=0)
+            safe_end -= held_back
+
+            # Half of a character that is split over two tokens
+            while safe_end > self.printed and text[safe_end - 1] == "\ufffd":
+                safe_end -= 1
+        self._emit_to(safe_end)
         return self.stopped
 
-    # Function: flush
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Prints whatever is still held back (when the reply ends without a stop string).
-    # Usage:
-    #     stream.flush()   # after generation
+    # Print what is still held back
     def flush(self) -> None:
         self._emit_to(len(self.text))
 
-    # Function: _emit_to
-    # Params:
-    #     end (int): print the reply text up to this index.
-    # Returns:
-    #     None
-    # Description:
-    #     Prints only the part not printed yet. Trailing whitespace is held back until more
-    #     text follows, so a reply never ends with stray blank lines.
-    # Usage:
-    #     internal
+    # Print up to `end`. Spaces at the end wait for more text, so replies never end with blank lines.
     def _emit_to(self, end: int) -> None:
         end = min(end, len(self.text.rstrip()))
         if end > self.printed:
@@ -618,23 +383,8 @@ class _Stream:
             self.printed = end
 
 
+# A conversation with one loaded Engine
 class ChatSession:
-    """A multi-turn conversation on top of one loaded Engine."""
-
-    # Function: __init__
-    # Params:
-    #     engine (Engine): the loaded model.
-    #     mode (str): "chat" (chat template) or "raw" (User/Assistant transcript).
-    #     max_new_tokens (int): reply length limit.
-    #     temperature (float): 0 = greedy; > 0 samples from softmax(logits / T).
-    #     system (str | None): system prompt (chat mode only).
-    # Returns:
-    #     None
-    # Description:
-    #     Collects every token id that should end a reply: the model's eos ids (config and
-    #     generation_config.json) and common end-of-turn tokens such as <|im_end|>.
-    # Usage:
-    #     session = ChatSession(engine, "raw"); reply = session.send("hi", print_piece)
     def __init__(self, engine, mode: str = "raw", max_new_tokens: int = 512,
                  temperature: float = 0.7, system: str | None = None):
         self.engine = engine
@@ -649,112 +399,71 @@ class ChatSession:
         self.stop_ids = self._stop_ids()
         self.max_context = getattr(engine.config, "max_position_embeddings", None) or 4096
 
-    # Function: _stop_ids
-    # Params:
-    #     none
-    # Returns:
-    #     set[int]: token ids that end a reply.
-    # Description:
-    #     eos ids from config.json, generation_config.json and the tokenizer, plus END_TOKENS
-    #     that exist in this tokenizer's vocabulary.
-    # Usage:
-    #     internal
+    # Every token that ends a reply
     def _stop_ids(self) -> set[int]:
         ids: set[int] = set()
         sources = [getattr(self.engine.config, "eos_token_id", None), self.tokenizer.eos_token_id]
-        gen = _read_json(Path(self.tokenizer.name_or_path) / "generation_config.json")
-        sources.append(gen.get("eos_token_id"))
-        for s in sources:
-            ids.update(s if isinstance(s, list) else [s] if s is not None else [])
+        generation_config = _read_json(Path(self.tokenizer.name_or_path) / "generation_config.json")
+        sources.append(generation_config.get("eos_token_id"))
+        for source in sources:
+            ids.update(source if isinstance(source, list) else [source] if source is not None else [])
         vocab = self.tokenizer.get_vocab()
-        ids.update(vocab[t] for t in END_TOKENS if t in vocab)
+        ids.update(vocab[token] for token in END_TOKENS if token in vocab)
         return ids
 
-    # Function: build_ids
-    # Params:
-    #     none (uses self.history, which already ends with the new user message)
-    # Returns:
-    #     Tensor [1, n]: prompt token ids on the model's device.
-    # Description:
-    #     chat mode: tokenizer.apply_chat_template(history, add_generation_prompt=True)
-    #     raw mode:  RAW_HEADER + "User: ...\nAssistant: ...\n" ... + "Assistant:"
-    #     Drops the oldest turns while  n + max_new_tokens > max_position_embeddings.
-    # Usage:
-    #     ids = session.build_ids()
+    # The conversation as token ids. Forgets the oldest turns when it gets too long.
     def build_ids(self) -> torch.Tensor:
         while True:
             if self.mode == "chat":
-                msgs = ([{"role": "system", "content": self.system}] if self.system else []) + self.history
-                ids = self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True, return_dict=False)
+                messages = ([{"role": "system", "content": self.system}] if self.system else []) + self.history
+                ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_dict=False)
             else:
                 text = RAW_HEADER + "".join(
-                    ("User: " if m["role"] == "user" else "Assistant: ") + m["content"].strip() + "\n"
-                    for m in self.history) + "Assistant:"
+                    ("User: " if message["role"] == "user" else "Assistant: ") + message["content"].strip() + "\n"
+                    for message in self.history) + "Assistant:"
                 ids = self.tokenizer(text).input_ids
             if len(ids) + self.max_new_tokens <= self.max_context or len(self.history) <= 1:
                 return torch.tensor([ids], device=self.engine.device)
-            self.history = self.history[2:]  # forget the oldest user/assistant pair
+            self.history = self.history[2:]  # one question and its answer
 
-    # Function: send
-    # Params:
-    #     text (str): the user's message.
-    #     emit (callable(str)): prints reply text as it arrives.
-    # Returns:
-    #     str: the assistant's full reply (also stored in the history).
-    # Description:
-    #     Builds the prompt from the whole conversation, generates with streaming, and stops at
-    #     an end token, a stop string, max_new_tokens, or Ctrl+C (the partial reply is kept).
-    #     Each turn re-reads the whole conversation (prefill); the KV cache isn't reused
-    #     across turns. Fills self.last_stats with this turn's numbers:
-    #         tok_s = new tokens / decode seconds,  hit_rate = device hits / expert lookups
-    # Usage:
-    #     reply = session.send("What is a mixture of experts?", lambda s: print(s, end=""))
+    # Send a message and stream the reply. Ctrl+C stops it early and keeps what was written.
     def send(self, text: str, emit) -> str:
         self.history.append({"role": "user", "content": text})
         ids = self.build_ids()
         stream = _Stream(self.tokenizer, emit, self.stop_ids, RAW_STOPS if self.mode == "raw" else ())
-        m = self.engine.metrics
-        before = (m.tokens, m.decode_s, m.prefill_s, m.device_hits, m.lookups)
+        metrics = self.engine.metrics
+        before = (metrics.tokens, metrics.decode_s, metrics.prefill_s, metrics.device_hits, metrics.lookups)
         self.interrupted = False
 
-        def on_token(tok):
-            return stream.push(tok) or self.interrupted
+        def on_token(token):
+            return stream.push(token) or self.interrupted
 
         def on_sigint(*_):
             self.interrupted = True
 
         try:
-            old = signal.signal(signal.SIGINT, on_sigint)
+            old_handler = signal.signal(signal.SIGINT, on_sigint)
         except ValueError:  # not in the main thread
-            old = None
+            old_handler = None
         try:
             self.engine.generate_ids(ids, self.max_new_tokens, self.temperature,
                                      stop_at_eos=False, on_token=on_token, user_text=text)
         finally:
-            if old is not None:
-                signal.signal(signal.SIGINT, old)
+            if old_handler is not None:
+                signal.signal(signal.SIGINT, old_handler)
         stream.flush()
         reply = stream.text.strip()
         self.history.append({"role": "assistant", "content": reply})
-        toks, dec, pre, hits, looks = (a - b for a, b in zip(
-            (m.tokens, m.decode_s, m.prefill_s, m.device_hits, m.lookups), before))
-        self.last_stats = {"tokens": toks, "tok_s": toks / dec if dec else 0.0, "prefill_s": pre,
-                           "prompt_tokens": ids.shape[1], "hit_rate": hits / looks if looks else 0.0}
+        tokens, decode_s, prefill_s, hits, lookups = (after - start for after, start in zip(
+            (metrics.tokens, metrics.decode_s, metrics.prefill_s, metrics.device_hits, metrics.lookups), before))
+        self.last_stats = {"tokens": tokens, "tok_s": tokens / decode_s if decode_s else 0.0, "prefill_s": prefill_s,
+                           "prompt_tokens": ids.shape[1], "hit_rate": hits / lookups if lookups else 0.0}
         return reply
 
-    # Function: clear
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Forgets the conversation (the model and its expert cache stay loaded).
-    #     Also starts a new predictor session (Engine.reset_session).
-    # Usage:
-    #     session.clear()
+    # Start a new conversation. The model stays loaded.
     def clear(self) -> None:
         self.history.clear()
-        self.engine.reset_session()  # predictors forget state kept across turns
+        self.engine.reset_session()
 
 
 HELP = """commands:
@@ -769,15 +478,7 @@ HELP = """commands:
 Ctrl+C stops a reply early. End a line with \\ to continue typing on the next line."""
 
 
-# Function: read_message
-# Params:
-#     prompt (str): the input prompt to show.
-# Returns:
-#     str: one message; lines ending in "\" are joined with the next line.
-# Description:
-#     Reads user input. Raises EOFError / KeyboardInterrupt like input().
-# Usage:
-#     text = read_message("you > ")
+# Read a message. A line ending in \ continues on the next one.
 def read_message(prompt: str) -> str:
     lines = []
     line = input(prompt)
@@ -788,19 +489,9 @@ def read_message(prompt: str) -> str:
     return "\n".join(lines)
 
 
-# Function: handle_command
-# Params:
-#     cmd (str): a line starting with "/".
-#     session (ChatSession): the conversation.
-#     C (_Colors): output styling.
-# Returns:
-#     bool: False when the user wants to quit, True otherwise.
-# Description:
-#     Runs one slash command (see HELP).
-# Usage:
-#     if not handle_command(text, session, C): break
-def handle_command(cmd: str, session: ChatSession, C: _Colors) -> bool:
-    name, _, arg = cmd.strip().partition(" ")
+# Run a slash command. Returns False to quit.
+def handle_command(command: str, session: ChatSession, C: _Colors) -> bool:
+    name, _, arg = command.strip().partition(" ")
     name, arg = name.lower(), arg.strip()
     if name in ("/exit", "/quit", "/q"):
         return False
@@ -833,21 +524,11 @@ def handle_command(cmd: str, session: ChatSession, C: _Colors) -> bool:
         session.system = arg or None
         print(C.dim("(system prompt " + ("set" if arg else "cleared") + ")"))
     else:
-        print(f"unknown command {cmd!r}; /help lists commands")
+        print(f"unknown command {command!r}; /help lists commands")
     return True
 
 
-# Function: repl
-# Params:
-#     session (ChatSession): the conversation to drive.
-#     C (_Colors): output styling.
-# Returns:
-#     None
-# Description:
-#     The read-eval-print loop: read a message, stream the reply, print a one-line summary
-#     (tokens, tok/s, expert hit rate), repeat until /exit or end of input.
-# Usage:
-#     repl(ChatSession(engine, mode), C)
+# Read a message, stream the reply, repeat
 def repl(session: ChatSession, C: _Colors) -> None:
     while True:
         try:
@@ -863,41 +544,29 @@ def repl(session: ChatSession, C: _Colors) -> None:
             continue
         print(C.green("moe > "), end="", flush=True)
         session.send(text, lambda piece: print(piece, end="", flush=True))
-        s = session.last_stats
+        stats = session.last_stats
         note = C.yellow("  [interrupted]") if session.interrupted else ""
-        print(note + "\n" + C.dim(f"[{s['tokens']} tok | {s['tok_s']:.1f} tok/s | prompt {s['prompt_tokens']} tok "
-                                  f"in {s['prefill_s']:.1f}s | expert hit rate {s['hit_rate']:.0%}]"))
+        print(note + "\n" + C.dim(
+            f"[{stats['tokens']} tok | {stats['tok_s']:.1f} tok/s | prompt {stats['prompt_tokens']} tok "
+            f"in {stats['prefill_s']:.1f}s | expert hit rate {stats['hit_rate']:.0%}]"))
 
 
-# Function: select_model
-# Params:
-#     args (argparse.Namespace): needs store, root, depth, list, yes.
-#     C (_Colors): output styling.
-# Returns:
-#     (Found, Path) | None: the chosen model and its ready store directory, or None when the
-#     user quits, nothing usable was found, or --list only listed the models.
-# Description:
-#     --store: uses that folder (and looks up which checkpoint it came from, for the
-#     chat/raw guess). Otherwise searches the drives (or --root folders), shows the list and
-#     asks. A checkpoint is converted once (ensure_store). Exits with an error for a folder
-#     that isn't a supported MoE model.
-# Usage:
-#     picked = select_model(args, C)   # shared by chat.py and abtest.py
+# Find the model to use and its store, or None if there is nothing to do
 def select_model(args, C: _Colors) -> tuple[Found, Path] | None:
     if args.store:
         path = Path(args.store)
-        found = classify(path, {e.name for e in os.scandir(path)}) if path.is_dir() else None
+        found = classify(path, {entry.name for entry in os.scandir(path)}) if path.is_dir() else None
         if found is None or found.kind == "unsupported":
             sys.exit(f"{path} is not a supported MoE store or checkpoint")
-        if found.kind == "store" and not found.source:  # learn the original name (chat vs raw)
-            match = [f for f in find_models(default_roots()) if _key(f.path) == _key(path)]
+        if found.kind == "store" and not found.source:  # its original name helps to guess the mode
+            match = [model for model in find_models(default_roots()) if _key(model.path) == _key(path)]
             found.source = match[0].source if match else None
     else:
-        roots = [(Path(r), args.depth) for r in args.root] if args.root else default_roots()
-        print(C.dim("searching " + ", ".join(str(r) for r, _ in roots if r.exists()) + " ..."))
-        t0 = time.perf_counter()
+        roots = [(Path(root), args.depth) for root in args.root] if args.root else default_roots()
+        print(C.dim("searching " + ", ".join(str(root) for root, _ in roots if root.exists()) + " ..."))
+        start_time = time.perf_counter()
         models = find_models(roots)
-        print(C.dim(f"(searched in {time.perf_counter() - t0:.1f}s)"))
+        print(C.dim(f"(searched in {time.perf_counter() - start_time:.1f}s)"))
         if args.list:
             print_models(models, C) if models else print("no MoE models found")
             return None
@@ -908,40 +577,31 @@ def select_model(args, C: _Colors) -> tuple[Found, Path] | None:
     return (found, store) if store is not None else None
 
 
-# Function: main
-# Params:
-#     argv (list[str] | None): command-line arguments (None = sys.argv[1:]).
-# Returns:
-#     None
-# Description:
-#     Finds MoE models (or uses --store), converts a checkpoint if needed, loads the model
-#     once with RAM/VRAM budgets sized to this machine, then runs the chat loop.
-# Usage:
-#     python chat.py
-#     python chat.py --store D:/store/qwen15moe --predictor combined --temperature 0.5
-#     python main.py chat --list
+# Pick a model, load it, chat
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(prog="chat", description="Chat with an offloaded MoE model in the terminal.")
-    p.add_argument("--store", help="store or checkpoint directory (skips the drive search)")
-    p.add_argument("--root", action="append", help="search only here (repeatable); default: all drives")
-    p.add_argument("--depth", type=int, default=3, help="folder levels to search below each --root")
-    p.add_argument("--list", action="store_true", help="list MoE models found and exit")
-    p.add_argument("--predictor", default=DEFAULT_PREDICTOR)
-    p.add_argument("--gpu-gb", type=float, help="VRAM for experts (default: from free VRAM)")
-    p.add_argument("--host-gb", type=float, help="RAM for experts (default: from free RAM)")
-    p.add_argument("--kv-gpu-gb", type=float,
-                   help="VRAM for the KV cache; layers beyond it are streamed from RAM (default: no limit)")
-    p.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT,
-                   help="non-expert weights: attention / shared experts int8 (default, no measurable quality loss) or nf4 (3x the KL), lm_head int8, embedding in RAM; none = bf16")
-    p.add_argument("--device", default="auto")
-    p.add_argument("--mode", choices=["auto", "chat", "raw"], default="auto")
-    p.add_argument("--max-new-tokens", type=int, default=512)
-    p.add_argument("--temperature", type=float, default=0.7)
-    p.add_argument("--system", help="system prompt (chat mode)")
-    p.add_argument("-y", "--yes", action="store_true", help="convert without asking")
-    args = p.parse_args(argv)
+    parser = argparse.ArgumentParser(prog="chat", description="Chat with an offloaded MoE model in the terminal.")
+    parser.add_argument("--store", help="store or checkpoint directory (skips the drive search)")
+    parser.add_argument("--root", action="append", help="search only here (repeatable); default: all drives")
+    parser.add_argument("--depth", type=int, default=3, help="folder levels to search below each --root")
+    parser.add_argument("--list", action="store_true", help="list MoE models found and exit")
+    parser.add_argument("--predictor", default=DEFAULT_PREDICTOR)
+    parser.add_argument("--gpu-gb", type=float, help="VRAM for experts (default: from free VRAM)")
+    parser.add_argument("--host-gb", type=float, help="RAM for experts (default: from free RAM)")
+    parser.add_argument("--kv-gpu-gb", type=float,
+                        help="VRAM for the KV cache; layers beyond it are streamed from RAM (default: no limit)")
+    parser.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT,
+                        help="non-expert weights: attention / shared experts int8 (default, no measurable "
+                             "quality loss) or nf4 (3x the KL), lm_head int8, embedding in RAM; none = bf16")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--mode", choices=["auto", "chat", "raw"], default="auto")
+    parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--system", help="system prompt (chat mode)")
+    parser.add_argument("-y", "--yes", action="store_true", help="convert without asking")
+    args = parser.parse_args(argv)
     C = _Colors(sys.stdout.isatty())
 
+    # Find the model
     picked = select_model(args, C)
     if picked is None:
         return
@@ -950,20 +610,24 @@ def main(argv=None) -> None:
     from .device import describe
     from .generate import Engine
 
+    # Load it
     host_gb = args.host_gb if args.host_gb is not None else auto_host_gb(store)
     print(C.dim(f"loading {store} ..."))
-    t0 = time.perf_counter()
+    start_time = time.perf_counter()
     engine = Engine(store, device=args.device, predictor=args.predictor,
                     gpu_expert_gb=args.gpu_gb, host_expert_gb=host_gb, kv_gpu_gb=args.kv_gpu_gb,
                     resident_quant=resident_quant(args.resident_quant))
+
     cache = engine.cache
     names = [store.name, found.source or "", str(found.path)]
     mode = guess_mode(names, engine.tokenizer) if args.mode == "auto" else args.mode
-    gb = cache.layout.payload_bytes / 2**30
-    print(f"{C.bold(store.name)} on {describe(engine.device)} - loaded in {time.perf_counter() - t0:.0f}s\n"
-          + C.dim(f"experts: {cache.device_slots * gb:.1f} GB in VRAM, {cache.host_slots * gb:.1f} GB in RAM, "
+    expert_gb = cache.layout.payload_bytes / 2**30
+    print(f"{C.bold(store.name)} on {describe(engine.device)} - loaded in {time.perf_counter() - start_time:.0f}s\n"
+          + C.dim(f"experts: {cache.device_slots * expert_gb:.1f} GB in VRAM, "
+                  f"{cache.host_slots * expert_gb:.1f} GB in RAM, "
                   f"rest streamed from disk | predictor {args.predictor} | mode {mode}"
                   + (" (base model: plain transcript; /mode chat to switch)" if mode == "raw" else "")))
+
     print(C.dim("type /help for commands, /exit to quit"))
     session = ChatSession(engine, mode, args.max_new_tokens, args.temperature, args.system)
     try:

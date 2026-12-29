@@ -41,44 +41,13 @@ from .store import ExpertStore, aligned_empty, split_record
 Key = tuple[int, int]  # (layer, expert)
 
 
-# Function: slots_for_budget
-# Params:
-#     gb (float): memory budget in GiB.
-#     store (ExpertStore): the store (gives the size of one expert).
-# Returns:
-#     int: how many experts fit = floor(gb * 2^30 / payload_bytes).
-# Description:
-#     Converts a memory budget into a number of cache slots.
-# Usage:
-#     device_slots = slots_for_budget(3.0, store)
+# How many experts fit in a memory budget
 def slots_for_budget(gb: float, store: ExpertStore) -> int:
-    return int(gb * 2**30 // store.layout.payload_bytes)  # floor(gb * 2^30 / payload_bytes)
+    return int(gb * 2**30 // store.layout.payload_bytes)  # GB to bytes
 
 
+# Experts in fixed VRAM slots and fixed RAM slots, on top of the store on disk
 class ExpertCache:
-    """Device tier (fixed slots in VRAM) + host tier (fixed slots in RAM) over the disk store."""
-
-    # Function: __init__
-    # Params:
-    #     store (ExpertStore): where experts are read from.
-    #     device (torch.device): compute device; the device tier lives here.
-    #     device_slots (int): experts kept on the device (at least 2).
-    #     host_slots (int): experts kept in host RAM. Always raised to at least
-    #         max_inflight + workers, because the host tier is also the disk-read staging area.
-    #     workers (int): disk reader threads.
-    #     max_inflight (int | None): cap on speculative reads in flight (default 4 * workers).
-    #     metrics (Metrics | None): counters to update (a new one if None).
-    # Returns:
-    #     None
-    # Description:
-    #     Allocates both tiers up front:
-    #         device: [device_slots, 3*I*H] in the model dtype
-    #                 (NF4 stores: [device_slots, payload_bytes] uint8, still packed)
-    #         host:   [host_slots, record_bytes] uint8, 4 KiB-aligned rows, pinned on CUDA
-    #     and starts the reader thread pool. NF4 stores also get one [3*I*H] scratch buffer
-    #     in the model dtype that get() dequantizes into.
-    # Usage:
-    #     cache = ExpertCache(store, torch.device("cuda"), device_slots=200, host_slots=400)
     def __init__(
         self,
         store: ExpertStore,
@@ -99,91 +68,71 @@ class ExpertCache:
         self.metrics = metrics or Metrics()
         self.max_inflight = max_inflight or workers * 4
 
-        # Host tier doubles as the staging area for disk reads, so it always
-        # has room for the reads that can be in flight at once.
+        # Tier sizes. The RAM tier is also where disk reads land, so keep room for all reads in flight
         host_slots = max(host_slots, self.max_inflight + workers)
+
+        # Buffers
         self.dev_buf = torch.empty((device_slots, layout.slot_numel), dtype=layout.slot_dtype, device=device)
-        # Quantized stores: experts stay packed on the device and are expanded into one
-        # scratch buffer right before compute (see get()).
+        # Quantized experts stay packed in VRAM and are unpacked into one scratch buffer by get()
         self.dequant = Dequantizer(layout.numel, layout.group_size, device) if layout.quant else None
         self.scratch = (torch.empty(layout.numel, dtype=layout.torch_dtype, device=device)
                         if layout.quant else None)
-        # Record-sized, aligned rows: lets unbuffered reads land directly in the slot.
+        # Aligned rows, so unbuffered reads can go straight into a slot
         self.host_buf = aligned_empty(host_slots, layout.record_bytes, pin=self.streams.pin())
         self.device_slots, self.host_slots = device_slots, host_slots
 
+        # VRAM slots
         self.dev_lru: OrderedDict[Key, int] = OrderedDict()
         self.dev_free = list(range(device_slots))
         self.dev_ready = [None] * device_slots  # copy-finished events
         self.dev_used = [None] * device_slots  # compute-finished events
+
+        # RAM slots
         self.host_lru: OrderedDict[Key, int] = OrderedDict()
         self.host_free = list(range(host_slots))
-        self.host_copied = [None] * host_slots  # last copy-out events
+        self.host_copied = [None] * host_slots  # events of the last copy to VRAM
 
-        self.inflight: dict[Key, tuple[int, object]] = {}
-        self.want_device: set[Key] = set()
+        # Reads and prefetches
+        self.inflight: dict[Key, tuple[int, object]] = {}  # reads running: RAM slot and future
+        self.want_device: set[Key] = set()  # reads that go on to VRAM once they land
         self.pinned: set[Key] = set()  # in use by compute right now
         self.protected: set[Key] = set()  # needed by the current layer; prefetches won't evict
-        self.prefetched: set[Key] = set()  # prefetched and not yet used
-        self.host_prefetched: set[Key] = set()  # read into RAM only (host_only), not yet promoted
+        self.prefetched: set[Key] = set()  # prefetched and not used yet
+        self.host_prefetched: set[Key] = set()  # guesses read into RAM only, not in VRAM yet
         self.urgent: set[Key] = set()  # reads in flight for the current layer
-        # installed for the current layer before get(): key -> "host_hits" | "misses" (what get() counts)
+        # Installed for the current layer before get(): what get() counts ("host_hits" or "misses")
         self.urgent_installed: dict[Key, str] = {}
-        self.visits: dict[int, int] = {l: 0 for l in layout.moe_layers}  # times each layer has run
+
+        # Eviction: which experts are stale
+        self.visits: dict[int, int] = {layer: 0 for layer in layout.moe_layers}  # times each layer has run
         self.wanted: dict[Key, int] = {}  # layer visit each resident expert is next expected at
-        # Stale-expert index (replaces scanning dev_lru for a victim):
-        self._tick = 0  # last-use clock; stamps increase in dev_lru order
-        self._stamp: dict[Key, int] = {}  # resident key -> stamp of its last insert/move_to_end
+        self._tick = 0  # last-use clock, rises in dev_lru order
+        self._stamp: dict[Key, int] = {}  # clock value of each expert's last use
         self._stale_heap: list[tuple[int, Key]] = []  # (stamp, key) of stale experts, oldest first
         self._waiting: dict[tuple[int, int], set[Key]] = {}  # (layer, visit) -> keys wanted then
-        # Sync-free decode (enable_table): byte address of each expert's record on the GPU,
-        # VRAM slot if resident, else its pinned RAM row. None = not maintained.
+
+        # Sync-free decode (enable_table): GPU address of each expert's record, its VRAM slot or
+        # else its pinned RAM row. None = off.
         self.table: torch.Tensor | None = None
-        self.host_table: torch.Tensor | None = None  # same shape: always the pinned RAM row
-        # use_async: copy an expert the GPU just read from RAM into VRAM (if a stale slot is
-        # free), betting it's reused soon. Each such miss then crosses PCIe twice.
+        self.host_table: torch.Tensor | None = None  # same, but always the RAM row
+        # Copy an expert the GPU read from RAM into VRAM, hoping it's reused (costs a second copy)
         self.promote_on_use = False
+
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="expert-io")
 
     # ---- public API -------------------------------------------------------
 
-    # Function: on_device
-    # Params:
-    #     key ((layer, expert)): the expert.
-    # Returns:
-    #     bool: True if the expert is in a device slot (its copy may still be in flight).
-    # Description:
-    #     Cheap membership check, no side effects.
-    # Usage:
-    #     sorted(keys, key=lambda k: not cache.on_device(k))   # resident experts first
+    # Is the expert in VRAM? Changes nothing.
     def on_device(self, key: Key) -> bool:
         return key in self.dev_lru
 
-    # Function: prefetch
-    # Params:
-    #     keys (iterable[(layer, expert)]): experts to bring onto the device, highest priority first.
-    #     urgent (bool): True for the experts the current layer needs right now.
-    #     host_only (bool): bring them into host RAM only (disk -> RAM, no device slot, no
-    #         eviction): for guesses >= 2 layers ahead (#7). A later prefetch or get() of the
-    #         key promotes it from RAM. Keys already on the device, in RAM or in flight are left
-    #         as they are (a RAM hit is refreshed in the host LRU).
-    # Returns:
-    #     None
-    # Description:
-    #     Start bringing keys onto the device, in priority order. Never blocks.
-    #     For each key: already on device -> mark recently used; read in flight -> copy it to
-    #     the device when it lands; in host RAM -> copy now; otherwise start a disk read.
-    #     Speculative (urgent=False) keys:
-    #       * set wanted[key] = max(wanted[key], visits[layer] + 1), i.e. expected at the
-    #         layer's next visit, which protects it from eviction until then;
-    #       * only take free or stale device slots, and at most max_inflight reads;
-    #       * are counted as prefetches.
-    #     urgent keys may evict any unprotected expert and aren't counted as prefetches.
-    # Usage:
-    #     cache.prefetch(predicted)                # speculative
-    #     cache.prefetch(keys, urgent=True)        # this layer's experts
+    # Start bringing experts into VRAM, most important first. Never blocks.
+    # Guesses only take free or stale slots and a limited number of reads. Urgent keys (the current
+    # layer's own) may evict anything unprotected and don't count as prefetches.
     def prefetch(self, keys, urgent: bool = False, host_only: bool = False) -> None:
         self._poll()
+
+        # Only from disk to RAM
         if host_only:
             for key in keys:
                 if key in self.host_lru:
@@ -194,8 +143,8 @@ class ExpertCache:
                     self.metrics.host_prefetch += 1
             return
         for key in keys:
+            # Expected at the layer's next visit, so keep it until then
             if not urgent:
-                # wanted = max(wanted, visits[layer] + 1): expected at this layer's next visit
                 self._want(key, max(self.wanted.get(key, 0), self.visits[key[0]] + 1))
             if key in self.dev_lru:
                 self.dev_lru.move_to_end(key)
@@ -215,168 +164,104 @@ class ExpertCache:
                 else:
                     self._note_prefetch(key)
 
-    # Function: begin_layer
-    # Params:
-    #     layer (int): the MoE layer about to run.
-    #     keys (iterable[(layer, expert)]): the experts its router picked.
-    # Returns:
-    #     None
-    # Description:
-    #     The router has picked `keys` for this visit of `layer`: protect them from eviction.
-    #     Also advances visits[layer] += 1, which turns experts predicted for this visit but
-    #     not picked into stale ones (wanted <= visits).
-    # Usage:
-    #     cache.begin_layer(layer, keys)   # once per layer, before prefetch/get
+    # The router picked `keys` for this layer: protect them, and move the layer's visit counter on
     def begin_layer(self, layer: int, keys) -> None:
-        v = self.visits[layer] = self.visits[layer] + 1
-        # experts kept for exactly this visit turn stale now (wanted = v <= visits); the router's
-        # picks among them are protected below and get fresh again in get()
-        for key in self._waiting.pop((layer, v), ()):
-            if key in self.dev_lru and self.wanted.get(key) == v:
+        visit = self.visits[layer] = self.visits[layer] + 1
+        # Experts kept for this visit turn stale. The router's picks among them are protected below
+        # and get fresh again in get().
+        for key in self._waiting.pop((layer, visit), ()):
+            if key in self.dev_lru and self.wanted.get(key) == visit:
                 self._push_stale(key)
         self.protected = set(keys)
 
-    # Function: get
-    # Params:
-    #     key ((layer, expert)): the expert compute needs now.
-    # Returns:
-    #     (gate_up [2I, H], down [H, I]): views into the device slot (NF4 stores: into the
-    #         scratch buffer, valid until the next get()).
-    # Description:
-    #     Return device views for key, loading it if needed (blocking).
-    #     Counts the lookup as exactly one of device_hits / late_prefetch / host_hits / misses,
-    #     adds any waiting time to stall_s, and sets wanted = visits[layer] + 1 (likely reused
-    #     at the layer's next visit). The expert stays pinned until release(key).
-    #     On CUDA, compute is made to wait for the slot's copy to finish.
-    #     NF4 stores: the record is then dequantized, w' = a_g * NF4[code], into the scratch
-    #     buffer on the compute stream, so the next get() can't overwrite it before the
-    #     previous expert's matmuls have read it (same stream = in order).
-    # Usage:
-    #     gate_up, down = cache.get(key); ...compute...; cache.release(key)
+    # An expert's weights in VRAM, loaded first if needed (blocking). Stays pinned until release().
+    # Quantized experts are unpacked into the one scratch buffer on the compute stream, so the next
+    # get() can't overwrite it before the previous expert's math has read it.
     def get(self, key: Key) -> tuple[torch.Tensor, torch.Tensor]:
         slot = self._acquire(key)
         if self.dequant is not None:
             return split_record(self.dequant.dequantize_into(self.dev_buf[slot], self.scratch), self.layout)
         return split_record(self.dev_buf[slot], self.layout)
 
-    # Function: get_slot
-    # Params:
-    #     key ((layer, expert)): the expert compute needs now.
-    # Returns:
-    #     int: its row in dev_buf, holding the packed record (NF4: codes | absmax).
-    # Description:
-    #     Like get() (same loading, metrics and pinning; release(key) once the kernels that
-    #     read it are launched), but without unpacking: for nf4_kernel.LayerDecoder, which
-    #     unpacks in registers.
-    # Usage:
-    #     slot = cache.get_slot(key); ...launch...; cache.release(key)
+    # Like get(), but returns the slot and leaves the expert packed (LayerDecoder unpacks it itself)
     def get_slot(self, key: Key) -> int:
         return self._acquire(key)
 
-    # Function: _acquire
-    # Params:
-    #     key ((layer, expert)): the expert compute needs now.
-    # Returns:
-    #     int: its device slot, loaded, pinned and ready for the compute stream.
-    # Description:
-    #     The shared part of get() / get_packed() (see get()).
-    # Usage:
-    #     slot = self._acquire(key)
+    # Make sure an expert is in VRAM, count the lookup, pin it and return its slot
     def _acquire(self, key: Key) -> int:
         self._poll()
-        m = self.metrics
-        t0 = time.perf_counter()
+        metrics = self.metrics
+        start_time = time.perf_counter()
+
+        # Installed by this layer's urgent prefetch: count what it was before that
         if key in self.urgent_installed and key in self.dev_lru:
             kind = self.urgent_installed.pop(key)
-            setattr(m, kind, getattr(m, kind) + 1)
+            setattr(metrics, kind, getattr(metrics, kind) + 1)
+        # Already in VRAM
         elif key in self.dev_lru:
-            m.device_hits += 1
+            metrics.device_hits += 1
         else:
+            # Being read from disk
             if key in self.inflight:
                 if key in self.prefetched:
-                    m.late_prefetch += 1
+                    metrics.late_prefetch += 1
                 else:
-                    m.misses += 1  # read started by this layer's urgent prefetch
+                    metrics.misses += 1  # read started by this layer's urgent prefetch
                 self.inflight[key][1].result()
                 self._finish_read(key, demand=True)
+            # In RAM
             elif key in self.host_lru:
-                m.host_hits += 1
+                metrics.host_hits += 1
                 self._install(key, demand=True)
+            # Only on disk
             else:
-                m.misses += 1
+                metrics.misses += 1
                 while not self._start_read(key):
-                    wait([f for _, f in self.inflight.values()], return_when=FIRST_COMPLETED)
+                    wait([future for _, future in self.inflight.values()], return_when=FIRST_COMPLETED)
                     self._poll()
                 self.inflight[key][1].result()
                 self._finish_read(key, demand=True)
-            m.stall_s += time.perf_counter() - t0
+            metrics.stall_s += time.perf_counter() - start_time
+
         if key in self.prefetched:
             self.prefetched.discard(key)
-            m.prefetch_used += 1
+            metrics.prefetch_used += 1
+
+        # Likely reused at this layer's next visit
         slot = self.dev_lru[key]
         self.dev_lru.move_to_end(key)
-        self._want(key, self.visits[key[0]] + 1)  # likely reused at this layer's next visit
+        self._want(key, self.visits[key[0]] + 1)
         self._touch(key)
         self.pinned.add(key)
+
+        # The slot's copy must finish before compute reads it
         self.streams.compute_waits_for(self.dev_ready[slot])
         return slot
 
-    # Function: release
-    # Params:
-    #     key ((layer, expert)): an expert returned by get().
-    # Returns:
-    #     None
-    # Description:
-    #     Unpins the expert and records a compute event, so its slot isn't overwritten until
-    #     the queued compute that reads it has finished.
-    # Usage:
-    #     cache.release(key)   # right after queuing the expert's matmuls
+    # Unpin an expert. Its slot isn't overwritten until the compute queued so far has read it.
     def release(self, key: Key) -> None:
         slot = self.dev_lru.get(key)
         if slot is not None:
             self.dev_used[slot] = self.streams.record_on_compute()
         self.pinned.discard(key)
 
-    # Function: unprotect
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Ends the current layer's protection (set by begin_layer).
-    # Usage:
-    #     cache.unprotect()   # after the layer's experts are computed
+    # The current layer is done with its experts
     def unprotect(self) -> None:
         self.protected = set()
 
-    # Function: drain
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Wait for every in-flight read (used between benchmark runs).
-    # Usage:
-    #     cache.drain()
+    # Wait for all disk reads in flight
     def drain(self) -> None:
         for key in list(self.inflight):
             self.inflight[key][1].result()
         self._poll()
 
-    # Function: clear
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Forget all cached experts and reset all bookkeeping (keeps buffers allocated),
-    #     so the next run starts cold.
-    # Usage:
-    #     cache.clear()
+    # Forget all experts so the next run starts cold. The buffers stay allocated.
     def clear(self) -> None:
-        self.table = self.host_table = None  # the RAM tier is emptied below: enable_table() rebuilds
+        self.table = self.host_table = None  # the RAM tier gets emptied: enable_table() rebuilds them
         self.drain()
         self.streams.synchronize()
+
+        # VRAM and RAM slots
         self.dev_lru.clear()
         self.dev_free = list(range(self.device_slots))
         self.dev_ready = [None] * self.device_slots
@@ -384,6 +269,8 @@ class ExpertCache:
         self.host_lru.clear()
         self.host_free = list(range(self.host_slots))
         self.host_copied = [None] * self.host_slots
+
+        # Reads and prefetches
         self.want_device.clear()
         self.pinned.clear()
         self.protected.clear()
@@ -391,318 +278,200 @@ class ExpertCache:
         self.host_prefetched.clear()
         self.urgent.clear()
         self.urgent_installed.clear()
+
+        # Eviction
         self.visits = dict.fromkeys(self.visits, 0)
         self.wanted.clear()
         self._stamp.clear()
         self._stale_heap.clear()
         self._waiting.clear()
 
-    # Function: close
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Stops the reader threads (after their current reads), closes the store's files and
-    #     drops both buffers so their memory (including pinned host RAM) can be freed.
-    #     The cache can't be used afterwards.
-    # Usage:
-    #     cache.close()   # or engine.close()
+    # Stop the reader threads and free both buffers. The cache can't be used afterwards.
     def close(self) -> None:
         self.pool.shutdown(wait=True)
         self.store.close()
-        # Drop the big buffers now instead of waiting for the GC to break reference cycles
-        # (model <-> runtime <-> cache); pinned host memory is scarce.
+        # Drop the big buffers now: the model, runtime and cache point at each other, so waiting for
+        # the garbage collector would keep the pinned RAM
         self.dev_buf = self.host_buf = self.scratch = None
 
     # ---- internals ----------------------------------------------------------
 
-    # Function: _note_prefetch
-    # Params:
-    #     key ((layer, expert)): an expert a speculative prefetch just started loading.
-    # Returns:
-    #     None
-    # Description:
-    #     Marks it as prefetched-but-unused and counts prefetch_issued.
-    # Usage:
-    #     internal
-    # Function: use_async
-    # Params:
-    #     keys (list[(layer, expert)]): experts the GPU already ran for one token (sync-free
-    #         decode reads them through the table, from VRAM or straight from pinned RAM).
-    #     staged (set[(layer, expert)]): experts it read from GPU staging slots instead.
-    # Returns:
-    #     None
-    # Description:
-    #     The bookkeeping _acquire does in the synchronous path, done after the fact: count a
-    #     device hit or a host hit (the expert was read from RAM over PCIe), keep LRU order,
-    #     mark it wanted at the layer's next visit, and promote experts read from RAM into VRAM
-    #     for next time (a demand install, as a miss would be in the synchronous path).
-    # Usage:
-    #     cache.begin_layer(layer, keys); cache.use_async(keys)
+    # Count and update what _acquire would have, for experts the GPU has already used (sync-free)
     def use_async(self, keys, staged=()) -> None:
         self._poll()
-        m = self.metrics
+        metrics = self.metrics
         for key in keys:
             if key in staged and key not in self.dev_lru:
-                m.device_hits += 1  # read from a GPU staging slot (Stager), not over PCIe
+                metrics.device_hits += 1  # read from a staging slot (Stager), not from RAM
                 continue
             if key in self.dev_lru:
-                m.device_hits += 1
+                metrics.device_hits += 1
                 if key in self.prefetched:
                     self.prefetched.discard(key)
-                    m.prefetch_used += 1
+                    metrics.prefetch_used += 1
                 self.dev_lru.move_to_end(key)
             else:
-                m.host_hits += 1
+                metrics.host_hits += 1
                 if not self.promote_on_use or not self._install(key, demand=False):
                     continue  # stays in RAM; the predictor's prefetches decide what moves
             self._want(key, self.visits[key[0]] + 1)  # likely reused at this layer's next visit
             self._touch(key)
 
-    # Function: all_on_device
-    # Params:
-    #     none
-    # Returns:
-    #     bool: True if every expert is in a device slot (then nothing ever needs prefetching).
+    # Is every expert in VRAM?
     def all_on_device(self) -> bool:
         return len(self.dev_lru) == len(self.layout.moe_layers) * self.layout.num_experts
 
-    # Function: rebalance
-    # Params:
-    #     counts (Tensor float32 [rows, E], CPU): recent use counts per expert (Runtime keeps
-    #         them on the GPU with decay and copies a snapshot here every few tokens).
-    #     max_swaps (int): most experts moved into VRAM per call.
-    #     hyst (float), margin (float): swap only if count_in > hyst · count_out + margin.
-    # Returns:
-    #     int: swaps started.
-    # Description:
-    #     Sync-free mode never promotes on use, so without this the VRAM set is whatever was
-    #     loaded first. Here the most used experts in RAM replace the least used ones in VRAM:
-    #     each swap evicts one (table back to its RAM row, slot guarded by dev_used) and copies
-    #     the other in on the copy stream (table switched to VRAM after the copy). Kernels keep
-    #     reading valid bytes throughout, so outputs don't change. On Qwen with 20% of experts
-    #     in RAM a recorded trace went from hit rate 0.805 to 0.900 (91 -> 56 MB of PCIe per token).
-    def rebalance(self, counts: torch.Tensor, max_swaps: int, hyst: float, margin: float) -> int:
+    # Swap the most used experts in RAM for the least used ones in VRAM, and return how many.
+    # The GPU always finds valid bytes for both during the swap, so outputs don't change.
+    def rebalance(self, counts: torch.Tensor, max_swaps: int, hysteresis: float, margin: float) -> int:
         if self.table is None or self.all_on_device() or max_swaps <= 0:
             return 0
         E = self.layout.num_experts
+
+        # Which experts are in VRAM, and which rows are MoE layers
         resident = torch.zeros(counts.shape, dtype=torch.bool)
-        for (l, e) in self.dev_lru:
-            resident[l, e] = True
-        moe = torch.zeros(counts.shape[0], dtype=torch.bool)
-        moe[list(self.layout.moe_layers)] = True
-        valid = moe[:, None].expand_as(counts)
-        cin = counts.masked_fill(resident | ~valid, -1.0).view(-1)
-        cout = counts.masked_fill(~resident, float("inf")).view(-1)
-        n = min(max_swaps, int((cin > 0).sum()), len(self.dev_lru))
-        if n == 0:
+        for (layer, expert) in self.dev_lru:
+            resident[layer, expert] = True
+        is_moe_layer = torch.zeros(counts.shape[0], dtype=torch.bool)
+        is_moe_layer[list(self.layout.moe_layers)] = True
+        valid = is_moe_layer[:, None].expand_as(counts)
+
+        # Candidates: the most used in RAM and the least used in VRAM
+        ram_counts = counts.masked_fill(resident | ~valid, -1.0).view(-1)
+        vram_counts = counts.masked_fill(~resident, float("inf")).view(-1)
+        num_candidates = min(max_swaps, int((ram_counts > 0).sum()), len(self.dev_lru))
+        if num_candidates == 0:
             return 0
-        vin, iin = cin.topk(n)
-        vout, iout = cout.topk(n, largest=False)
-        done, j = 0, 0
-        for a in range(n):
-            if vin[a] <= 0:
+        hot_counts, hot_ids = ram_counts.topk(num_candidates)
+        cold_counts, cold_ids = vram_counts.topk(num_candidates, largest=False)
+        swaps, cold = 0, 0
+
+        for hot in range(num_candidates):
+            if hot_counts[hot] <= 0:
                 break
-            while j < n and divmod(int(iout[j]), E) in self.pinned:
-                j += 1
-            if j >= n or vin[a] <= hyst * vout[j] + margin:
+            # Skip experts in use
+            while cold < num_candidates and divmod(int(cold_ids[cold]), E) in self.pinned:
+                cold += 1
+            # Only swap when the RAM expert is clearly used more
+            if cold >= num_candidates or hot_counts[hot] <= hysteresis * cold_counts[cold] + margin:
                 break
-            key_in, key_out = divmod(int(iin[a]), E), divmod(int(iout[j]), E)
-            j += 1
+            key_in, key_out = divmod(int(hot_ids[hot]), E), divmod(int(cold_ids[cold]), E)
+            cold += 1
+            # Not in RAM yet
             if key_in not in self.host_lru:
                 continue
             self.dev_free.append(self._evict(key_out))
             self._install(key_in, demand=False)
-            done += 1
-        self.metrics.swaps += done
-        return done
+            swaps += 1
+        self.metrics.swaps += swaps
+        return swaps
 
-    # Function: enable_table
-    # Params:
-    #     none
-    # Returns:
-    #     bool: True if the table is now maintained (CUDA, and the RAM tier holds every expert).
-    # Description:
-    #     For sync-free decode (TableDecoder). Reads every expert not yet in RAM into the host
-    #     tier (once), copies experts into any free device slots, then builds table[layer, expert] = byte address of
-    #     its record: the VRAM slot if resident, else its pinned RAM row. From then on every
-    #     install / eviction updates it (stream-ordered, see _install and _dev_alloc), so any
-    #     expert is always readable from the GPU. Needs host_slots >= all experts (host rows are
-    #     then never reused). clear() turns it off.
-    # Usage:
-    #     if cache.enable_table(): dec = TableDecoder(cache.layout, cache.table, levels)
+    # Build the address table for sync-free decode. Returns False if RAM can't hold every expert.
+    # From then on each install and eviction updates it, so the GPU can always read any expert.
     def enable_table(self) -> bool:
         if self.table is not None:
             return True
-        L = self.layout
-        keys = [(l, e) for l in L.moe_layers for e in range(L.num_experts)]
+        layout = self.layout
+        keys = [(layer, expert) for layer in layout.moe_layers for expert in range(layout.num_experts)]
         if not self.streams.cuda or self.host_slots < len(keys):
             return False
         self._poll()
+
+        # Read every expert that isn't in RAM yet
         for key in keys:
             if key in self.host_lru or key in self.inflight:
                 continue
-            while not self._start_read(key):  # pool full: finish one and retry
-                wait([f for _, f in self.inflight.values()], return_when=FIRST_COMPLETED)
+            while not self._start_read(key):  # no free slot: finish a read and try again
+                wait([future for _, future in self.inflight.values()], return_when=FIRST_COMPLETED)
                 self._poll()
         self.drain()
-        for key in keys:  # free VRAM slots cost nothing: fill them (all experts, if they fit)
+
+        # Fill the free VRAM slots, they cost nothing
+        for key in keys:
             if not self.dev_free:
                 break
             if key not in self.dev_lru:
                 self._install(key, demand=False)
-        rows = max(L.moe_layers) + 1
-        host = torch.zeros((rows, L.num_experts), dtype=torch.int64)
-        for (l, e) in keys:
-            host[l, e] = self._host_addr((l, e))
-        self.host_table = host.to(self.device)  # RAM rows never move while the tier holds everything
+
+        # Addresses in RAM. The rows never move while the RAM tier holds everything.
+        rows = max(layout.moe_layers) + 1
+        addresses = torch.zeros((rows, layout.num_experts), dtype=torch.int64)
+        for (layer, expert) in keys:
+            addresses[layer, expert] = self._host_addr((layer, expert))
+        self.host_table = addresses.to(self.device)
+
+        # Address in VRAM for those that are there
         for key, slot in self.dev_lru.items():
-            host[key] = self.dev_buf[slot].data_ptr()
+            addresses[key] = self.dev_buf[slot].data_ptr()
         self.streams.synchronize()
-        self.table = host.to(self.device)
+        self.table = addresses.to(self.device)
         return True
 
-    # Function: _host_addr
-    # Params:
-    #     key ((layer, expert)): an expert in the RAM tier.
-    # Returns:
-    #     int: the byte address of its record in pinned RAM (readable from the GPU via UVA).
+    # Address of an expert's pinned RAM row
     def _host_addr(self, key: Key) -> int:
         return self.host_buf[self.host_lru[key]].data_ptr()
 
-    # Function: _table_set
-    # Params:
-    #     key ((layer, expert)), addr (int): new table entry.
-    # Returns:
-    #     None
-    # Description:
-    #     Writes table[key] on the compute stream, after all work queued so far.
-    def _table_set(self, key: Key, addr: int) -> None:
-        self.table[key].fill_(addr)
+    # Change a table entry on the compute stream, after all work queued so far
+    def _table_set(self, key: Key, address: int) -> None:
+        self.table[key].fill_(address)
 
+    # Count a prefetch that caused new work
     def _note_prefetch(self, key: Key) -> None:
         self.prefetched.add(key)
         self.metrics.prefetch_issued += 1
 
-    # Function: _read_job
-    # Params:
-    #     key ((layer, expert)): expert to read.
-    #     slot (int): reserved host slot to read into.
-    #     copied_event (torch.cuda.Event | None): the slot's last host->device copy.
-    # Returns:
-    #     int: bytes read.
-    # Description:
-    #     Runs on a worker thread. Waits until the slot's previous contents have been copied
-    #     to the device, then reads the record from disk into the slot.
-    # Usage:
-    #     internal; self.pool.submit(self._read_job, key, slot, ev)
+    # Runs on a worker thread: read an expert into its RAM slot, once the slot's old contents have
+    # been copied to VRAM
     def _read_job(self, key: Key, slot: int, copied_event) -> int:
         if copied_event is not None:
             copied_event.synchronize()
         return self.store.read_into(key[0], key[1], self.host_buf[slot])
 
-    # Function: _start_read
-    # Params:
-    #     key ((layer, expert)): expert to read.
-    # Returns:
-    #     bool: False if no host slot could be freed (every slot has a read in flight).
-    # Description:
-    #     Reserves a host slot (evicting the least recently used host expert if needed) and
-    #     submits the disk read to the thread pool.
-    # Usage:
-    #     internal
+    # Reserve a RAM slot and queue the disk read. False if there is no slot.
     def _start_read(self, key: Key) -> bool:
         slot = self._host_alloc()
         if slot is None:
             return False
-        ev, self.host_copied[slot] = self.host_copied[slot], None
-        self.inflight[key] = (slot, self.pool.submit(self._read_job, key, slot, ev))
+        copied_event, self.host_copied[slot] = self.host_copied[slot], None
+        self.inflight[key] = (slot, self.pool.submit(self._read_job, key, slot, copied_event))
         return True
 
-    # Function: _poll
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Finishes every read that has completed (without blocking), installing those that
-    #     were requested for the device.
-    # Usage:
-    #     internal; called at the start of prefetch() and get()
+    # Finish the reads that are done, without blocking
     def _poll(self) -> None:
-        for key in [k for k, (_, f) in self.inflight.items() if f.done()]:
+        for key in [key for key, (_, future) in self.inflight.items() if future.done()]:
             self._finish_read(key, demand=False)
 
-    # Function: _finish_read
-    # Params:
-    #     key ((layer, expert)): a key whose read has completed (or will be waited on).
-    #     demand (bool): True when get() is waiting for it.
-    # Returns:
-    #     None
-    # Description:
-    #     Moves the expert into the host tier, counts bytes_read/disk_reads, and copies it to
-    #     the device if it was wanted there. A read started urgently for the current layer and
-    #     installed before get() is remembered as a "miss" for get() to count.
-    # Usage:
-    #     internal
+    # Put a finished read in the RAM tier, and copy it to VRAM if it was wanted there
     def _finish_read(self, key: Key, demand: bool) -> None:
-        slot, fut = self.inflight.pop(key)
-        self.metrics.bytes_read += fut.result()
+        slot, future = self.inflight.pop(key)
+        self.metrics.bytes_read += future.result()
         self.metrics.disk_reads += 1
         self.host_lru[key] = slot
         urgent = key in self.urgent
         self.urgent.discard(key)
         self.urgent_installed.pop(key, None)
+
         if demand or key in self.want_device:
             self.want_device.discard(key)
             if self._install(key, demand=demand or urgent) and urgent and not demand:
+                # Tells get() to count it as a miss
                 self.urgent_installed[key] = "misses"
 
-    # Function: _host_alloc
-    # Params:
-    #     none
-    # Returns:
-    #     int | None: a free host slot, or None if every slot has a read in flight.
-    # Description:
-    #     Takes a free slot if there is one, otherwise evicts the least recently used expert
-    #     from the host tier.
-    # Usage:
-    #     internal
+    # A RAM slot: a free one, or that of the least recently used expert
     def _host_alloc(self) -> int | None:
         if self.host_free:
             return self.host_free.pop()
         if not self.host_lru:
             return None
-        old, slot = self.host_lru.popitem(last=False)
-        self.host_prefetched.discard(old)
+        evicted, slot = self.host_lru.popitem(last=False)
+        self.host_prefetched.discard(evicted)
         return slot
 
-    # Function: _stale
-    # Params:
-    #     key ((layer, expert)): a device-resident expert.
-    # Returns:
-    #     bool: stale  <=>  wanted[key] <= visits[layer]
-    # Description:
-    #     The visit the expert was expected at has already started (and the router didn't
-    #     pick it), so it can be evicted even by a speculative prefetch.
-    # Usage:
-    #     internal
+    # The visit it was kept for has started without the router picking it: any prefetch may evict it
     def _stale(self, key: Key) -> bool:
-        return self.wanted.get(key, 0) <= self.visits[key[0]]  # wanted <= visits
+        return self.wanted.get(key, 0) <= self.visits[key[0]]
 
-    # Function: _dev_alloc
-    # Params:
-    #     demand (bool): True when the current layer needs the slot (may evict non-stale).
-    # Returns:
-    #     int | None: a free device slot, or None if a prefetch found nothing stale to evict.
-    # Description:
-    #     Free a device slot. Prefetches only take stale experts; demand falls back to LRU.
-    #     The victim comes from _pick_victim (the oldest stale expert, from the stale heap).
-    #     Raises RuntimeError if a demand load finds every slot pinned. Evicting an unused
-    #     prefetch counts as prefetch_wasted.
-    # Usage:
-    #     internal; called by _install
+    # A free VRAM slot, evicting an expert if needed. Prefetches (demand=False) can get None.
     def _dev_alloc(self, demand: bool) -> int | None:
         if self.dev_free:
             return self.dev_free.pop()
@@ -713,24 +482,14 @@ class ExpertCache:
             return None
         return self._evict(victim)
 
-    # Function: _evict
-    # Params:
-    #     victim (Key): a device-resident expert.
-    # Returns:
-    #     int: its device slot, now free (not put back in dev_free).
-    # Description:
-    #     Forgets the expert's device copy. With the sync-free table, points it back at its RAM
-    #     row first (after waiting, on the GPU, for the install's own table write on the copy
-    #     stream) and records dev_used, so the slot's next copy waits for kernels queued so
-    #     far (the CPU runs ahead of the GPU).
+    # Remove an expert from VRAM and return its slot
     def _evict(self, victim: Key) -> int:
         slot = self.dev_lru.pop(victim)
         self.metrics.evictions += 1
         if self.table is not None:
-            # Point the victim back at its RAM row, then let the next copy into this slot wait
-            # for everything queued so far: kernels the CPU launched ahead may still read it.
-            # _install wrote this entry on the copy stream: wait for that write first, or it
-            # could land after ours and leave the entry on a slot that holds another expert.
+            # Kernels already launched may still read this slot, so the next copy into it waits for
+            # them (dev_used). First wait for _install's table write on the copy stream: if it landed
+            # after ours, the entry would point at a slot that holds another expert.
             self.streams.compute_waits_for(self.dev_ready[slot])
             self._table_set(victim, self._host_addr(victim))
             self.dev_used[slot] = self.streams.record_on_compute()
@@ -742,129 +501,85 @@ class ExpertCache:
             self.metrics.prefetch_wasted += 1
         return slot
 
-    # Function: _pick_victim
-    # Params:
-    #     demand (bool): True when the current layer needs the slot (may take a fresh expert).
-    # Returns:
-    #     Key | None: the expert to evict (not yet evicted), or None.
-    # Description:
-    #     Same choice as scanning dev_lru from least to most recently used, skipping pinned:
-    #       1. the first stale, unprotected expert: the front of the stale heap, after dropping
-    #          outdated entries (evicted, moved in the LRU since, or fresh again) and setting
-    #          aside pinned/protected ones (pushed back afterwards);
-    #       2. (demand only) else the least recently used unprotected expert (none of them is
-    #          stale now, so this short scan stops at the first unpinned, unprotected key);
-    #       3. (demand only) else the least recently used protected one (tiny budgets).
-    #     A prefetch with nothing stale returns None without touching dev_lru.
-    # Usage:
-    #     victim = self._pick_victim(demand)
+    # The expert to evict: the oldest stale one. If there is none, a prefetch gets None and a demand
+    # load the least recently used one.
     def _pick_victim(self, demand: bool) -> Key | None:
         heap, skipped, victim = self._stale_heap, [], None
         while heap:
-            stamp, k = heap[0]
-            if self._stamp.get(k) != stamp or not self._stale(k):
+            stamp, key = heap[0]
+            if self._stamp.get(key) != stamp or not self._stale(key):
                 heapq.heappop(heap)  # outdated: evicted, moved since, or fresh again
-            elif k in self.pinned or k in self.protected:
+            elif key in self.pinned or key in self.protected:
                 skipped.append(heapq.heappop(heap))  # stale but in use: keep for later
             else:
                 victim = heapq.heappop(heap)[1]
                 break
-        for e in skipped:
-            heapq.heappush(heap, e)
+        for entry in skipped:
+            heapq.heappush(heap, entry)
+
         if victim is not None or not demand:
             return victim
+
+        # Nothing stale: oldest unprotected expert, or a protected one if the budget is tiny
         last_resort = None
-        for k in self.dev_lru:
-            if k in self.pinned:
+        for key in self.dev_lru:
+            if key in self.pinned:
                 continue
-            if k in self.protected:
+            if key in self.protected:
                 if last_resort is None:
-                    last_resort = k  # tiny budgets only
+                    last_resort = key
                 continue
-            return k  # oldest fresh, unprotected expert
+            return key
         return last_resort
 
-    # Function: _want
-    # Params:
-    #     key ((layer, expert)): an expert.
-    #     visit (int): the visit of key's layer it is kept for.
-    # Returns:
-    #     None
-    # Description:
-    #     wanted[key] = visit, and files key under (layer, visit) so begin_layer can find it
-    #     when that visit starts (the moment it turns stale if the router doesn't pick it).
-    #     Outdated entries in _waiting are filtered when the visit starts.
-    # Usage:
-    #     self._want(key, self.visits[key[0]] + 1)
+    # Keep an expert until this visit of its layer, and file it so begin_layer finds it then
     def _want(self, key: Key, visit: int) -> None:
         self.wanted[key] = visit
         self._waiting.setdefault((key[0], visit), set()).add(key)
 
-    # Function: _touch
-    # Params:
-    #     key ((layer, expert)): a resident expert that was just inserted into or moved to the
-    #         end of dev_lru.
-    # Returns:
-    #     None
-    # Description:
-    #     Gives it a new last-use stamp (stamps follow dev_lru order) and, if it's stale now,
-    #     a heap entry with that stamp (older entries for it become outdated).
-    # Usage:
-    #     self.dev_lru.move_to_end(key); self._touch(key)
+    # Give an expert a new last-use stamp. Must follow every change to the dev_lru order.
     def _touch(self, key: Key) -> None:
         self._tick += 1
         self._stamp[key] = self._tick
         if self._stale(key):
             self._push_stale(key)
 
-    # Function: _push_stale
-    # Params:
-    #     key ((layer, expert)): a resident expert that is stale.
-    # Returns:
-    #     None
-    # Description:
-    #     Adds (stamp, key) to the stale heap. When outdated entries pile up (nothing gets
-    #     evicted while everything fits), rebuilds the heap from the stale residents.
-    # Usage:
-    #     self._push_stale(key)
+    # Add an expert to the stale heap
     def _push_stale(self, key: Key) -> None:
         heap = self._stale_heap
         heapq.heappush(heap, (self._stamp[key], key))
+
+        # Too many outdated entries: rebuild it
         if len(heap) > 2 * self.device_slots + 64:
-            heap[:] = [(self._stamp[k], k) for k in self.dev_lru if self._stale(k)]
+            heap[:] = [(self._stamp[resident], resident) for resident in self.dev_lru if self._stale(resident)]
             heapq.heapify(heap)
 
-    # Function: _install
-    # Params:
-    #     key ((layer, expert)): an expert that is in the host tier.
-    #     demand (bool): passed to _dev_alloc (may evict non-stale experts).
-    # Returns:
-    #     bool: False if no device slot was available (speculative only).
-    # Description:
-    #     Copies the expert host -> device into a fresh slot. On CUDA the copy runs on the
-    #     copy stream after compute has finished with the slot's old contents, and records
-    #     an event that compute (get) and the host slot's next reader wait on.
-    # Usage:
-    #     internal
+    # Copy an expert from RAM into a VRAM slot. False if a prefetch found no slot.
     def _install(self, key: Key, demand: bool) -> bool:
-        hslot = self.host_lru[key]
+        host_slot = self.host_lru[key]
         self.host_lru.move_to_end(key)
-        dslot = self._dev_alloc(demand)
-        if dslot is None:
+        device_slot = self._dev_alloc(demand)
+        if device_slot is None:
             return False
-        src = self.host_buf[hslot, : self.layout.payload_bytes].view(self.layout.slot_dtype)
+        record = self.host_buf[host_slot, : self.layout.payload_bytes].view(self.layout.slot_dtype)
+
+        # After compute is done with the slot's old contents. get() and the RAM slot's next read
+        # wait for the event.
         with self.streams.copy_context():
-            self.streams.copy_waits_for(self.dev_used[dslot])
-            self.dev_buf[dslot].copy_(src, non_blocking=self.streams.cuda)
-            if self.table is not None:  # after the copy, on the copy stream: VRAM from now on
-                self.table[key].fill_(self.dev_buf[dslot].data_ptr())
-            ev = self.streams.record_on_copy()
-        self.dev_ready[dslot] = ev
-        self.dev_used[dslot] = None
-        self.host_copied[hslot] = ev
-        self.dev_lru[key] = dslot
+            self.streams.copy_waits_for(self.dev_used[device_slot])
+            self.dev_buf[device_slot].copy_(record, non_blocking=self.streams.cuda)
+            if self.table is not None:  # after the copy, on the copy stream
+                self.table[key].fill_(self.dev_buf[device_slot].data_ptr())
+            copied_event = self.streams.record_on_copy()
+
+        self.dev_ready[device_slot] = copied_event
+        self.dev_used[device_slot] = None
+        self.host_copied[host_slot] = copied_event
+        self.dev_lru[key] = device_slot
         self._touch(key)
-        if key in self.host_prefetched:  # a RAM-only guess (#7) promoted to VRAM
+
+        # A guess that was only in RAM
+        if key in self.host_prefetched:
             self.host_prefetched.discard(key)
             self.metrics.host_prefetch_used += 1
         return True

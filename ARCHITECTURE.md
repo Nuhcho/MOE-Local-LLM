@@ -1723,6 +1723,30 @@ At 3k tokens attention keeps the GPU busy, so the CPU's gaps were already hidden
 `MOE_NO_TOKEN_GRAPH=1` turns it off (and brings back SDPA below 768 tokens). Everything else
 (KV spilled to RAM, CPU-routing predictors, non-NF4 stores, Qwen4) keeps the per-layer path.
 
+### Qwen4 as one graph per token (2026-12-28, #35)
+
+Qwen4 spent 156 ms per token, of which the GPU worked 34: Python started ~6,250 operations one by
+one. `qwen4_step.Qwen4Step` records the whole token once and replays it.
+
+* **The layers aren't rewritten.** The recording calls transformers' own modules, with
+  `StaticCache` instead of `DynamicCache`: same math, but fixed shapes, fixed addresses and no
+  waiting for the CPU. That covers linear attention, hyper-connections and the indexer's token selection.
+* **State** (`FixedState`): the prompt still runs with a `DynamicCache`, which is copied into the
+  fixed one at the first decoded token. The buffers belong to the engine, so the graph survives
+  new requests. They grow in steps of 1,024 tokens, and each growth means a new recording.
+* **N-gram table** (`NGramLookup`): it lives on disk, so its 16 rows are looked up on the CPU
+  before the graph starts, and the graph reads them from a fixed buffer.
+* **Experts** run as in the token graph above, including GPU staging and rebalancing.
+
+| Qwen4 NF4 + int8, default budgets, short prompt | before | after |
+|---|---|---|
+| tok/s | 6.5 | 35 |
+
+Rounding: unused space at the end of the KV buffer changes the order in which SDPA adds numbers, so
+some values differ in their last bit from a forward with a growing cache. With the same buffer the
+logits are bitwise equal. Over the same 16 tokens the effect is KL 0.0003, against 0.0075 for the
+fused NF4 kernels.
+
 ### Host-only staging for far guesses (2026-12-25, #7)
 
 `lookahead:depth=2` guesses two MoE layers ahead. Before, every guess took a VRAM slot at once

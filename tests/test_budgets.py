@@ -98,6 +98,13 @@ def test_warns_only_when_vram_is_nearly_full(recwarn):
         model._warn_if_vram_full(room_gb=10.8, used_gb=10.2)
 
 
+# Qwen4: 16.9 GB of experts. Keeping all of them in RAM turns on the fast decode path.
+@pytest.mark.parametrize("ram,want", [(33.5, 16.9), (25.0, 16.9), (24.8, 0.6 * 24.8 - 4)])
+def test_all_experts_go_to_ram_if_8_gb_stay_free(machine, ram, want):
+    machine(ram=ram)
+    assert auto_host_gb(16.9) == pytest.approx(want, abs=0.05)
+
+
 def test_shared_memory_devices_unchanged():
     for device in (torch.device("cpu"), torch.device("mps")):
         assert default_budgets(device, fake_store(23.2, 3.46)) == (4.0, 1.0)

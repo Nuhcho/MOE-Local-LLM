@@ -118,12 +118,6 @@ def test_spill_grows_with_context_and_keeps_values(device):
     assert kv.dev == [None] * layers and kv.staging == [None, None]
 
 
-def test_unsupported_crop():
-    kv = StreamingKVCache(2, torch.device("cpu"))
-    with pytest.raises(NotImplementedError):
-        kv.layers[0].crop(-1)
-
-
 # ---- the model --------------------------------------------------------------------------
 
 def decode_logits(store, device, kv_factory, steps=12, device_slots=4, predictor="none"):

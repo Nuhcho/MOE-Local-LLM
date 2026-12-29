@@ -34,9 +34,11 @@ class KVLayer(DynamicLayer):
         self.length = 0
         self.is_initialized = False
 
-    # Only needed to match DynamicLayer
+    # Drop the last tokens (a negative number, as in transformers). New ones overwrite them.
     def crop(self, tokens_to_remove: int) -> None:
-        raise NotImplementedError("StreamingKVCache does not support crop")
+        if tokens_to_remove > 0:
+            raise ValueError("crop takes a negative number of tokens")
+        self.length = max(0, self.length + tokens_to_remove)
 
 # Amount of layers able to keep on VRAM
 def plan_gpu_layers(num_layers: int, per_layer_bytes: int, budget: float) -> int:

@@ -2,6 +2,7 @@
 
   python main.py convert ibm-granite/granite-3.1-1b-a400m-instruct --out store/granite
   python main.py convert D:/Qwen1.5-MoE-A2.7B --out D:/store/qwen15moe-nf4 --quant nf4
+  python main.py verify --store store/granite   # look for damaged files
   python main.py generate --store store/granite -p "Write a quicksort in Python" --predictor combined
   python main.py bench --store store/granite
   python main.py quality --store D:/store/qwen15moe --store-b D:/store/qwen15moe-nf4
@@ -24,6 +25,24 @@ def cmd_convert(args) -> None:
     print(f"converting {args.source} -> {args.out}" + (f" ({args.quant})" if args.quant else ""))
     convert(args.source, args.out, dtype=args.dtype, quant=args.quant, group_size=args.group_size,
             tables_from=args.tables_from)
+
+
+# Check a store's files against the checksums saved by convert
+def cmd_verify(args) -> None:
+    from moeprefetch.store import StoreError, verify_store
+
+    print(f"checking {args.store}")
+    try:
+        problems = verify_store(args.store)
+    except StoreError as error:  # couldn't check
+        print(f"  {error}")
+        sys.exit(1)
+    for problem in problems:
+        print(f"  {problem}")
+    if problems:
+        print("Not OK. Convert the model again to repair it.")
+        sys.exit(1)
+    print("OK: every weight matches its checksum.")
 
 
 def cmd_generate(args) -> None:
@@ -63,6 +82,10 @@ def main(argv=None) -> None:
     convert_parser.add_argument("--tables-from", help="store converted from the same checkpoint: hard-link its disk "
                                          "tables (e.g. Qwen4's 38 GB n-gram table) instead of writing them")
     convert_parser.set_defaults(fn=cmd_convert)
+
+    verify_parser = commands.add_parser("verify", help="check a store for damaged files (reads all of it)")
+    verify_parser.add_argument("--store", required=True)
+    verify_parser.set_defaults(fn=cmd_verify)
 
     generate_parser = commands.add_parser("generate", help="generate text with offloaded experts")
     generate_parser.add_argument("--store", required=True)

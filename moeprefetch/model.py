@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -19,7 +20,7 @@ from .metrics import Metrics
 from .qlinear import PinnedEmbedding, QuantLinear, parse_spec, quant_targets, quantized_bytes
 from .moe_block import OffloadedExperts, OffloadedMoEBlock, Runtime
 from .predictors import ModelContext, Predictor, make_predictor
-from .store import ExpertStore
+from .store import ExpertStore, StoreError
 from .tables import load_tables
 
 
@@ -27,6 +28,7 @@ from .tables import load_tables
 # Too little and Windows spills into shared memory, which makes decoding about 3x slower.
 VRAM_RESERVE_GB = 2.5
 VRAM_WARN_GB = 1.0  # warn when loading leaves less than this
+HOST_SPARE_GB = 8.0  # RAM left free when every expert is kept in RAM
 HOST_FALLBACK_GB = 8.0  # RAM for experts when free RAM can't be measured (no psutil)
 
 
@@ -37,6 +39,9 @@ def auto_host_gb(total_gb: float) -> float | None:
     except ImportError:
         return None
     available = psutil.virtual_memory().available / 2**30
+    # Having every expert in RAM turns on the fast decode path
+    if total_gb <= available - HOST_SPARE_GB:
+        return total_gb
     # Round first, so "all experts" stays exact
     return min(total_gb, round(max(0.0, 0.6 * available - 4), 1))
 
@@ -74,6 +79,38 @@ def _warn_if_vram_full(room_gb: float, used_gb: float) -> None:
                       stacklevel=3)
 
 
+# Reads only the header, which is enough to notice a cut-off file before loading anything
+def _check_resident_file(path: Path) -> None:
+    if not path.exists():
+        raise StoreError(f"{path} is missing")
+    try:
+        with safe_open(path, framework="pt"):
+            pass
+    except (SafetensorError, OSError, ValueError) as error:
+        raise StoreError(f"{path} is damaged: {error}") from error
+
+
+# index.json and config.json must describe the same model
+def _check_layout(layout, config, adapter) -> None:
+    pairs = {"hidden": (layout.hidden, config.hidden_size),
+             "intermediate": (layout.intermediate, adapter.intermediate),
+             "num_experts": (layout.num_experts, adapter.num_experts),
+             "moe_layers": (list(layout.moe_layers), list(adapter.moe_layers))}
+    for name, (stored, expected) in pairs.items():
+        if stored != expected:
+            raise StoreError(f"index.json and config.json don't match: {name} is {stored} in one and {expected} in the other")
+
+
+# Take a weight out of the loaded state, checking that it's there and has the right shape
+def _take(state: dict, name: str, shape: tuple) -> torch.Tensor:
+    if name not in state:
+        raise StoreError(f"resident.safetensors: {name} is missing")
+    weight = state.pop(name)
+    if tuple(weight.shape) != shape:
+        raise StoreError(f"resident.safetensors: {name} has shape {tuple(weight.shape)}, expected {shape}")
+    return weight
+
+
 # Build the model with its experts offloaded. Returns (model, runtime, config).
 def load_offloaded_model(
     store_dir: str | Path,
@@ -94,8 +131,10 @@ def load_offloaded_model(
     room_gb = _vram_room_gb(device) if device.type == "cuda" else None
     store = ExpertStore(store_dir, bypass_page_cache=bypass_page_cache)
     layout = store.layout
+    _check_resident_file(store_dir / "resident.safetensors")
     config = AutoConfig.from_pretrained(store_dir)
     adapter = get_adapter(config)
+    _check_layout(layout, config, adapter)
     dtype = layout.torch_dtype
 
     # The model without any memory allocated
@@ -173,10 +212,13 @@ def load_offloaded_model(
     state = load_file(str(store_dir / "resident.safetensors"))
     if resident_quant:
         for name in targets:
-            model.get_submodule(name).load(state.pop(name + ".weight"), state.pop(name + ".bias", None), device)
+            lin = model.get_submodule(name)
+            weight = _take(state, name + ".weight", (lin.out_features, lin.in_features))
+            lin.load(weight, state.pop(name + ".bias", None), device)
         if plain_head:
-            embed_weight = state.pop("model.embed_tokens.weight")
-            head_weight = state.pop("lm_head.weight", None)
+            shape = (config.vocab_size, config.hidden_size)
+            embed_weight = _take(state, "model.embed_tokens.weight", shape)
+            head_weight = _take(state, "lm_head.weight", shape) if "lm_head.weight" in state or not tied else None
             model.lm_head.load(embed_weight if tied or head_weight is None else head_weight, None, device)
             model.model.embed_tokens.load(embed_weight.to(dtype))
             del embed_weight, head_weight

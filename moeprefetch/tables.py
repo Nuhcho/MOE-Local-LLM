@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from .store import DTYPES
+from .store import DTYPES, StoreError, check_size
 
 
 # Works like nn.Embedding, but reads its rows from a file on disk (no parameters)
@@ -45,6 +45,14 @@ def load_tables(store_dir: Path) -> dict[str, DiskEmbedding]:
     meta_path = Path(store_dir) / "tables" / "tables.json"
     if not meta_path.exists():
         return {}
-    meta = json.loads(meta_path.read_text())
+    try:
+        meta = json.loads(meta_path.read_text())
+        for table in meta.values():
+            row_bytes = table["dim"] * torch.empty((), dtype=DTYPES[table["dtype"]]).element_size()
+            check_size(meta_path.parent / table["file"], table["rows"] * row_bytes)
+    except StoreError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise StoreError(f"{meta_path} is damaged: {error!r}") from error
     return {name: DiskEmbedding(meta_path.parent / table["file"], table["rows"], table["dim"], table["dtype"])
             for name, table in meta.items()}

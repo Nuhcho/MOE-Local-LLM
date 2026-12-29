@@ -13,7 +13,7 @@ from transformers import AutoConfig
 
 from .adapters import ExpertTensor, TableShard, get_adapter, text_config
 from .quant import QUANT_FORMATS, nf4_quantize
-from .store import DTYPES, StoreLayout
+from .store import CHECKSUMS, DTYPES, StoreLayout, load_checksums, store_checksums
 
 _COPY_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
                "special_tokens_map.json", "tokenizer.model", "vocab.json", "merges.txt",
@@ -69,6 +69,7 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
         quant=quant, group_size=group_size,
     )
     layout.record_bytes = StoreLayout.padded(layout.payload_bytes)  # round_up(payload, 4096)
+    part_shapes = {"gate": (I, H), "up": (I, H), "gate_up": (2 * I, H), "down": (H, I)}
     # Where each part starts in a record and its size, in weights
     part_elems = {"gate": (0, I * H), "up": (I * H, I * H), "gate_up": (0, 2 * I * H), "down": (2 * I * H, I * H)}
 
@@ -89,6 +90,10 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
     table_dir = out / "tables"
     bin_path = out / "experts.bin"
 
+    # An older store ends here. Without index.json nothing takes the half-written files for a store.
+    for name in ("index.json", CHECKSUMS):
+        (out / name).unlink(missing_ok=True)
+
     # Write in place, in whatever order the tensors come
     with open(bin_path, "wb") as file:
         file.truncate(layout.total_bytes)
@@ -106,8 +111,9 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
                     # Part of a table on disk
                     if isinstance(target, TableShard):
                         if tables_from is None:
-                            _write_table_shard(table_dir, tables, (target.name, target.index),
-                                               checkpoint.get_tensor(raw_key).to(torch_dtype))
+                            tensor = checkpoint.get_tensor(raw_key).to(torch_dtype)
+                            _check_finite(raw_key, tensor)
+                            _write_table_shard(table_dir, tables, (target.name, target.index), tensor)
                         continue
 
                     # A resident weight: `target` is its name
@@ -115,6 +121,7 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
                         tensor = checkpoint.get_tensor(raw_key)
                         if tensor.is_floating_point():
                             tensor = tensor.to(adapter.weight_dtype(target, torch_dtype))
+                            _check_finite(raw_key, tensor)
                         # clone: a view would keep the whole shard mapped, and on Windows that counts
                         # as used memory (Qwen4 nearly ran out)
                         resident[target] = tensor.contiguous().clone()
@@ -123,10 +130,13 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
                     # One expert, or all of them stacked
                     tensor = checkpoint.get_tensor(raw_key)
                     tensor = tensor.float() if quant else tensor.to(torch_dtype)  # quantize the original values
+                    _check_finite(raw_key, tensor)
                     experts = [(target.expert, tensor)] if target.expert is not None else list(enumerate(tensor))
-                    elem_offset, numel = part_elems[target.part]
+                    elem_offset, _ = part_elems[target.part]
                     for expert, weight in experts:
-                        assert weight.numel() == numel, (raw_key, weight.shape)
+                        if tuple(weight.shape) != part_shapes[target.part]:
+                            raise ValueError(f"{raw_key} has shape {tuple(weight.shape)}, "
+                                             f"expected {part_shapes[target.part]}")
                         base = layout.offset(target.layer, expert)
                         if quant:
                             codes, absmax = nf4_quantize(weight, group_size)
@@ -159,7 +169,6 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
 
     # Everything else
     save_file(resident, str(out / "resident.safetensors"))
-    layout.save(out / "index.json")
     # chat.py uses this to link checkpoints to stores
     (out / "source.json").write_text(json.dumps({"source": source, "path": str(source_dir.resolve())}, indent=2))
     tokenizer_dir = source_dir / adapter.tokenizer_dir if adapter.tokenizer_dir else source_dir
@@ -171,11 +180,29 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
         elif (source_dir / name).exists():
             shutil.copy(source_dir / name, out / name)
 
+    log("  computing checksums")
+    (out / CHECKSUMS).write_text(json.dumps(_checksums(out, layout, tables_from)))
+    layout.save(out / "index.json")  # last: from here on it's a finished store
+
     # Summary
     res_bytes = sum(tensor.numel() * tensor.element_size() for tensor in resident.values())
     log(f"  {len(expected)} {quant or dtype} experts x {layout.record_bytes / 2**20:.2f} MiB = "
         f"{layout.total_bytes / 2**30:.2f} GiB in experts.bin; resident weights {res_bytes / 2**30:.2f} GiB")
     return layout
+
+
+# NaN or infinity would come out as wrong text later
+def _check_finite(name: str, t: torch.Tensor) -> None:
+    if t.numel() and not torch.stack(torch.aminmax(t)).isfinite().all():
+        raise ValueError(f"{name} contains NaN or infinity: the checkpoint is damaged")
+
+
+# Checksums for the new store. Linked tables keep the ones from the store they came from.
+def _checksums(out: Path, layout: StoreLayout, tables_from) -> dict[str, list[int]]:
+    known = {}
+    if tables_from is not None and (Path(tables_from) / CHECKSUMS).exists():
+        known = {k: v for k, v in load_checksums(Path(tables_from)).items() if k.startswith("tables/")}
+    return store_checksums(out, layout, known)
 
 
 # Write a tensor's bytes at a position in the file

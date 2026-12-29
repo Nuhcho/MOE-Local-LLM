@@ -65,6 +65,24 @@ class Engine:
     def generate_ids(self, input_ids: torch.Tensor, max_new_tokens: int = 128,
                      temperature: float = 0.0, stop_at_eos: bool = True, on_token=None,
                      user_text: str | None = None) -> list[int]:
+        if input_ids.shape[-1] == 0:
+            raise ValueError("the prompt is empty: the model needs at least one token")
+        try:
+            return self._generate_ids(input_ids, max_new_tokens, temperature, stop_at_eos, on_token, user_text)
+        except BaseException:  # also Ctrl+C
+            self._recover()
+            raise
+
+    # After a request stopped halfway: drop its state, so the next one starts clean
+    def _recover(self) -> None:
+        if self._step:
+            self._step.close()
+        self._step = None
+        self.close_kv()
+        self.runtime.abort()
+
+    def _generate_ids(self, input_ids, max_new_tokens, temperature, stop_at_eos, on_token,
+                      user_text) -> list[int]:
         metrics = self.metrics
 
         # Tokens that end the reply
@@ -83,6 +101,9 @@ class Engine:
                             logits_to_keep=1).logits[:, -1]
         self.cache.streams.synchronize()
         metrics.prefill_s += time.perf_counter() - start_time
+        if logits.isnan().any():  # argmax would quietly turn this into wrong text
+            raise RuntimeError("the model's output is NaN, so its store may be damaged. "
+                               "Check it with: python main.py verify --store <store>")
         self.runtime.end_prefill()
 
         # Decode
@@ -112,10 +133,8 @@ class Engine:
     # so clone() it to keep it.
     def decode_logits(self, next_token: torch.Tensor, kv) -> torch.Tensor:
         if self._step is None:
-            from .decode_step import DecodeStep, graphs_enabled, supported
-            usable = graphs_enabled(self.device) and supported(self.model, self.config) is None
-            self._step = DecodeStep(self.model, self.runtime, self.config, graphs=True) if usable else False
-
+            from .qwen4_step import make_step
+            self._step = make_step(self.model, self.runtime, self.config) or False
         if self._step:
             logits = self._step(next_token.view(1, 1), kv)
         else:

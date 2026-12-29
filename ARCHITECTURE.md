@@ -213,6 +213,7 @@ the activations' device. Its `weight` is an empty CPU tensor, because HF's code 
 |---|---|
 | `experts.bin` | `num_moe_layers × E` records, each padded to a 4 KiB multiple |
 | `index.json` | `StoreLayout`: model_type, dtype, hidden H, intermediate I, E, moe_layers, record_bytes, quant, group_size |
+| `checksums.json` | one CRC32 per expert record and per 64 MiB of the other weight files; read by `main.py verify` |
 | `resident.safetensors` | All non-expert weights in the model dtype |
 | `source.json` | Where the store was converted from (used by chat.py to link checkpoints) |
 | `config.json`, tokenizer files | Copied from the checkpoint |
@@ -300,6 +301,12 @@ scales at  numel / 2 + 4 · elem_off / G
 | `G` | The group size (64). |
 
 Old `index.json` files without `quant`/`group_size` still load: the defaults are `None` and `64`.
+
+An interrupted conversion is never mistaken for a store: the old `index.json` is removed before
+`experts.bin` is touched, and the new one is written last. NaN, infinity and wrong shapes stop it.
+Loading checks file sizes, `index.json`, the header of `resident.safetensors`, and that
+`index.json` and `config.json` describe the same model (`StoreError`). It doesn't check the weights
+themselves, because that means reading the whole store: that's what `main.py verify` is for.
 
 ### 5.4 Reading (`ExpertStore`)
 
@@ -415,6 +422,11 @@ Falls back to torch's allocator on ROCm or if the library isn't found.
 | `unprotect()` | End of layer |
 | `drain()` | Wait for all in-flight reads (compare.py calls it after each turn) |
 | `close()` | Stop workers, close files, drop buffers (frees pinned RAM) |
+
+**When something fails.** A failed read gives its RAM slot back. If it was a guess, nothing else
+happens, and the expert is read again when it's needed; if the expert was needed now, the error is
+raised. After a request stops halfway, `repair()` rebuilds the free lists, events, eviction order and
+the address table from `dev_lru` and `host_lru`, the only state it trusts.
 
 ### 7.4 Eviction policy: "stale-only" prefetching
 
@@ -1710,6 +1722,30 @@ decode tok/s, per-layer graphs → token graph:
 At 3k tokens attention keeps the GPU busy, so the CPU's gaps were already hidden. On by default;
 `MOE_NO_TOKEN_GRAPH=1` turns it off (and brings back SDPA below 768 tokens). Everything else
 (KV spilled to RAM, CPU-routing predictors, non-NF4 stores, Qwen4) keeps the per-layer path.
+
+### Qwen4 as one graph per token (2026-12-28, #35)
+
+Qwen4 spent 156 ms per token, of which the GPU worked 34: Python started ~6,250 operations one by
+one. `qwen4_step.Qwen4Step` records the whole token once and replays it.
+
+* **The layers aren't rewritten.** The recording calls transformers' own modules, with
+  `StaticCache` instead of `DynamicCache`: same math, but fixed shapes, fixed addresses and no
+  waiting for the CPU. That covers linear attention, hyper-connections and the indexer's token selection.
+* **State** (`FixedState`): the prompt still runs with a `DynamicCache`, which is copied into the
+  fixed one at the first decoded token. The buffers belong to the engine, so the graph survives
+  new requests. They grow in steps of 1,024 tokens, and each growth means a new recording.
+* **N-gram table** (`NGramLookup`): it lives on disk, so its 16 rows are looked up on the CPU
+  before the graph starts, and the graph reads them from a fixed buffer.
+* **Experts** run as in the token graph above, including GPU staging and rebalancing.
+
+| Qwen4 NF4 + int8, default budgets, short prompt | before | after |
+|---|---|---|
+| tok/s | 6.5 | 35 |
+
+Rounding: unused space at the end of the KV buffer changes the order in which SDPA adds numbers, so
+some values differ in their last bit from a forward with a growing cache. With the same buffer the
+logits are bitwise equal. Over the same 16 tokens the effect is KL 0.0003, against 0.0075 for the
+fused NF4 kernels.
 
 ### Host-only staging for far guesses (2026-12-25, #7)
 

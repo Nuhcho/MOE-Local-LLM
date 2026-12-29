@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import gc
 import os
 import sys
@@ -40,15 +41,39 @@ def _mlp(layer):
 # Record a graph with automatic garbage collection paused.
 # Freeing another model's old graphs during a recording makes CUDA abort it.
 @contextmanager
-def _recording(graph, pool):
+def _recording(graph, pool, side_stream=None):
     was_enabled = gc.isenabled()
     gc.disable()
+    stream = torch.cuda.current_stream()
+    started = False
     try:
         with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
-            yield
+            started = True
+            try:
+                yield
+            except BaseException:
+                _join(side_stream)
+                raise
+    except BaseException:
+        # Out of VRAM before recording began: PyTorch would crash the process when it frees
+        # this graph, so one reference is never given back
+        if not started:
+            ctypes.pythonapi.Py_IncRef(ctypes.py_object(graph))
+        torch.cuda.set_stream(stream)  # a failed recording can leave its own stream selected
+        raise
     finally:
         if was_enabled:
             gc.enable()
+
+
+# A recording can't end while another stream still takes part in it
+def _join(side_stream):
+    if side_stream is None:
+        return
+    with torch.cuda.stream(side_stream):
+        joined_in = torch.cuda.is_current_stream_capturing()
+    if joined_in:
+        torch.cuda.current_stream().wait_stream(side_stream)
 
 
 # A function whose inputs stay at fixed addresses: recorded on first use, replayed afterwards
@@ -427,7 +452,7 @@ class DecodeStep:
         was_profiling, runtime.profile = runtime.profile, False
         graph = torch.cuda.CUDAGraph()
         try:
-            with _recording(graph, torch.cuda.graph_pool_handle()):
+            with _recording(graph, torch.cuda.graph_pool_handle(), stager.stream if stager else None):
                 self.token_logits = self._token_body(kv, stager, all_in_vram)
         finally:
             runtime.profile = was_profiling

@@ -80,6 +80,7 @@ class ExpertCache:
         # Aligned rows, so unbuffered reads can go straight into a slot
         self.host_buf = aligned_empty(host_slots, layout.record_bytes, pin=self.streams.pin())
         self.device_slots, self.host_slots = device_slots, host_slots
+        self.workers = workers
 
         # VRAM slots
         self.dev_lru: OrderedDict[Key, int] = OrderedDict()
@@ -207,7 +208,6 @@ class ExpertCache:
                     metrics.late_prefetch += 1
                 else:
                     metrics.misses += 1  # read started by this layer's urgent prefetch
-                self.inflight[key][1].result()
                 self._finish_read(key, demand=True)
             # In RAM
             elif key in self.host_lru:
@@ -219,7 +219,6 @@ class ExpertCache:
                 while not self._start_read(key):
                     wait([future for _, future in self.inflight.values()], return_when=FIRST_COMPLETED)
                     self._poll()
-                self.inflight[key][1].result()
                 self._finish_read(key, demand=True)
             metrics.stall_s += time.perf_counter() - start_time
 
@@ -251,8 +250,7 @@ class ExpertCache:
 
     # Wait for all disk reads in flight
     def drain(self) -> None:
-        for key in list(self.inflight):
-            self.inflight[key][1].result()
+        wait([future for _, future in self.inflight.values()])
         self._poll()
 
     # Forget all experts so the next run starts cold. The buffers stay allocated.
@@ -286,9 +284,55 @@ class ExpertCache:
         self._stale_heap.clear()
         self._waiting.clear()
 
+    # Make the bookkeeping right again after a request stopped halfway (Ctrl+C, out of VRAM).
+    # Only the two LRU lists are trusted: they name an expert only once its data is in place.
+    def repair(self) -> None:
+        # A read may be running that isn't in `inflight` yet, so wait for all of them
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.pool = ThreadPoolExecutor(self.workers, thread_name_prefix="expert-io")
+        self.streams.synchronize()
+        self.inflight.clear()
+        for keys in (self.want_device, self.pinned, self.protected, self.prefetched,
+                     self.host_prefetched, self.urgent, self.urgent_installed):
+            keys.clear()
+
+        # Slots: whatever no expert owns is free
+        dev_taken, host_taken = set(self.dev_lru.values()), set(self.host_lru.values())
+        self.dev_free = [slot for slot in range(self.device_slots) if slot not in dev_taken]
+        self.host_free = [slot for slot in range(self.host_slots) if slot not in host_taken]
+        self.dev_ready = [None] * self.device_slots
+        self.dev_used = [None] * self.device_slots
+        self.host_copied = [None] * self.host_slots
+
+        # Eviction order
+        wanted = self.wanted
+        self.wanted = {}
+        self._stamp.clear()
+        self._stale_heap.clear()
+        self._waiting.clear()
+        for key in self.dev_lru:
+            self._want(key, wanted.get(key, 0))
+            self._touch(key)
+
+        # Same tensor, so recorded addresses stay valid
+        if self.table is not None:
+            self.table.copy_(self._addresses())
+
+    # Where each expert is: its VRAM slot, or else its RAM row
+    def _addresses(self) -> torch.Tensor:
+        rows = max(self.layout.moe_layers) + 1
+        table = torch.zeros((rows, self.layout.num_experts), dtype=torch.int64)
+        for key in self.host_lru:
+            table[key] = self._host_addr(key)
+        for key, slot in self.dev_lru.items():
+            table[key] = self.dev_buf[slot].data_ptr()
+        return table
+
     # Stop the reader threads and free both buffers. The cache can't be used afterwards.
     def close(self) -> None:
-        self.pool.shutdown(wait=True)
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.inflight.clear()
+        self.streams.synchronize()  # a copy may still be writing to the buffers freed below
         self.store.close()
         # Drop the big buffers now: the model, runtime and cache point at each other, so waiting for
         # the garbage collector would keep the pinned RAM
@@ -386,6 +430,13 @@ class ExpertCache:
                 self._poll()
         self.drain()
 
+        # Reads that failed: try once more, and report it if that fails too
+        for key in keys:
+            if key not in self.host_lru:
+                self._start_read(key)
+                self.inflight[key][1].result()
+                self._finish_read(key, demand=False)
+
         # Fill the free VRAM slots, they cost nothing
         for key in keys:
             if not self.dev_free:
@@ -443,7 +494,23 @@ class ExpertCache:
 
     # Put a finished read in the RAM tier, and copy it to VRAM if it was wanted there
     def _finish_read(self, key: Key, demand: bool) -> None:
-        slot, future = self.inflight.pop(key)
+        slot, future = self.inflight[key]
+        error = future.exception()  # waits for the read
+        del self.inflight[key]
+
+        # Failed: free the slot. A wrong guess doesn't matter, and an expert that's
+        # really needed is read again by _acquire, which reports the error.
+        if error is not None:
+            self.host_free.append(slot)
+            for keys in (self.want_device, self.urgent, self.host_prefetched):
+                keys.discard(key)
+            if key in self.prefetched:
+                self.prefetched.discard(key)
+                self.metrics.prefetch_wasted += 1
+            if demand:
+                raise error
+            return
+
         self.metrics.bytes_read += future.result()
         self.metrics.disk_reads += 1
         self.host_lru[key] = slot

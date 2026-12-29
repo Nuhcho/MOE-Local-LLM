@@ -1923,7 +1923,7 @@ later would keep the server and the page.
   also the queue. The web part stays free to answer `/api/stats` and `/api/stop` meanwhile.
 * **A reply** is a `Job`. Its text goes from the worker thread to the web part piece by piece. Stopping
   sets a flag that is checked after every token; a caller that disconnects sets the same flag.
-* **Chats** reuse the KV cache (§6), so a follow-up message only reads what is new.
+* **Chats** reuse the KV cache (§10b), so a follow-up message only reads what is new.
 * **Thinking** is sent as `reasoning_content`, apart from the answer. Send it back with the messages.
 * **Only this computer:** the server listens on 127.0.0.1 and refuses other host names and requests
   from other websites' pages.

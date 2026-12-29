@@ -30,6 +30,7 @@ from .tables import load_tables
 # on a 12 GB card; going over spills into shared memory on Windows (3x slower decode).
 VRAM_RESERVE_GB = 2.5
 VRAM_WARN_GB = 1.0  # warn when loading leaves less than this (measured: ~1 GB before reads slow down 10x)
+HOST_SPARE_GB = 8.0  # RAM left free when every expert is kept in RAM
 HOST_FALLBACK_GB = 8.0  # host tier when free RAM can't be measured (no psutil)
 
 
@@ -39,6 +40,7 @@ HOST_FALLBACK_GB = 8.0  # host tier when free RAM can't be measured (no psutil)
 # Returns:
 #     float | None: RAM to use for the expert host tier, or None if psutil isn't installed.
 # Description:
+#     All experts if that leaves HOST_SPARE_GB free, else
 #     host_gb = min(total_gb, max(0, 0.6 * available_RAM_GB - 4))
 #     i.e. at most 60% of the RAM that is free right now, keeping 4 GB spare. The more
 #     experts sit in RAM, the fewer slow disk reads.
@@ -50,6 +52,9 @@ def auto_host_gb(total_gb: float) -> float | None:
     except ImportError:
         return None
     avail = psutil.virtual_memory().available / 2**30
+    # Everything fits with room to spare: having every expert in RAM turns on the fast decode path
+    if total_gb <= avail - HOST_SPARE_GB:
+        return total_gb
     # min(total, 0.6 * avail - 4); round before the cap, so "all experts" stays exact
     return min(total_gb, round(max(0.0, 0.6 * avail - 4), 1))
 

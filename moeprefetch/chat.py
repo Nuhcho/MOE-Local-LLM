@@ -383,6 +383,73 @@ class _Stream:
             self.printed = end
 
 
+# Every token that ends a reply
+def stop_token_ids(engine) -> set[int]:
+    tokenizer = engine.tokenizer
+    ids: set[int] = set()
+    sources = [getattr(engine.config, "eos_token_id", None), tokenizer.eos_token_id]
+    generation_config = _read_json(Path(tokenizer.name_or_path) / "generation_config.json")
+    sources.append(generation_config.get("eos_token_id"))
+    for source in sources:
+        ids.update(source if isinstance(source, list) else [source] if source is not None else [])
+    vocab = tokenizer.get_vocab()
+    ids.update(vocab[token] for token in END_TOKENS if token in vocab)
+    return ids
+
+
+# A conversation as token ids: with the chat template, or as a plain transcript for base models
+def prompt_ids(tokenizer, messages: list[dict], mode: str) -> list[int]:
+    if mode == "chat":
+        return tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_dict=False)
+    names = {"user": "User: ", "assistant": "Assistant: "}
+    text = RAW_HEADER + "".join(names.get(message["role"], "") + message["content"].strip() + "\n"
+                                for message in messages) + "Assistant:"
+    return tokenizer(text).input_ids
+
+
+# A reply as it comes in, with the thinking apart from the answer.
+# emit(kind, text) gets each new piece, kind being "reasoning_content" or "content".
+class ReplyParts:
+    def __init__(self, tokenizer, prompt: list[int], emit, stop_ids: set[int], stop_strings: tuple[str, ...],
+                 split: bool = True):
+        vocab = tokenizer.get_vocab() if split else {}
+        self.think_start, self.think_end = vocab.get("<think>"), vocab.get("</think>")
+        self.first = True
+        # The prompt can end inside the thinking already
+        self.in_thinking = self.think_end is not None and prompt[-1] == self.think_start
+        self._thinking = _Stream(tokenizer, lambda text: emit("reasoning_content", text), stop_ids, ())
+        self._answer = _Stream(tokenizer, lambda text: emit("content", text), stop_ids, stop_strings)
+
+    # Add a token. Returns True when the reply is finished.
+    def push(self, token: int) -> bool:
+        first, self.first = self.first, False
+        if first and token == self.think_start:
+            self.in_thinking = True
+            return False
+        if self.in_thinking and token == self.think_end:
+            self._thinking.flush()
+            self.in_thinking = False
+            return False
+        return (self._thinking if self.in_thinking else self._answer).push(token)
+
+    def flush(self) -> None:
+        self._thinking.flush()
+        self._answer.flush()
+
+    # Ended by itself, not by a limit
+    @property
+    def stopped(self) -> bool:
+        return self._thinking.stopped or self._answer.stopped
+
+    @property
+    def thinking(self) -> str:
+        return self._thinking.text.strip()
+
+    @property
+    def content(self) -> str:
+        return self._answer.text.strip()
+
+
 # A conversation with one loaded Engine
 class ChatSession:
     def __init__(self, engine, mode: str = "raw", max_new_tokens: int = 512,
@@ -397,32 +464,14 @@ class ChatSession:
         self.history: list[dict] = []
         self.interrupted = False
         self.last_stats: dict = {}
-        self.stop_ids = self._stop_ids()
+        self.stop_ids = stop_token_ids(engine)
         self.max_context = getattr(engine.config, "max_position_embeddings", None) or 4096
-
-    # Every token that ends a reply
-    def _stop_ids(self) -> set[int]:
-        ids: set[int] = set()
-        sources = [getattr(self.engine.config, "eos_token_id", None), self.tokenizer.eos_token_id]
-        generation_config = _read_json(Path(self.tokenizer.name_or_path) / "generation_config.json")
-        sources.append(generation_config.get("eos_token_id"))
-        for source in sources:
-            ids.update(source if isinstance(source, list) else [source] if source is not None else [])
-        vocab = self.tokenizer.get_vocab()
-        ids.update(vocab[token] for token in END_TOKENS if token in vocab)
-        return ids
 
     # The conversation as token ids. Forgets the oldest turns when it gets too long.
     def build_ids(self) -> torch.Tensor:
         while True:
-            if self.mode == "chat":
-                messages = ([{"role": "system", "content": self.system}] if self.system else []) + self.history
-                ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_dict=False)
-            else:
-                text = RAW_HEADER + "".join(
-                    ("User: " if message["role"] == "user" else "Assistant: ") + message["content"].strip() + "\n"
-                    for message in self.history) + "Assistant:"
-                ids = self.tokenizer(text).input_ids
+            system = [{"role": "system", "content": self.system}] if self.system and self.mode == "chat" else []
+            ids = prompt_ids(self.tokenizer, system + self.history, self.mode)
             if len(ids) + self.max_new_tokens <= self.max_context or len(self.history) <= 1:
                 return torch.tensor([ids], device=self.engine.device)
             self.history = self.history[2:]  # one question and its answer

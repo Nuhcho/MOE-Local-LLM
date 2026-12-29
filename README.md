@@ -34,6 +34,10 @@ python main.py bench --store store/olmoe --budgets 0.15 0.3 0.5 --limit 4
 python chat.py
 python compare.py
 
+# Chat in a window, or run a local server for other programs (needs: pip install -e .[server])
+python main.py app
+python main.py serve --store store/olmoe-nf4   # OpenAI-style API at http://127.0.0.1:8765/v1
+
 # 5. How much does NF4 change the outputs? (KL divergence, top-1 agreement, perplexity)
 python main.py quality --store store/olmoe --store-b store/olmoe-nf4
 
@@ -75,6 +79,7 @@ Predictor → cache.prefetch([(layer, expert), ...])
 | `moeprefetch/generate.py` | `Engine`: tokenize, prefill, decode loop, metrics |
 | `moeprefetch/predictors/` | `none`, `frequency`, `prompt_profile`, `lookahead`, `combined` |
 | `moeprefetch/quant.py` | NF4 quantize / dequantize of expert records |
+| `moeprefetch/server.py`, `web/` | Local server and its chat window |
 | `moeprefetch/chat.py`, `compare.py` | Terminal chat; record-and-replay A/B comparison |
 | `bench/run_bench.py` | Predictor × budget sweep → table + CSV |
 | `bench/quant_quality.py` | Output difference between two stores (bf16 vs NF4) |

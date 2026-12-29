@@ -1902,3 +1902,39 @@ one dequant launch per layer instead of one per expert. Profiles from separate p
   ~1,600 launches per token (8 bf16 experts per layer, one at a time); a grouped expert matmul
   per layer would close the gap to plain transformers (21 vs 25 tok/s with every expert on the
   GPU). The ~45 µs CPU cost per `cudaMemcpyAsync` on Windows is the next cost for misses.
+
+## 16. The app: a local server and a web page (2026-12-29, #18, #19)
+
+**Decision:** a Python server (FastAPI) with a web page shown in a native window (pywebview).
+
+| Option | For | Against |
+|---|---|---|
+| **FastAPI + web page in pywebview** (chosen) | One language for everything around the engine, reuses `chat.py`; other tools can use the server too; Windows already has the browser part (WebView2) | The page and the server talk over HTTP, so the server has to be protected from other websites |
+| Same, in Tauri | Polished installers and updates | Adds Rust and a second process to start, watch and package |
+| PySide6 / Qt | No server needed | A large extra download, streaming Markdown is more work, nothing for other tools |
+| Page in the normal browser | Nothing to install | Doesn't feel like an app; closing the tab leaves the model loaded |
+
+The installer's size is decided by PyTorch with CUDA (gigabytes), not by any of these. Moving to Tauri
+later would keep the server and the page.
+
+**How it works** (`moeprefetch/server.py`)
+
+* **One worker thread** does everything with the model, in order: loading, replies, unloading. That is
+  also the queue. The web part stays free to answer `/api/stats` and `/api/stop` meanwhile.
+* **A reply** is a `Job`. Its text goes from the worker thread to the web part piece by piece. Stopping
+  sets a flag that is checked after every token; a caller that disconnects sets the same flag.
+* **Chats** reuse the KV cache (§6), so a follow-up message only reads what is new.
+* **Thinking** is sent as `reasoning_content`, apart from the answer. Send it back with the messages.
+* **Only this computer:** the server listens on 127.0.0.1 and refuses other host names and requests
+  from other websites' pages.
+* **Errors** end one reply, not the server. Running out of VRAM says so and suggests a smaller budget.
+
+| Address | What it does |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI chat format, with `stream`, `max_tokens`, `temperature` and `stop` |
+| `GET /v1/models`, `GET /health` | The loaded model |
+| `POST /api/load`, `POST /api/unload` | `{"store": "D:/store/qwen4-nf4"}`, optional budgets |
+| `POST /api/stop` | Stop one reply (`{"id": ...}`) or all of them (`{}`) |
+| `GET /api/stats` | Speed, memory, hit rate, recall, requests waiting |
+
+Not supported: tools, images, several replies at once.

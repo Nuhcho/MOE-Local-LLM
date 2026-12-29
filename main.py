@@ -27,6 +27,26 @@ def cmd_convert(args) -> None:
             tables_from=args.tables_from)
 
 
+# The local server: "serve" runs it alone, "app" opens a chat window with it
+def cmd_serve(args) -> None:
+    from moeprefetch.server import open_window, serve
+
+    if args.cmd == "app":
+        open_window(_load_request(args))
+    else:
+        serve(_load_request(args), args.port)
+
+
+def _load_request(args):
+    from moeprefetch.server import LoadRequest
+
+    if args.store is None:
+        return None  # choose a model later
+    return LoadRequest(store=args.store, predictor=args.predictor, gpu_expert_gb=args.gpu_expert_gb,
+                       host_expert_gb=args.host_expert_gb, kv_gpu_gb=args.kv_gpu_gb,
+                       resident_quant=args.resident_quant, device=args.device)
+
+
 # Check a store's files against the checksums saved by convert
 def cmd_verify(args) -> None:
     from moeprefetch.store import StoreError, verify_store
@@ -86,6 +106,20 @@ def main(argv=None) -> None:
     verify_parser = commands.add_parser("verify", help="check a store for damaged files (reads all of it)")
     verify_parser.add_argument("--store", required=True)
     verify_parser.set_defaults(fn=cmd_verify)
+
+    for name, text in (("serve", "local server with an OpenAI-style chat API"),
+                       ("app", "the same server with a chat window")):
+        server_parser = commands.add_parser(name, help=text)
+        server_parser.add_argument("--store", help="model to load at the start")
+        server_parser.add_argument("--predictor", default=DEFAULT_PREDICTOR)
+        server_parser.add_argument("--gpu-expert-gb", type=float, help="VRAM for experts (default: from free VRAM)")
+        server_parser.add_argument("--host-expert-gb", type=float, help="RAM for experts (default: from free RAM)")
+        server_parser.add_argument("--kv-gpu-gb", type=float, help="VRAM for the KV cache (default: no limit)")
+        server_parser.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT)
+        server_parser.add_argument("--device", default="auto")
+        if name == "serve":
+            server_parser.add_argument("--port", type=int, default=8765)
+        server_parser.set_defaults(fn=cmd_serve)
 
     generate_parser = commands.add_parser("generate", help="generate text with offloaded experts")
     generate_parser.add_argument("--store", required=True)

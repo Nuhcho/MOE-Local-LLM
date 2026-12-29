@@ -132,6 +132,17 @@ class Runtime:
         self.predicted.clear()
         self.predictor.begin_request(prompt)
 
+    # Forget a request that stopped halfway. Everything built during decoding is made again
+    # on the next request, because any of it may be half finished.
+    def abort(self) -> None:
+        self.cache.repair()
+        self.decoding = False
+        self.predicted.clear()
+        self.residuals.clear()
+        self._pending.clear()
+        self._stats_dirty, self._host_hits = False, 0
+        self._decoder = self._table_dec = self._stager = None
+
     # Function: reset_session
     # Params:
     #     none

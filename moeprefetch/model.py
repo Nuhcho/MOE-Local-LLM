@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -19,7 +20,7 @@ from .metrics import Metrics
 from .qlinear import PinnedEmbedding, QuantLinear, parse_spec, quant_targets, quantized_bytes
 from .moe_block import OffloadedExperts, OffloadedMoEBlock, Runtime
 from .predictors import ModelContext, Predictor, make_predictor
-from .store import ExpertStore
+from .store import ExpertStore, StoreError
 from .tables import load_tables
 
 
@@ -99,6 +100,38 @@ def _warn_if_vram_full(room_gb: float, used_gb: float) -> None:
                       stacklevel=3)
 
 
+# Reads only the header, which is enough to notice a cut-off file before loading anything
+def _check_resident_file(path: Path) -> None:
+    if not path.exists():
+        raise StoreError(f"{path} is missing")
+    try:
+        with safe_open(path, framework="pt"):
+            pass
+    except (SafetensorError, OSError, ValueError) as error:
+        raise StoreError(f"{path} is damaged: {error}") from error
+
+
+# index.json and config.json must describe the same model
+def _check_layout(layout, config, adapter) -> None:
+    pairs = {"hidden": (layout.hidden, config.hidden_size),
+             "intermediate": (layout.intermediate, adapter.intermediate),
+             "num_experts": (layout.num_experts, adapter.num_experts),
+             "moe_layers": (list(layout.moe_layers), list(adapter.moe_layers))}
+    for name, (stored, expected) in pairs.items():
+        if stored != expected:
+            raise StoreError(f"index.json and config.json don't match: {name} is {stored} in one and {expected} in the other")
+
+
+# Take a weight out of the loaded state, checking that it's there and has the right shape
+def _take(state: dict, name: str, shape: tuple) -> torch.Tensor:
+    if name not in state:
+        raise StoreError(f"resident.safetensors: {name} is missing")
+    weight = state.pop(name)
+    if tuple(weight.shape) != shape:
+        raise StoreError(f"resident.safetensors: {name} has shape {tuple(weight.shape)}, expected {shape}")
+    return weight
+
+
 # Function: load_offloaded_model
 # Params:
 #     store_dir (str | Path): a store made by `convert`.
@@ -146,8 +179,10 @@ def load_offloaded_model(
     room_gb = _vram_room_gb(device) if device.type == "cuda" else None
     store = ExpertStore(store_dir, bypass_page_cache=bypass_page_cache)
     layout = store.layout
+    _check_resident_file(store_dir / "resident.safetensors")
     config = AutoConfig.from_pretrained(store_dir)
     adapter = get_adapter(config)
+    _check_layout(layout, config, adapter)
     dtype = layout.torch_dtype
 
     # Build the skeleton first, without allocating anything (experts included).
@@ -216,10 +251,13 @@ def load_offloaded_model(
     state = load_file(str(store_dir / "resident.safetensors"))
     if resident_quant:
         for name in targets:
-            model.get_submodule(name).load(state.pop(name + ".weight"), state.pop(name + ".bias", None), device)
+            lin = model.get_submodule(name)
+            weight = _take(state, name + ".weight", (lin.out_features, lin.in_features))
+            lin.load(weight, state.pop(name + ".bias", None), device)
         if plain_head:
-            emb_w = state.pop("model.embed_tokens.weight")
-            lm_w = state.pop("lm_head.weight", None)
+            shape = (config.vocab_size, config.hidden_size)
+            emb_w = _take(state, "model.embed_tokens.weight", shape)
+            lm_w = _take(state, "lm_head.weight", shape) if "lm_head.weight" in state or not tied else None
             model.lm_head.load(emb_w if tied or lm_w is None else lm_w, None, device)
             model.model.embed_tokens.load(emb_w.to(dtype))
             del emb_w, lm_w

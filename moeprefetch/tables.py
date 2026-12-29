@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from .store import DTYPES
+from .store import DTYPES, StoreError, check_size
 
 
 class DiskEmbedding(nn.Module):
@@ -61,6 +61,14 @@ def load_tables(store_dir: Path) -> dict[str, DiskEmbedding]:
     meta_path = Path(store_dir) / "tables" / "tables.json"
     if not meta_path.exists():
         return {}
-    meta = json.loads(meta_path.read_text())
+    try:
+        meta = json.loads(meta_path.read_text())
+        for m in meta.values():
+            row_bytes = m["dim"] * torch.empty((), dtype=DTYPES[m["dtype"]]).element_size()
+            check_size(meta_path.parent / m["file"], m["rows"] * row_bytes)
+    except StoreError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise StoreError(f"{meta_path} is damaged: {error!r}") from error
     return {name: DiskEmbedding(meta_path.parent / m["file"], m["rows"], m["dim"], m["dtype"])
             for name, m in meta.items()}

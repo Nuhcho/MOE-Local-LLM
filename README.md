@@ -21,6 +21,7 @@ pip install -e ".[dev]"
 python main.py convert allenai/OLMoE-1B-7B-0924 --out store/olmoe
 #    ...or with 4-bit NF4 experts (~3.5x smaller than bf16, small quality loss)
 python main.py convert allenai/OLMoE-1B-7B-0924 --out store/olmoe-nf4 --quant nf4
+python main.py verify --store store/olmoe-nf4   # optional: look for damaged files
 
 # 2. Generate
 python main.py generate --store store/olmoe --predictor combined --gpu-expert-gb 3 --stats \

@@ -55,7 +55,7 @@ def run_predictor(args, predictor: str, convos: list[dict]) -> list[dict]:
                     workers=args.workers, bypass_page_cache=not args.page_cache)
     rows = []
     try:
-        session = ChatSession(engine, args.mode, args.max_new_tokens, 0.0)
+        session = ChatSession(engine, args.mode, args.max_new_tokens, 0.0, reuse=False)
         metrics, active = engine.metrics, engine.runtime.predictor
         for convo in convos:
             session.clear()

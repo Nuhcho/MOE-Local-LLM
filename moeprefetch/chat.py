@@ -386,13 +386,14 @@ class _Stream:
 # A conversation with one loaded Engine
 class ChatSession:
     def __init__(self, engine, mode: str = "raw", max_new_tokens: int = 512,
-                 temperature: float = 0.7, system: str | None = None):
+                 temperature: float = 0.7, system: str | None = None, reuse: bool = True):
         self.engine = engine
         self.tokenizer = engine.tokenizer
         self.mode = mode
         self.max_new_tokens = max_new_tokens
         self.temperature = temperature
         self.system = system
+        self.reuse = reuse  # keep the KV cache between messages, so only new text is read
         self.history: list[dict] = []
         self.interrupted = False
         self.last_stats: dict = {}
@@ -447,18 +448,38 @@ class ChatSession:
             old_handler = None
         try:
             self.engine.generate_ids(ids, self.max_new_tokens, self.temperature,
-                                     stop_at_eos=False, on_token=on_token, user_text=text)
+                                     stop_at_eos=False, on_token=on_token, user_text=text, reuse=self.reuse)
         finally:
             if old_handler is not None:
                 signal.signal(signal.SIGINT, old_handler)
         stream.flush()
         reply = stream.text.strip()
-        self.history.append({"role": "assistant", "content": reply})
+        self.history.append(self._reply_message(ids[0].tolist(), stream.ids, reply))
         tokens, decode_s, prefill_s, hits, lookups = (after - start for after, start in zip(
             (metrics.tokens, metrics.decode_s, metrics.prefill_s, metrics.device_hits, metrics.lookups), before))
         self.last_stats = {"tokens": tokens, "tok_s": tokens / decode_s if decode_s else 0.0, "prefill_s": prefill_s,
-                           "prompt_tokens": ids.shape[1], "hit_rate": hits / lookups if lookups else 0.0}
+                           "prompt_tokens": ids.shape[1],
+                           "reused_tokens": self.engine.reused_tokens, "hit_rate": hits / lookups if lookups else 0.0}
         return reply
+
+    # The reply as the chat template wants it: thinking and answer apart. Joined, the model would
+    # read its old thinking as part of the answer.
+    def _reply_message(self, prompt: list[int], tokens: list[int], reply: str) -> dict:
+        message = {"role": "assistant", "content": reply}
+        vocab = self.tokenizer.get_vocab()
+        start, end = vocab.get("<think>"), vocab.get("</think>")
+        if self.mode != "chat" or end is None:
+            return message
+
+        if tokens and tokens[0] == start:
+            tokens = tokens[1:]
+        elif prompt[-1] != start and end not in tokens:
+            return message  # no thinking in this reply
+        # Stopped while still thinking: there is no answer yet
+        cut = tokens.index(end) if end in tokens else len(tokens)
+        thinking, answer = (self.tokenizer.decode(part, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                            for part in (tokens[:cut], tokens[cut + 1 :]))
+        return {"role": "assistant", "reasoning_content": thinking.strip(), "content": answer.strip()}
 
     # Start a new conversation. The model stays loaded.
     def clear(self) -> None:
@@ -547,7 +568,8 @@ def repl(session: ChatSession, C: _Colors) -> None:
         stats = session.last_stats
         note = C.yellow("  [interrupted]") if session.interrupted else ""
         print(note + "\n" + C.dim(
-            f"[{stats['tokens']} tok | {stats['tok_s']:.1f} tok/s | prompt {stats['prompt_tokens']} tok "
+            f"[{stats['tokens']} tok | {stats['tok_s']:.1f} tok/s | prompt {stats['prompt_tokens']} tok, "
+            f"{stats['prompt_tokens'] - stats['reused_tokens']} new, "
             f"in {stats['prefill_s']:.1f}s | expert hit rate {stats['hit_rate']:.0%}]"))
 
 

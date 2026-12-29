@@ -8,9 +8,13 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer, DynamicCache
 
+from . import kv_reuse
 from .kv import StreamingKVCache
 from .model import load_offloaded_model
 from .predictors import PromptInfo
+
+
+SAVED_STATES = 4  # how many earlier messages a conversation with linear attention can go back to
 
 
 # Model, tokenizer and cache in one object: the easiest way to generate text
@@ -22,6 +26,9 @@ class Engine:
 
         # Model
         self.kv = None  # the current request's KV cache
+        self._kv_tokens: list[int] = []  # the tokens it holds, if the next request may reuse it
+        self._saved: list[kv_reuse.SavedState] = []  # see kv_reuse, oldest first
+        self.reused_tokens = 0  # prompt tokens the last request didn't have to read
         self.model, self.runtime, self.config = load_offloaded_model(store_dir, kv_gpu_gb=kv_gpu_gb, **kwargs)
         self.cache = self.runtime.cache
         self.metrics = self.cache.metrics
@@ -54,21 +61,54 @@ class Engine:
                                        chunk=self.kv_chunk, metrics=self.metrics)
         return self.kv
 
+    # The KV cache for a prompt that may continue the last one.
+    # Returns the cache, how many tokens it holds, and the next logits if the whole prompt is known.
+    def _reuse_kv(self, prompt: list[int]):
+        kv, tokens = self.kv, self._kv_tokens
+        if kv is None or not tokens:
+            return self.new_kv(), 0, None
+        # Read at least one token, to get logits
+        same = min(kv_reuse.common_prefix(tokens, prompt), len(prompt) - 1)
+
+        if kv_reuse.can_crop(kv):
+            if same == 0:
+                return self.new_kv(), 0, None
+            kv.crop(same - len(tokens))
+            return kv, same, None
+
+        if not kv_reuse.can_save(kv):
+            return self.new_kv(), 0, None
+        # Saved states that are still part of this conversation
+        self._saved = [saved for saved in self._saved
+                       if saved.tokens == prompt[: len(saved.tokens)]]
+        if same == len(tokens):
+            state = kv_reuse.save(kv, tokens, self.device)  # go on from the end
+        elif self._saved:
+            state = self._saved[-1]
+        else:
+            return self.new_kv(), 0, None
+        self.kv = kv_reuse.restore(self.config, kv, state)
+        length = len(state.tokens)
+        return self.kv, length, state.logits if length == len(prompt) else None
+
     # Free the current KV cache
     def close_kv(self) -> None:
         if isinstance(self.kv, StreamingKVCache):
             self.kv.close()
         self.kv = None
+        self._kv_tokens, self._saved = [], []
 
     # Generate token ids for a prompt. on_token(token) is called for each one and may return True to stop.
+    # reuse=True keeps the KV cache for the next request, which then only reads the tokens that differ.
     @torch.inference_mode()
     def generate_ids(self, input_ids: torch.Tensor, max_new_tokens: int = 128,
                      temperature: float = 0.0, stop_at_eos: bool = True, on_token=None,
-                     user_text: str | None = None) -> list[int]:
+                     user_text: str | None = None, reuse: bool = False) -> list[int]:
         if input_ids.shape[-1] == 0:
             raise ValueError("the prompt is empty: the model needs at least one token")
         try:
-            return self._generate_ids(input_ids, max_new_tokens, temperature, stop_at_eos, on_token, user_text)
+            return self._generate_ids(input_ids, max_new_tokens, temperature, stop_at_eos, on_token,
+                                      user_text, reuse)
         except BaseException:  # also Ctrl+C
             self._recover()
             raise
@@ -82,29 +122,41 @@ class Engine:
         self.runtime.abort()
 
     def _generate_ids(self, input_ids, max_new_tokens, temperature, stop_at_eos, on_token,
-                      user_text) -> list[int]:
+                      user_text, reuse) -> list[int]:
         metrics = self.metrics
 
         # Tokens that end the reply
         eos_ids = self.config.eos_token_id
         eos_ids = (set(eos_ids if isinstance(eos_ids, list) else [eos_ids])
                    if stop_at_eos and eos_ids is not None else set())
-        kv = self.new_kv()
+        # Start from the last request's cache if this prompt continues it
+        prompt = input_ids[0].tolist()
+        kv, start, logits = self._reuse_kv(prompt) if reuse else (self.new_kv(), 0, None)
+        self._kv_tokens = []  # not known again until this request is done
+        self.reused_tokens = start
+
         num_user_tokens = (len(self.tokenizer(user_text, add_special_tokens=False).input_ids)
                            if user_text else None)
 
-        self.runtime.begin_request(PromptInfo(input_ids.shape[-1], user_text, num_user_tokens))
+        self.runtime.begin_request(PromptInfo(len(prompt) - start, user_text, num_user_tokens))
 
         # Prefill
         start_time = time.perf_counter()
-        logits = self.model(input_ids=input_ids, past_key_values=kv, use_cache=True,
-                            logits_to_keep=1).logits[:, -1]
+        if logits is None:
+            logits = self.model(input_ids=input_ids[:, start:], past_key_values=kv, use_cache=True,
+                                logits_to_keep=1).logits[:, -1]
         self.cache.streams.synchronize()
         metrics.prefill_s += time.perf_counter() - start_time
         if logits.isnan().any():  # argmax would quietly turn this into wrong text
             raise RuntimeError("the model's output is NaN, so its store may be damaged. "
                                "Check it with: python main.py verify --store <store>")
         self.runtime.end_prefill()
+
+        # Linear attention can't go back later, so save its state now
+        if reuse and not kv_reuse.can_crop(kv) and kv_reuse.can_save(kv) and start < len(prompt):
+            saved = kv_reuse.save(kv, prompt, "cpu")
+            saved.logits = logits.clone()
+            self._saved = (self._saved + [saved])[-SAVED_STATES:]
 
         # Decode
         out: list[int] = []
@@ -127,6 +179,8 @@ class Engine:
         metrics.decode_s += time.perf_counter() - start_time
 
         metrics.tokens += len(out)
+        if reuse:
+            self._kv_tokens = prompt + out[:-1]  # the last token was never fed to the model
         return out
 
     # Logits after one more token. With CUDA graphs this returns a buffer that the next call overwrites,
@@ -163,8 +217,9 @@ class Engine:
             print()
         return self.tokenizer.decode(out, skip_special_tokens=True)
 
-    # New conversation: predictors forget what they kept across requests
+    # New conversation: drop the KV cache, and predictors forget what they kept across requests
     def reset_session(self) -> None:
+        self.close_kv()
         self.runtime.reset_session()
 
     # Free the graphs and buffers and stop the reader threads

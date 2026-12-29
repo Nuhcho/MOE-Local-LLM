@@ -778,6 +778,30 @@ spilled layers, nothing is streamed after the first step.
   a CSV column), `chat.py` and `compare.py` (both variants get the same budget, and the tables
   add KV rows).
 
+### Keeping the cache between messages (`kv_reuse.py`, #14)
+
+A chat sends the whole conversation with every message. With `generate_ids(..., reuse=True)`,
+which `ChatSession` uses, the engine remembers which tokens its cache holds and reads only what
+comes after the part that is the same.
+
+* **Normal attention:** one row per token, so the cache can go back to any token (`crop`).
+* **Linear attention (Qwen4):** a running state that can't be undone. `SavedState` copies it to
+  RAM (~65 MB) at the end of each prompt, for the last 4 messages. If the new prompt differs
+  inside the last reply, reading starts at the end of the message before it.
+* **From scratch:** after `/clear`, an error or Ctrl+C inside a step, when the oldest messages are
+  dropped at the context limit, and for cache types neither case covers.
+* **Thinking:** `ChatSession` stores a reply's thinking apart (`reasoning_content`), as the template
+  expects. Before, Qwen4 got its old thinking back as part of the answer.
+
+Rounding: reading tokens in one piece, in two pieces or one by one while decoding adds numbers in a
+different order, so logits aren't bitwise equal to rereading everything. That isn't new: over the same
+text, a reply that just goes on is as far from a full reread (Qwen4 KL 0.0089) as a reused cache is
+(0.0083). Restoring a `SavedState` is bitwise exact.
+
+| 10-turn chat, 120-token replies, time to read turn 10 (1,275 tokens on Qwen4) | rereading | reuse |
+|---|---|---|
+| Qwen4 NF4 | 4.0 s | 1.1 s |
+
 ---
 
 ## 11. Generation (`generate.py`)
@@ -787,7 +811,8 @@ spilled layers, nothing is streamed after the first step.
 `generate_ids` runs:
 
 1. `runtime.begin_request()`.
-2. One prefill pass over the prompt with a fresh KV cache from `new_kv()`: a `StreamingKVCache`
+2. One prefill pass over the prompt with a fresh KV cache from `new_kv()` (or, with `reuse=True`,
+   over the new tokens only, §10b): a `StreamingKVCache`
    (unlimited on CUDA, or with the `kv_gpu_gb` budget), or a `DynamicCache` off CUDA.
 3. `runtime.end_prefill()`, which switches to decode mode and prefetches the predictor's
    warm-up set.
@@ -1841,8 +1866,6 @@ one dequant launch per layer instead of one per expert. Profiles from separate p
 
 * **Dynamic mixed precision:** keep both bf16 and NF4 copies. Misses load the small NF4 copy,
   and hot experts are upgraded to bf16 in the background.
-* **KV-cache reuse across chat turns:** today every turn re-prefills the whole conversation.
-  A persistent `StreamingKVCache` per chat session would remove that.
 * **Shared VRAM pool:** shrink expert slots and grow the KV budget dynamically, instead of two
   fixed budgets.
 * **Lower predictor overhead:** done (#6 fused routers + one sync per layer, #8 stale heap

@@ -193,9 +193,8 @@ class Engine:
     #     logits = engine.decode_logits(logits.argmax(-1), kv)
     def decode_logits(self, nxt: torch.Tensor, kv) -> torch.Tensor:
         if self._step is None:
-            from .decode_step import DecodeStep, graphs_enabled, supported
-            ok = graphs_enabled(self.device) and supported(self.model, self.config) is None
-            self._step = DecodeStep(self.model, self.runtime, self.config, graphs=True) if ok else False
+            from .qwen4_step import make_step
+            self._step = make_step(self.model, self.runtime, self.config) or False
         if self._step:
             logits = self._step(nxt.view(1, 1), kv)
         else:

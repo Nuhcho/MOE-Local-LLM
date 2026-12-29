@@ -14,6 +14,7 @@ from .model import load_offloaded_model
 from .predictors import PromptInfo
 
 
+PROMPT_PIECE = 2048  # longer prompts are read in pieces of this many tokens, which caps the VRAM they need
 SAVED_STATES = 4  # how many earlier messages a conversation with linear attention can go back to
 
 
@@ -143,8 +144,9 @@ class Engine:
         # Prefill
         start_time = time.perf_counter()
         if logits is None:
-            logits = self.model(input_ids=input_ids[:, start:], past_key_values=kv, use_cache=True,
-                                logits_to_keep=1).logits[:, -1]
+            for piece in input_ids[:, start:].split(PROMPT_PIECE, dim=1):
+                logits = self.model(input_ids=piece, past_key_values=kv, use_cache=True,
+                                    logits_to_keep=1).logits[:, -1]
         self.cache.streams.synchronize()
         metrics.prefill_s += time.perf_counter() - start_time
         if logits.isnan().any():  # argmax would quietly turn this into wrong text

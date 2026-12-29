@@ -40,6 +40,8 @@ from .store import ExpertStore, aligned_empty, split_record
 
 Key = tuple[int, int]  # (layer, expert)
 
+STAGING_BYTES = 128 * 2**20  # VRAM that experts pass through while reading a prompt (stream_layer)
+
 
 # How many experts fit in a memory budget
 def slots_for_budget(gb: float, store: ExpertStore) -> int:
@@ -119,6 +121,10 @@ class ExpertCache:
         # Copy an expert the GPU read from RAM into VRAM, hoping it's reused (costs a second copy)
         self.promote_on_use = False
 
+        # Staging area for prompts, made at first use: two halves, and when compute was done with each
+        self.staging: torch.Tensor | None = None
+        self.staging_used = [None, None]
+
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="expert-io")
 
     # ---- public API -------------------------------------------------------
@@ -183,6 +189,57 @@ class ExpertCache:
         if self.dequant is not None:
             return split_record(self.dequant.dequantize_into(self.dev_buf[slot], self.scratch), self.layout)
         return split_record(self.dev_buf[slot], self.layout)
+
+    # Go through a layer's experts in batches, without touching the VRAM tier: those in VRAM first, then
+    # the others, copied from RAM into a small staging area. Yields lists of (expert, address).
+    # One half of the staging area fills while the other is being read.
+    def stream_layer(self, layer: int, experts: list[int]):
+        dev_base, dev_stride = self.dev_buf.data_ptr(), self.dev_buf.stride(0) * self.dev_buf.element_size()
+        resident, missing = [], []
+        for expert in experts:
+            slot = self.dev_lru.get((layer, expert))
+            if slot is None:
+                missing.append(expert)
+            else:
+                self.streams.compute_waits_for(self.dev_ready[slot])
+                resident.append((expert, dev_base + slot * dev_stride))
+        self.metrics.device_hits += len(resident)
+        self.metrics.host_hits += len(missing)
+
+        payload = self.layout.payload_bytes
+        if missing and self.staging is None:
+            half = max(1, min(32, STAGING_BYTES // (2 * payload)))
+            stride = (payload + 15) // 16 * 16
+            self.staging = torch.empty((2, half, stride), dtype=torch.uint8, device=self.device)
+            self.staging_used = [None, None]
+
+        # Start the first copies before the resident experts are launched
+        batches = []
+        if missing:
+            half = self.staging.shape[1]
+            batches = [missing[start : start + half] for start in range(0, len(missing), half)]
+        copied = self._stage(layer, batches[0], 0) if batches else None
+        if resident:
+            yield resident
+        for index, batch in enumerate(batches):
+            side = index % 2
+            current = copied
+            if index + 1 < len(batches):
+                copied = self._stage(layer, batches[index + 1], 1 - side)
+            self.streams.compute_waits_for(current)
+            base, stride = self.staging[side].data_ptr(), self.staging.stride(1)
+            yield [(expert, base + place * stride) for place, expert in enumerate(batch)]
+            self.staging_used[side] = self.streams.record_on_compute()
+
+    # Copy experts from RAM into one half of the staging area. Returns the copy's event.
+    def _stage(self, layer: int, batch: list[int], side: int):
+        payload = self.layout.payload_bytes
+        with self.streams.copy_context():
+            self.streams.copy_waits_for(self.staging_used[side])
+            for place, expert in enumerate(batch):
+                row = self.host_buf[self.host_lru[layer, expert]]
+                self.staging[side, place, :payload].copy_(row[:payload], non_blocking=True)
+            return self.streams.record_on_copy()
 
     # Like get(), but returns the slot and leaves the expert packed (LayerDecoder unpacks it itself)
     def get_slot(self, key: Key) -> int:
@@ -336,7 +393,7 @@ class ExpertCache:
         self.store.close()
         # Drop the big buffers now: the model, runtime and cache point at each other, so waiting for
         # the garbage collector would keep the pinned RAM
-        self.dev_buf = self.host_buf = self.scratch = None
+        self.dev_buf = self.host_buf = self.scratch = self.staging = None
 
     # ---- internals ----------------------------------------------------------
 

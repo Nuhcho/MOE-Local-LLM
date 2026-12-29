@@ -1772,6 +1772,31 @@ some values differ in their last bit from a forward with a growing cache. With t
 logits are bitwise equal. Over the same 16 tokens the effect is KL 0.0003, against 0.0075 for the
 fused NF4 kernels.
 
+### Reading prompts (2026-12-29)
+
+Reading 1,000 tokens on Qwen4 took 3.6 s. The GPU computed for 0.7 s of it and copied for 0.55 s; the
+rest was Python launching ~110,000 operations, about 13 for each of 8,149 experts. All of those experts
+were copied too: a prompt walks through the layers in order, so with room for a third of them the least
+recently used one was always the next one needed.
+
+* **`BatchDecoder`:** a *job* is one expert and up to 64 (or 16) of the tokens routed to it. One kernel
+  runs gate and up for all jobs, a second one down, both unpacking the 4-bit weights as they multiply.
+  Outputs are stored per token in expert order and added up like before.
+* **`ExpertCache.stream_layer`:** experts in VRAM run first, where they are. The others are copied from
+  RAM into one half of a 128 MB staging area while the GPU works on the other half. The VRAM tier isn't
+  touched. Needs every expert in RAM; otherwise experts go through VRAM slots as before.
+* **Pieces:** prompts longer than 2,048 tokens are read piece by piece, which caps the VRAM.
+
+| Reading time, 5 GB of experts in VRAM | 20 tokens | 100 | 1,000 | 2,000 |
+|---|---|---|---|---|
+| Qwen4 NF4, before | 0.86 s | 2.11 s | 4.06 s | 5.04 s |
+| Qwen4 NF4, after | 0.27 s | 0.40 s | 0.82 s | 1.35 s |
+| Qwen1.5 NF4, before | 0.33 s | 0.59 s | 0.67 s | 0.73 s |
+| Qwen1.5 NF4, after | 0.12 s | 0.16 s | 0.26 s | 0.40 s |
+
+Weights and outputs are rounded where the unpacked path rounds them; only the order of the sums differs.
+Against bf16 on Qwen1.5 (192 tokens): KL 0.0245, and 0.0238 with the unpacked path; top-1 94.3% for both.
+
 ### Host-only staging for far guesses (2026-12-25, #7)
 
 `lookahead:depth=2` guesses two MoE layers ahead. Before, every guess took a VRAM slot at once

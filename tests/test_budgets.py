@@ -91,6 +91,13 @@ def test_host_budget_without_psutil(machine, monkeypatch):
     assert host == HOST_FALLBACK_GB
 
 
+def test_warns_only_when_vram_is_nearly_full(recwarn):
+    model._warn_if_vram_full(room_gb=10.8, used_gb=8.5)
+    assert not recwarn
+    with pytest.warns(UserWarning, match="nearly full"):
+        model._warn_if_vram_full(room_gb=10.8, used_gb=10.2)
+
+
 def test_shared_memory_devices_unchanged():
     for device in (torch.device("cpu"), torch.device("mps")):
         assert default_budgets(device, fake_store(23.2, 3.46)) == (4.0, 1.0)

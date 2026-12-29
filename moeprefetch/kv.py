@@ -93,57 +93,39 @@ class StreamingKVCache(Cache):
         self.stage_ready = [None, None]  # copy-finished events
         self.staged = [None, None]  # which layer each staging buffer currently holds in full
 
-    # Function: _alloc
-    # Params:
-    #     host (bool): pinned host memory (True) or device memory (False).
-    # Returns:
-    #     (K, V) Tensors [B, Hkv, cap, D].
-    # Description:
-    #     Allocates one layer's K/V buffers at the current capacity.
-    # Usage:
-    #     self.dev[l] = self._alloc(host=False)
+    # Allocate one layer's key and value buffers, in pinned RAM or in VRAM
     def _alloc(self, host: bool):
         B, H, D, dtype = self.shape
-        if host:
-            mk = lambda: torch.empty((B, H, self.cap, D), dtype=dtype, pin_memory=self.streams.pin())  # noqa: E731
-        else:
-            mk = lambda: torch.empty((B, H, self.cap, D), dtype=dtype, device=self.device)  # noqa: E731
-        return mk(), mk()
+        size = (B, H, self.cap, D)
 
-    # Function: per_layer_bytes
-    # Params:
-    #     none
-    # Returns:
-    #     int: bytes of one layer's K+V buffers = 2 · B · Hkv · cap · D · s.
-    # Description:
-    #     The unit the budget is measured in.
-    # Usage:
-    #     kv.per_layer_bytes()
+        if host:
+            pin = self.streams.pin()
+            K = torch.empty(size, dtype=dtype, pin_memory=pin)
+            V = torch.empty(size, dtype=dtype, pin_memory=pin)
+        else:
+            K = torch.empty(size, dtype=dtype, device=self.device)
+            V = torch.empty(size, dtype=dtype, device=self.device)
+        return K, V
+
+    # Size of one layer's keys and values together
     def per_layer_bytes(self) -> int:
         if self.shape is None:
             return 0
         B, H, D, dtype = self.shape
         return 2 * B * H * self.cap * D * torch.empty((), dtype=dtype).element_size()
 
-    # Function: _grow
-    # Params:
-    #     need (int): tokens the buffers must hold after this step.
-    # Returns:
-    #     None
-    # Description:
-    #     cap = ceil(need / chunk) · chunk. Recomputes n_gpu = min(old n_gpu, plan_gpu_layers(...))
-    #     for the new cap, moves newly spilled layers device -> host, and reallocates every
-    #     buffer at the new cap, keeping the first `length` tokens. Waits for all pending
-    #     copies first; growth happens once per `chunk` tokens.
-    # Usage:
-    #     internal; from begin_step
+    # Make every buffer big enough for `need` tokens.
+    # Layers that no longer fit in VRAM move to RAM and stay there.
     def _grow(self, need: int) -> None:
-        self.streams.synchronize()
+        self.streams.synchronize()  # no copy may still be using the old buffers
         self.version = next(_buffer_gen)  # new buffers: recorded graphs must not reuse old addresses
+
+        # New size
         old_cap = self.cap
-        self.cap = -(-need // self.chunk) * self.chunk  # ceil(need / chunk) * chunk
+        self.cap = -(-need // self.chunk) * self.chunk  # round up to a whole chunk
         n_gpu = min(self.n_gpu, plan_gpu_layers(self.num_layers, self.per_layer_bytes(), self.budget))
 
+        # New buffers with the old tokens copied in
         def moved(old, host):
             new = self._alloc(host)
             if old is not None:
@@ -154,111 +136,88 @@ class StreamingKVCache(Cache):
         for l in range(self.num_layers):
             if l < n_gpu:
                 self.dev[l] = moved(self.dev[l], host=False)
-            else:  # spilled: from the device (newly spilled) or from its old host buffer
+            else:
+                # In VRAM until now, or already in RAM
                 old = self.dev[l] if self.dev[l] is not None else self.host[l]
                 self.dev[l] = None
                 self.host[l] = moved(old, host=True)
         self.n_gpu = n_gpu
+
+        # Staging, only needed when some layers live in RAM
         spilled = n_gpu < self.num_layers
         self.staging = [self._alloc(False), self._alloc(False)] if spilled else [None, None]
         self.staged = [None, None]
         self.stage_ready = [None, None]
         if spilled:
-            self.streams.synchronize()  # host copies above were plain; make them visible
+            self.streams.synchronize()  # the copies to RAM must finish before anyone reads them
 
-    # Function: begin_step
-    # Params:
-    #     t (int): tokens in this forward step.
-    #     k (Tensor [B, Hkv, t, D]): layer 0's new keys (gives shapes on the first step).
-    # Returns:
-    #     None
-    # Description:
-    #     Called when layer 0 updates. Grows the buffers if n + t > cap, counts the step in
-    #     the metrics, and starts streaming the first spilled layer so it is ready by the time
-    #     its attention runs.
-    # Usage:
-    #     internal; from update_layer(0, ...)
+    # Start of a forward step (called by layer 0)
     def begin_step(self, t: int, k: torch.Tensor) -> None:
+        # The first step tells us the shapes
         if self.shape is None:
             B, H, _, D = k.shape
             self.shape = (B, H, D, k.dtype)
+
         need = self.layers[0].length + t
         if need > self.cap:
             self._grow(need)
+
+        # Metrics
         m = self.metrics
         m.kv_steps += 1
         m.kv_spilled_layer_steps += self.num_layers - self.n_gpu
+
+        # Start on the first layer in RAM now, so it's ready when its turn comes
         if self.n_gpu < self.num_layers:
             self._prefetch(self.n_gpu)
 
-    # Function: _slot
-    # Params:
-    #     layer (int): a spilled layer.
-    # Returns:
-    #     int: its staging buffer, (layer - n_gpu) mod 2.
-    # Description:
-    #     Consecutive spilled layers alternate between the two staging buffers.
-    # Usage:
-    #     internal
+    # Which staging buffer a layer uses (layers in RAM take turns)
     def _slot(self, layer: int) -> int:
         return (layer - self.n_gpu) % 2
 
-    # Function: _prefetch
-    # Params:
-    #     layer (int): a spilled layer.
-    # Returns:
-    #     None
-    # Description:
-    #     Copies host[layer][..., :n, :] into its staging buffer on the copy stream, after
-    #     everything already queued on the compute stream (the buffer's previous user, two
-    #     spilled layers back, must be done reading it). Skipped if the buffer already holds
-    #     that layer in full. Counts 2 · B · Hkv · n · D · s bytes.
-    # Usage:
-    #     internal
+    # Copy a layer's tokens from RAM into its staging buffer, in the background
     def _prefetch(self, layer: int) -> None:
         slot = self._slot(layer)
-        if self.staged[slot] == layer:
+        if self.staged[slot] == layer:  # already there
             return
+
         n = self.layers[layer].length
         st = self.streams
+
+        # The layer that used this buffer before must be done reading it
         ev = st.record_on_compute()
         with st.copy_context():
             st.copy_waits_for(ev)
             for src, dst in zip(self.host[layer], self.staging[slot]):
                 dst[..., :n, :].copy_(src[..., :n, :], non_blocking=st.cuda)
             self.stage_ready[slot] = st.record_on_copy()
+
         self.staged[slot] = layer
         self.metrics.kv_bytes_h2d += 2 * self.host[layer][0][..., :n, :].numel() * self.host[layer][0].element_size()
 
-    # Function: update_layer
-    # Params:
-    #     layer (int): decoder layer index.
-    #     k, v (Tensor [B, Hkv, t, D]): new keys and values.
-    # Returns:
-    #     (keys, values) (Tensor [B, Hkv, n + t, D]): views of the layer's (or staging) buffers.
-    # Description:
-    #     Resident layer: write [n, n+t) into its device buffers.
-    #     Spilled layer: wait for its staging copy, write [n, n+t) into the staging buffers,
-    #     queue the same tokens staging -> host on the copy stream (so the host copy stays
-    #     complete), and start streaming the next spilled layer into the other buffer.
-    # Usage:
-    #     called by KVLayer.update
+    # Add a layer's new keys and values, and return everything cached for it so far
     def update_layer(self, layer: int, k: torch.Tensor, v: torch.Tensor):
-        t = k.shape[-2]
+        t = k.shape[-2]  # new tokens
         if layer == 0:
             self.begin_step(t, k)
         lay = self.layers[layer]
-        n = lay.length
+        n = lay.length  # tokens cached before this step
+
+        # Find the layer's buffers
         if layer < self.n_gpu:
             K, V = self.dev[layer]
         else:
             st = self.streams
             slot = self._slot(layer)
-            self._prefetch(layer)  # no-op if already streamed
+            self._prefetch(layer)  # does nothing if already streamed
             st.compute_waits_for(self.stage_ready[slot])
             K, V = self.staging[slot]
+
+        # Write the new tokens after the old ones
         K[..., n : n + t, :].copy_(k)
         V[..., n : n + t, :].copy_(v)
+
+        # Layer in RAM: save the new tokens there too, once they are written above
         if layer >= self.n_gpu:
             ev = st.record_on_compute()
             with st.copy_context():
@@ -266,22 +225,17 @@ class StreamingKVCache(Cache):
                 for src, dst in zip((K, V), self.host[layer]):
                     dst[..., n : n + t, :].copy_(src[..., n : n + t, :], non_blocking=st.cuda)
             self.metrics.kv_bytes_d2h += 2 * k.numel() * k.element_size()
+
+            # Start on the next layer, using the other buffer
             if layer + 1 < self.num_layers:
                 self._prefetch(layer + 1)
+
         lay.length = n + t
         return K[..., : n + t, :], V[..., : n + t, :]
 
-    # Function: close
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Waits for pending copies and drops every buffer (frees VRAM and pinned RAM).
-    # Usage:
-    #     kv.close()
+    # Free all buffers, in VRAM and RAM
     def close(self) -> None:
-        self.streams.synchronize()
+        self.streams.synchronize()  # wait for copies that still use them
         self.version = next(_buffer_gen)
         self.dev = [None] * self.num_layers
         self.host = [None] * self.num_layers

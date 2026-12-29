@@ -37,6 +37,7 @@ GROUP = 64  # NF4 group size, as for the experts
 # "int8,shared=nf4" sit in between: the user's choice. The library default stays None (bf16).
 DEFAULT_RESIDENT_QUANT = "int8"
 NF4_TILE = (4, 256, 1, 3)  # grouped NF4 GEMV: rows per program, pairs per step, warps, stages (~300 GB/s; int8 ~410)
+INT8_BLOCK = 2**24  # weights quantized to int8 at a time while loading (64 MB in fp32)
 LM_CHUNK = 32768  # exact int8 path: rows dequantized at a time (lm_head would be 0.6 GB at once)
 
 if nf4_kernel.triton is not None:
@@ -183,6 +184,23 @@ def can_quantize(shape, mode: str) -> bool:
     return mode == "int8" or (k % 2 == 0 and (n * k) % GROUP == 0)
 
 
+# Quantize to int8 with one scale per row, a block of rows at a time.
+# A whole lm_head at once needs several fp32 copies (6.6 GB for Qwen4), which overflows VRAM.
+def _int8_quantize(weight: torch.Tensor, device) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = weight.shape
+    codes = torch.empty((rows, cols), dtype=torch.int8, device=device)
+    scales = torch.empty(rows, dtype=torch.float32, device=device)
+
+    step = max(1, INT8_BLOCK // cols)
+    for a in range(0, rows, step):
+        w = weight[a : a + step].to(device).float()
+        scale = w.abs().amax(dim=1) / 127.0
+        scale = torch.where(scale == 0, torch.ones_like(scale), scale)  # all-zero rows
+        codes[a : a + step] = torch.round(w / scale[:, None]).clamp_(-127, 127).to(torch.int8)
+        scales[a : a + step] = scale
+    return codes, scales
+
+
 class QuantLinear(nn.Module):
     """A Linear whose weight is stored quantized (see the module docstring)."""
 
@@ -214,19 +232,14 @@ class QuantLinear(nn.Module):
     # Returns:
     #     QuantLinear: self.
     # Description:
-    #     Quantizes on `device` (one weight at a time, so the bf16 copy is short-lived).
+    #     Quantizes on `device`, one weight at a time; int8 also goes in blocks of rows.
     def load(self, weight: torch.Tensor, bias, device) -> "QuantLinear":
         self.dtype = weight.dtype
-        w = weight.to(device)
         if self.mode == "nf4":
-            self.codes, self.scales = nf4_quantize(w, GROUP)
+            self.codes, self.scales = nf4_quantize(weight.to(device), GROUP)
             self.levels, self.table = NF4.to(device), _pair_table(device)
         else:
-            wf = w.float()
-            scale = wf.abs().amax(dim=1) / 127.0
-            scale = torch.where(scale == 0, torch.ones_like(scale), scale)
-            self.codes = torch.round(wf / scale[:, None]).clamp_(-127, 127).to(torch.int8)
-            self.scales = scale
+            self.codes, self.scales = _int8_quantize(weight, device)
         self.bias = None if bias is None else bias.to(device=device, dtype=self.dtype)
         return self
 

@@ -243,9 +243,13 @@ class Engine:
     # Returns:
     #     None
     # Description:
-    #     Stops the reader threads and frees the expert and KV buffers (see ExpertCache.close).
+    #     Frees the recorded graphs, the KV buffers and the expert buffers, and stops the
+    #     reader threads (see ExpertCache.close).
     # Usage:
     #     engine.close()   # when done
     def close(self) -> None:
+        if self._step:
+            self._step.close()
+        self._step = None
         self.close_kv()
         self.cache.close()

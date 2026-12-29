@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import gc
 import os
 import sys
+from contextlib import contextmanager
 
 import torch
 from transformers.masking_utils import create_causal_mask
@@ -45,6 +47,20 @@ def _mlp(layer):
     return layer.mlp if hasattr(layer, "mlp") else layer.block_sparse_moe
 
 
+# Record a graph with automatic garbage collection paused.
+# Freeing another model's old graphs during a recording makes CUDA abort it.
+@contextmanager
+def _recording(graph, pool):
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
+            yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 class _Graph:
     """A function of fixed-address inputs, recorded on first use and replayed afterwards."""
 
@@ -83,7 +99,7 @@ class _Graph:
                     self.fn()
                 torch.cuda.current_stream().wait_stream(side)
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=self.pool or o.pool, capture_error_mode="thread_local"):
+                with _recording(g, self.pool or o.pool):
                     self.out = self.fn()
                 self.graph = g
             finally:
@@ -154,6 +170,22 @@ class DecodeStep:
         self.tg_fin: dict = {}  # MoE layer -> (topi, queued, residual) static tensors of the token graph
         self.sf_all = False  # the last per-layer token ran every MoE layer sync-free (graph C)
         self.tg_captures = 0
+
+    # Free the recorded graphs and their VRAM. The step can't be used afterwards.
+    def close(self) -> None:
+        # The GPU may still be running them
+        if self.graphs:
+            torch.cuda.synchronize()
+
+        # Graphs
+        self.pre = self.post = self.exp = self.gss = []
+        self.stg = {}
+        self.head = self.tg = None
+
+        # Their outputs
+        self.b_out = self.attn_in = self.x_in = []
+        self.tg_fin = {}
+        self.cos_sin = self.tg_out = None
 
     # Function: _residual_add
     # Params:
@@ -435,7 +467,7 @@ class DecodeStep:
         prof, rt.profile = rt.profile, False
         g = torch.cuda.CUDAGraph()
         try:
-            with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle(), capture_error_mode="thread_local"):
+            with _recording(g, torch.cuda.graph_pool_handle()):
                 self.tg_out = self._token_body(kv, st, full)
         finally:
             rt.profile = prof

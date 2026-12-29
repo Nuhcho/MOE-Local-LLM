@@ -24,11 +24,7 @@ def _new_kv(config, device, kind):
     return StreamingKVCache(config.num_hidden_layers, torch.device(device), budget_gb=0.0, chunk=4)
 
 
-# Function: _decode
-# Params:
-#     use_step (bool): decode with DecodeStep (graphs as given) instead of model(...).
-# Returns:
-#     Tensor [steps + 1, vocab]: the prefill logits, then each decode step's logits.
+# Prefill, then `steps` greedy tokens through model() or DecodeStep. Returns the logits.
 def _decode(store, device, predictor, use_step, graphs=False, kv_kind="dynamic", steps=6):
     model, runtime, config = _load(store, device, predictor)
     ids = torch.randint(3, 128, (1, 12), generator=torch.Generator().manual_seed(1)).to(device)
@@ -39,13 +35,13 @@ def _decode(store, device, predictor, use_step, graphs=False, kv_kind="dynamic",
     step = DecodeStep(model, runtime, config, graphs=graphs) if use_step else None
     got = [logits]
     for _ in range(steps):
-        nxt = got[-1].argmax(-1).view(1, 1)
+        next_token = got[-1].argmax(-1).view(1, 1)
         if step:
-            got.append(step(nxt, kv).clone())
+            got.append(step(next_token, kv).clone())
         else:
-            got.append(model(input_ids=nxt, past_key_values=kv, use_cache=True).logits[:, -1])
+            got.append(model(input_ids=next_token, past_key_values=kv, use_cache=True).logits[:, -1])
     if step and graphs:
-        assert all(g.graph is not None for g in step.pre + step.post) and step.head.graph is not None
+        assert all(graph.graph is not None for graph in step.pre + step.post) and step.head.graph is not None
     runtime.cache.close()
     return torch.stack(got)
 
@@ -89,7 +85,7 @@ def test_graph_step_matches_forward_bf16(tiny, tmp_path):
     convert(str(tmp_path / "hf"), store, dtype="bfloat16", log=lambda *_: None)
     calls = []
     real = fused_ops.rope_qk
-    fused_ops.rope_qk = lambda *a: calls.append(1) or real(*a)
+    fused_ops.rope_qk = lambda *args: calls.append(1) or real(*args)
     try:
         expected = _decode(store, "cuda", "none", use_step=False, steps=8)
         got = _decode(store, "cuda", "none", use_step=True, graphs=True, steps=8)
@@ -115,15 +111,16 @@ def test_engine_uses_graphs_and_env_turns_them_off(tiny, monkeypatch):
     from moeprefetch.generate import Engine
 
     _, _, store = tiny
-    outs = []
+    outputs = []
     for env in ("", "1"):
         monkeypatch.setenv("MOE_NO_GRAPHS", env)
-        e = Engine.__new__(Engine)  # no tokenizer in the tiny store: build the parts by hand
-        e.kv_gpu_gb, e.kv_chunk, e.kv, e._step = None, 256, None, None
-        e.model, e.runtime, e.config = _load(store, "cuda", "none")
-        e.cache, e.metrics, e.device = e.runtime.cache, e.runtime.cache.metrics, e.runtime.cache.device
+        engine = Engine.__new__(Engine)  # no tokenizer in the tiny store: build the parts by hand
+        engine.kv_gpu_gb, engine.kv_chunk, engine.kv, engine._step = None, 256, None, None
+        engine.model, engine.runtime, engine.config = _load(store, "cuda", "none")
+        engine.cache = engine.runtime.cache
+        engine.metrics, engine.device = engine.cache.metrics, engine.cache.device
         ids = torch.randint(3, 128, (1, 12), generator=torch.Generator().manual_seed(1)).cuda()
-        outs.append(e.generate_ids(ids, 8, stop_at_eos=False))
-        assert bool(e._step) == (env == "")
-        e.cache.close()
-    assert outs[0] == outs[1]
+        outputs.append(engine.generate_ids(ids, 8, stop_at_eos=False))
+        assert bool(engine._step) == (env == "")
+        engine.cache.close()
+    assert outputs[0] == outputs[1]

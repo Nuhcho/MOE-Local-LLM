@@ -4,10 +4,9 @@ PyTorch's attention for one query token runs one thread block per head, so on Qw
 it uses 16 of the GPU's 56 SMs and each walks the whole context alone: ~124 us per layer at 3k
 tokens (~3 ms per token), ~2x the time to read the KV cache once. Here each head's context is
 cut into SPLITS chunks of whole BS-token tiles (3k: 58 us per layer, ~420 GB/s; 8k: 317 -> 145):
-
     program (h, s): online softmax over chunk s of head h (fp32), writes its partial max m_s,
-            sum l_s = Σ exp(score - m_s) and acc_s = Σ exp(score - m_s) · v
-    combine: M = max_s m_s,  out = Σ_s exp(m_s - M) acc_s / Σ_s exp(m_s - M) l_s
+            sum l_s = sum of exp(score - m_s) and acc_s = sum of exp(score - m_s) * v
+    combine: M = max of m_s,  out = sum of exp(m_s - M) * acc_s / sum of exp(m_s - M) * l_s
 
 One launch: each program bumps a per-head counter after writing its partials, and the program
 that finds itself last does the combine (and resets the counter). The combine always runs over
@@ -21,7 +20,7 @@ with at least MIN_TOKENS of context use the kernel (SDPA is faster below that); 
 (prefill, fp32, masks, batch > 1) calls HF's sdpa function unchanged, so the fp32 equivalence
 tests are untouched. The offloaded model and DecodeStep call the same function, which keeps
 DecodeStep == model() bitwise. Not bitwise equal to SDPA (another summation order, like the
-fused NF4 decode; a deliberate exception, user decision 2026-12-22). On by default;
+fused NF4 decode; a deliberate exception). On by default;
 MOE_NO_DECODE_ATTN=1 turns it off.
 """
 
@@ -39,95 +38,90 @@ except Exception:  # no Triton: SDPA everywhere
     triton = None
 
 AVAILABLE = triton is not None
-# Qwen NF4 at 3k context: 106 -> 127 tok/s (2026-12-22). MOE_NO_DECODE_ATTN=1: SDPA everywhere.
-ENABLED = AVAILABLE and os.environ.get("MOE_NO_DECODE_ATTN", "") in ("", "0")
+ENABLED = AVAILABLE and os.environ.get("MOE_NO_DECODE_ATTN", "") in ("", "0")  # off: SDPA everywhere
 BS = 64  # tokens per tile
-TARGET_PROGRAMS = 128  # ~2 programs per SM on a 56-SM card (more made no difference at 1k-8k)
-MIN_TOKENS = 768  # shorter contexts keep SDPA: faster there (RTX 4070 SUPER, Qwen: 25 vs 38 us at 512)
-# the token graph (#32, DecodeStep's one graph per token; MOE_NO_TOKEN_GRAPH=1 turns it off) needs
-# this kernel at every length, since SDPA can't be replayed at a new length; model() uses it too,
-# to stay bitwise equal. End to end that costs nothing at short contexts (Qwen NF4, per-layer
-# path: 150.0 vs 148.2 tok/s with SDPA below 768 tokens)
+TARGET_PROGRAMS = 128  # about 2 programs per compute unit on an RTX 4070 SUPER
+MIN_TOKENS = 768  # below this many tokens SDPA is faster
+
+# The token graph (#32) needs this kernel at every length, since SDPA can't be replayed at a new
+# one. model() then uses it at every length too, to stay bitwise equal.
 TOKEN_GRAPH = os.environ.get("MOE_NO_TOKEN_GRAPH", "") in ("", "0")
 if TOKEN_GRAPH:
     MIN_TOKENS = 1
 NAME = "moe_decode"
 
 if triton is not None:
-
-    # n and chunk change every token: no value specialization, or Triton compiles new variants
-    # mid-generation (seen as 96 -> 126 tok/s over three runs while its disk cache filled)
+    # Attention of one head over one split of the context. With one split it writes the output, with
+    # more the last split of a head to finish combines them all.
+    # The length is *n_ptr + n_add. It changes every token, so Triton must not compile it in
+    # (do_not_specialize), and reading it from GPU memory lets a recorded graph work at any length.
     @triton.jit(do_not_specialize=["n_add"])
-    def _attn_part(q_ptr, k_ptr, v_ptr, out_ptr, part_ptr, cnt_ptr, n_ptr, n_add, scale, k_sh, k_st, v_sh, v_st,
+    def _attn_part(q_ptr, k_ptr, v_ptr, out_ptr, part_ptr, done_ptr, n_ptr, n_add, scale, k_head_stride,
+                   k_token_stride, v_head_stride, v_token_stride,
                    GROUP: tl.constexpr, D: tl.constexpr, BS: tl.constexpr, SPLITS: tl.constexpr):
-        # program (h, s): softmax(scale · K q_h) V over tokens [s·chunk, min((s+1)·chunk, n)) of kv
-        # head h // GROUP; one split writes the output, more write (m, l, acc) and the last one
-        # of head h to finish combines them (_combine). n = *n_ptr + n_add: the eager path passes
-        # n in n_add (n_ptr -> 0), the token graph (#32) the position buffer + 1, so a recorded
-        # graph works at any length; chunk = whole tiles per split, from n.
-        n = tl.load(n_ptr).to(tl.int32) + n_add
-        chunk = tl.cdiv(n, SPLITS * BS) * BS
-        h = tl.program_id(0)
-        sp = tl.program_id(1)
-        hk = h // GROUP
-        d = tl.arange(0, D)
-        t = tl.arange(0, BS)
-        q = tl.load(q_ptr + h * D + d).to(tl.float32)
-        m = tl.max(tl.full((BS,), float("-inf"), tl.float32), axis=0)
-        l = tl.sum(tl.zeros((BS,), tl.float32), axis=0)
-        acc = tl.zeros((D,), tl.float32)
-        lo = sp * chunk
-        hi = tl.minimum(lo + chunk, n)
-        for b in range(lo, hi, BS):
-            pos = b + t
-            valid = pos < hi
-            k = tl.load(k_ptr + hk * k_sh + pos[:, None] * k_st + d[None, :], mask=valid[:, None], other=0.0)
-            s = tl.sum(k.to(tl.float32) * q[None, :], axis=1) * scale
-            s = tl.where(valid, s, float("-inf"))
-            mn = tl.maximum(m, tl.max(s, axis=0))
-            p = tl.exp(s - mn)
-            a = tl.exp(m - mn)
-            v = tl.load(v_ptr + hk * v_sh + pos[:, None] * v_st + d[None, :], mask=valid[:, None], other=0.0)
-            l = l * a + tl.sum(p, axis=0)
-            acc = acc * a + tl.sum(p[:, None] * v.to(tl.float32), axis=0)
-            m = mn
+        length = tl.load(n_ptr).to(tl.int32) + n_add
+        chunk = tl.cdiv(length, SPLITS * BS) * BS  # whole tiles per split
+        head = tl.program_id(0)
+        split = tl.program_id(1)
+        kv_head = head // GROUP
+        dims = tl.arange(0, D)
+        tile = tl.arange(0, BS)
+
+        # Running softmax: highest score, sum of the weights, weighted sum of the values
+        query = tl.load(q_ptr + head * D + dims).to(tl.float32)
+        highest = tl.max(tl.full((BS,), float("-inf"), tl.float32), axis=0)
+        weight_sum = tl.sum(tl.zeros((BS,), tl.float32), axis=0)
+        value_sum = tl.zeros((D,), tl.float32)
+        start = split * chunk
+        end = tl.minimum(start + chunk, length)
+        for tile_start in range(start, end, BS):
+            positions = tile_start + tile
+            valid = positions < end
+            keys = tl.load(k_ptr + kv_head * k_head_stride + positions[:, None] * k_token_stride + dims[None, :],
+                           mask=valid[:, None], other=0.0)
+            scores = tl.sum(keys.to(tl.float32) * query[None, :], axis=1) * scale
+            scores = tl.where(valid, scores, float("-inf"))
+
+            # Rescale the old sums when a new highest score turns up
+            new_highest = tl.maximum(highest, tl.max(scores, axis=0))
+            weights = tl.exp(scores - new_highest)
+            rescale = tl.exp(highest - new_highest)
+            values = tl.load(v_ptr + kv_head * v_head_stride + positions[:, None] * v_token_stride + dims[None, :],
+                             mask=valid[:, None], other=0.0)
+            weight_sum = weight_sum * rescale + tl.sum(weights, axis=0)
+            value_sum = value_sum * rescale + tl.sum(weights[:, None] * values.to(tl.float32), axis=0)
+            highest = new_highest
+
         if SPLITS == 1:
-            tl.store(out_ptr + h * D + d, (acc / l).to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + head * D + dims, (value_sum / weight_sum).to(out_ptr.dtype.element_ty))
         else:
-            base = part_ptr + (h * SPLITS + sp) * (D + 2)
-            tl.store(base + d, acc)
-            tl.store(base + D, m)
-            tl.store(base + D + 1, l)
-            tl.debug_barrier()  # every thread's partials are written before the counter moves
-            # acq_rel: the last program sees all the others' partials (their release, its acquire)
-            if tl.atomic_add(cnt_ptr + h, 1, sem="acq_rel") == SPLITS - 1:
-                _combine(part_ptr, out_ptr, h, D, SPLITS)
-                tl.store(cnt_ptr + h, 0)  # ready for the next call (same stream: calls never overlap)
+            partial = part_ptr + (head * SPLITS + split) * (D + 2)
+            tl.store(partial + dims, value_sum)
+            tl.store(partial + D, highest)
+            tl.store(partial + D + 1, weight_sum)
+            tl.debug_barrier()  # everything above must be written before the counter goes up
+            # acq_rel: the last program sees what all the others wrote
+            if tl.atomic_add(done_ptr + head, 1, sem="acq_rel") == SPLITS - 1:
+                _combine(part_ptr, out_ptr, head, D, SPLITS)
+                tl.store(done_ptr + head, 0)  # ready for the next call (calls on one stream never overlap)
 
+    # Combine the splits of one head, always in the same order. Empty splits have a highest of -inf.
+    # .cg loads skip the L1 cache, which may hold old values of what the other programs wrote.
     @triton.jit
-    def _combine(part_ptr, out_ptr, h, D: tl.constexpr, SPLITS: tl.constexpr):
-        # out_h = Σ_s exp(m_s - M) acc_s / Σ_s exp(m_s - M) l_s,  M = max_s m_s (empty splits: m = -inf);
-        # .cg loads skip L1, which may hold stale lines of the other programs' partials
-        s = tl.arange(0, SPLITS)
-        d = tl.arange(0, D)
-        base = part_ptr + (h * SPLITS + s) * (D + 2)
-        m = tl.load(base + D, cache_modifier=".cg")
-        l = tl.load(base + D + 1, cache_modifier=".cg")
-        acc = tl.load(base[:, None] + d[None, :], cache_modifier=".cg")
-        M = tl.max(m, axis=0)
-        w = tl.where(m == float("-inf"), 0.0, tl.exp(m - M))
-        out = tl.sum(acc * w[:, None], axis=0) / tl.sum(l * w, axis=0)
-        tl.store(out_ptr + h * D + d, out.to(out_ptr.dtype.element_ty))
+    def _combine(part_ptr, out_ptr, head, D: tl.constexpr, SPLITS: tl.constexpr):
+        splits = tl.arange(0, SPLITS)
+        dims = tl.arange(0, D)
+        partial = part_ptr + (head * SPLITS + splits) * (D + 2)
+        highest = tl.load(partial + D, cache_modifier=".cg")
+        weight_sums = tl.load(partial + D + 1, cache_modifier=".cg")
+        value_sums = tl.load(partial[:, None] + dims[None, :], cache_modifier=".cg")
+        overall = tl.max(highest, axis=0)
+        weights = tl.where(highest == float("-inf"), 0.0, tl.exp(highest - overall))
+        out = tl.sum(value_sums * weights[:, None], axis=0) / tl.sum(weight_sums * weights, axis=0)
+        tl.store(out_ptr + head * D + dims, out.to(out_ptr.dtype.element_ty))
 
 
-# Function: supported
-# Params:
-#     q (Tensor [1, H, 1, D]): the query.  k, v (Tensor [1, Hkv, n, D]): keys / values.
-#     mask: HF's attention mask (None for one decode token without padding).
-# Returns:
-#     bool: True if attention() should use the kernel for this call: bf16, CUDA, one token, batch 1,
-#     at least MIN_TOKENS of context, D a power of 2 in 8..256, H a multiple of Hkv, last dim
-#     contiguous. decode_attention itself works for any context length.
+# Can the kernel do this step? Only one bf16 token on CUDA, without a mask.
 def supported(q, k, v, mask) -> bool:
     return (AVAILABLE and mask is None and q.is_cuda and q.dtype == torch.bfloat16
             and k.dtype == v.dtype == q.dtype and q.dim() == 4 and k.dim() == 4
@@ -137,44 +131,30 @@ def supported(q, k, v, mask) -> bool:
             and k.stride(-1) == 1 and v.stride(-1) == 1)
 
 
-# Function: splits_for
-# Params:
-#     n (int): context length (decode_attention passes the KV buffer's capacity, so the split
-#         count doesn't change token by token and a CUDA graph can replay it).  heads (int): query heads.
-# Returns:
-#     int: chunks per head, a power of 2 (1 for short contexts), each at least one BS tile.
-def splits_for(n: int, heads: int) -> int:
-    want = max(1, min(-(-n // BS), TARGET_PROGRAMS // max(heads, 1)))
-    return 1 << (want.bit_length() - 1)
+# How many splits each head's context gets (a power of two)
+def splits_for(length: int, heads: int) -> int:
+    wanted = max(1, min(-(-length // BS), TARGET_PROGRAMS // max(heads, 1)))
+    return 1 << (wanted.bit_length() - 1)
 
 
-# Function: decode_attention
-# Params:
-#     q (Tensor [1, H, 1, D]).  k, v (Tensor [1, Hkv, n, D]).  scale (float).
-# Returns:
-#     Tensor [1, 1, H, D]: attention output, laid out like HF's (batch, query, head, dim).
-# Usage:
-#     out = decode_attention(q, k, v, 1 / math.sqrt(D))   # check supported() first
+# Attention for one token. n_ptr and n_add give the length from GPU memory (for the token graph).
 def decode_attention(q, k, v, scale, n_ptr=None, n_add=None):
-    H, D, n = q.shape[1], q.shape[-1], k.shape[2]
+    H, D, length = q.shape[1], q.shape[-1], k.shape[2]
     out = torch.empty((1, 1, H, D), dtype=q.dtype, device=q.device)
     q = q.contiguous()
     splits = splits_for(capacity(k), H)
-    part, cnt = _scratch(q.device, H, splits, D) if splits > 1 else (out, out)
+    partials, done = _scratch(q.device, H, splits, D) if splits > 1 else (out, out)
+
     if n_ptr is None:
-        n_ptr, n_add = _zero(q.device), n
-    _attn_part[(H, splits)](q, k, v, out, part, cnt, n_ptr, n_add, scale, k.stride(1), k.stride(2),
+        n_ptr, n_add = _zero(q.device), length
+
+    _attn_part[(H, splits)](q, k, v, out, partials, done, n_ptr, n_add, scale, k.stride(1), k.stride(2),
                             v.stride(1), v.stride(2), GROUP=H // k.shape[1], D=D, BS=BS, SPLITS=splits,
                             num_warps=4)
     return out
 
 
-# Function: capacity
-# Params:
-#     k (Tensor [1, Hkv, n, D]): keys, possibly a view of a longer [1, Hkv, cap, D] buffer
-#         (StreamingKVCache) whose rows past n are ignored.
-# Returns:
-#     int: cap, the buffer's token capacity (n for a plain tensor), read from the head stride.
+# How many tokens the key buffer behind this view has room for
 def capacity(k) -> int:
     D = k.shape[-1]
     if k.stride(2) == D and k.stride(1) % D == 0:
@@ -185,39 +165,29 @@ def capacity(k) -> int:
 _zeros: dict = {}
 
 
+# A zero in GPU memory, for when the length is passed in n_add
 def _zero(device):
-    z = _zeros.get(device)
-    if z is None:
-        z = _zeros[device] = torch.zeros(1, dtype=torch.int64, device=device)
-    return z
+    zero = _zeros.get(device)
+    if zero is None:
+        zero = _zeros[device] = torch.zeros(1, dtype=torch.int64, device=device)
+    return zero
 
 
 _scratch_bufs: dict = {}
 
 
-# Function: _scratch
-# Params:
-#     device, H, splits, D: the call's shape.
-# Returns:
-#     (Tensor [H, splits, D + 2] fp32, Tensor [H] int32 zeros): partials and per-head counters,
-#     made once per shape and reused (calls on one stream run one after another; the kernel
-#     leaves the counters at 0). Made outside CUDA-graph capture: attention runs eagerly.
+# Buffers for the splits' results and the per-head counters. Shared by all calls of one shape, so
+# only one stream may run decode attention at a time.
 def _scratch(device, H, splits, D):
     key = (device, H, splits, D)
-    buf = _scratch_bufs.get(key)
-    if buf is None:
-        buf = _scratch_bufs[key] = (torch.empty((H, splits, D + 2), dtype=torch.float32, device=device),
-                                    torch.zeros(H, dtype=torch.int32, device=device))
-    return buf
+    buffers = _scratch_bufs.get(key)
+    if buffers is None:
+        buffers = _scratch_bufs[key] = (torch.empty((H, splits, D + 2), dtype=torch.float32, device=device),
+                                        torch.zeros(H, dtype=torch.int32, device=device))
+    return buffers
 
 
-# Function: attention
-# Params:
-#     HF's attention-function signature (module, query, key, value, attention_mask, ...).
-# Returns:
-#     (Tensor [B, q, H, D], None)
-# Description:
-#     "moe_decode": the split-K kernel for single-token bf16 CUDA steps, HF's sdpa otherwise.
+# What HF calls as "moe_decode": the kernel when it can do the step, SDPA otherwise
 def attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, **kwargs):
     if supported(query, key, value, attention_mask):
         scale = scaling if scaling is not None else 1.0 / math.sqrt(query.shape[-1])
@@ -230,13 +200,7 @@ def attention(module, query, key, value, attention_mask, dropout=0.0, scaling=No
 _registered = False
 
 
-# Function: register
-# Params:
-#     none
-# Returns:
-#     bool: True if "moe_decode" is available (Triton present, not turned off).
-# Description:
-#     Registers the attention function and HF's sdpa mask builder under NAME (once).
+# Register the attention with HF (once). False if it's turned off.
 def register() -> bool:
     global _registered
     if not ENABLED:

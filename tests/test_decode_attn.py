@@ -13,20 +13,21 @@ pytestmark = pytest.mark.skipif(not (torch.cuda.is_available() and decode_attn.A
 @pytest.mark.parametrize("H,Hkv,D", [(16, 16, 128), (32, 8, 128), (8, 2, 64), (4, 4, 8)])
 @pytest.mark.parametrize("n", [1, 63, 64, 65, 700, 3001])
 def test_matches_sdpa_and_is_deterministic(H, Hkv, D, n):
-    g = torch.Generator(device="cuda").manual_seed(n * 7 + D)
+    generator = torch.Generator(device="cuda").manual_seed(n * 7 + D)
     cap = n + 70  # strided views into a larger buffer, as StreamingKVCache hands out
-    kb = torch.randn(1, Hkv, cap, D, device="cuda", generator=g).bfloat16()
-    vb = torch.randn(1, Hkv, cap, D, device="cuda", generator=g).bfloat16()
-    k, v = kb[:, :, :n], vb[:, :, :n]
-    q = torch.randn(1, H, 1, D, device="cuda", generator=g).bfloat16()
-    rep = H // Hkv
-    kf, vf = k.float().repeat_interleave(rep, 1), v.float().repeat_interleave(rep, 1)
-    ref = F.scaled_dot_product_attention(q.float(), kf, vf).transpose(1, 2)
-    sdpa = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)).transpose(1, 2)
+    key_buffer = torch.randn(1, Hkv, cap, D, device="cuda", generator=generator).bfloat16()
+    value_buffer = torch.randn(1, Hkv, cap, D, device="cuda", generator=generator).bfloat16()
+    k, v = key_buffer[:, :, :n], value_buffer[:, :, :n]
+    q = torch.randn(1, H, 1, D, device="cuda", generator=generator).bfloat16()
+    repeats = H // Hkv
+    k_fp32, v_fp32 = k.float().repeat_interleave(repeats, 1), v.float().repeat_interleave(repeats, 1)
+    reference = F.scaled_dot_product_attention(q.float(), k_fp32, v_fp32).transpose(1, 2)
+    sdpa = F.scaled_dot_product_attention(q, k.repeat_interleave(repeats, 1),
+                                          v.repeat_interleave(repeats, 1)).transpose(1, 2)
     got = decode_attn.decode_attention(q, k, v, D ** -0.5)
     assert got.shape == (1, 1, H, D) and got.dtype == torch.bfloat16
-    err, err_sdpa = (got.float() - ref).abs().max().item(), (sdpa.float() - ref).abs().max().item()
-    assert err <= 1.5 * err_sdpa + 1e-3  # as close to the fp32 result as SDPA itself
+    error, sdpa_error = (got.float() - reference).abs().max().item(), (sdpa.float() - reference).abs().max().item()
+    assert error <= 1.5 * sdpa_error + 1e-3  # as close to the fp32 result as SDPA itself
     assert torch.equal(got, decode_attn.decode_attention(q, k, v, D ** -0.5))
 
 
@@ -56,7 +57,7 @@ def test_decode_step_matches_model_with_the_kernel(tmp_path, monkeypatch):
     monkeypatch.setattr(decode_attn, "ENABLED", True)  # even under MOE_NO_DECODE_ATTN=1
     calls = []
     real = decode_attn.decode_attention
-    monkeypatch.setattr(decode_attn, "decode_attention", lambda *a: calls.append(1) or real(*a))
+    monkeypatch.setattr(decode_attn, "decode_attention", lambda *args: calls.append(1) or real(*args))
     make_tiny("qwen2_moe", tmp_path)
     store = tmp_path / "bf16"
     convert(str(tmp_path / "hf"), store, dtype="bfloat16", log=lambda *_: None)
@@ -74,10 +75,10 @@ def test_on_by_default_and_switch_off(tmp_path, monkeypatch):
     from .conftest import make_tiny
 
     _, store = make_tiny("qwen2_moe", tmp_path)
-    for on in (True, False):
-        monkeypatch.setattr(decode_attn, "ENABLED", on)
+    for enabled in (True, False):
+        monkeypatch.setattr(decode_attn, "ENABLED", enabled)
         model, runtime, config = load_offloaded_model(store, device="cuda", predictor="none", device_slots=3)
-        assert (config._attn_implementation == decode_attn.NAME) == on
+        assert (config._attn_implementation == decode_attn.NAME) == enabled
         runtime.cache.close()
 
 
@@ -89,6 +90,6 @@ def test_counters_reset_between_calls():
     first = decode_attn.decode_attention(q, k, v, 0.125)
     for _ in range(10):
         assert torch.equal(decode_attn.decode_attention(q, k, v, 0.125), first)
-    _, cnt = decode_attn._scratch(q.device, 8, decode_attn.splits_for(2000, 8), 64)
+    _, counters = decode_attn._scratch(q.device, 8, decode_attn.splits_for(2000, 8), 64)
     torch.cuda.synchronize()
-    assert int(cnt.abs().sum()) == 0
+    assert int(counters.abs().sum()) == 0

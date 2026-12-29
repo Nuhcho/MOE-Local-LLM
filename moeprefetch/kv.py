@@ -15,7 +15,6 @@ class KVLayer(DynamicLayer):
         self.owner, self.index = owner, index
         self.length = 0 # Number of tokens in the cache so far
 
-
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         self.dtype = key_states.dtype
         self.device = key_states.device
@@ -30,7 +29,6 @@ class KVLayer(DynamicLayer):
     # Getter for how many tokens cached
     def get_seq_length(self) -> int:
         return self.length
-
 
     def reset(self) -> None:
         self.length = 0
@@ -126,21 +124,21 @@ class StreamingKVCache(Cache):
         n_gpu = min(self.n_gpu, plan_gpu_layers(self.num_layers, self.per_layer_bytes(), self.budget))
 
         # New buffers with the old tokens copied in
-        def moved(old, host):
-            new = self._alloc(host)
-            if old is not None:
-                for o, n in zip(old, new):
-                    n[..., :old_cap, :].copy_(o)
-            return new
+        def moved(old_buffers, host):
+            new_buffers = self._alloc(host)
+            if old_buffers is not None:
+                for old_tensor, new_tensor in zip(old_buffers, new_buffers):
+                    new_tensor[..., :old_cap, :].copy_(old_tensor)
+            return new_buffers
 
-        for l in range(self.num_layers):
-            if l < n_gpu:
-                self.dev[l] = moved(self.dev[l], host=False)
+        for layer in range(self.num_layers):
+            if layer < n_gpu:
+                self.dev[layer] = moved(self.dev[layer], host=False)
             else:
                 # In VRAM until now, or already in RAM
-                old = self.dev[l] if self.dev[l] is not None else self.host[l]
-                self.dev[l] = None
-                self.host[l] = moved(old, host=True)
+                current = self.dev[layer] if self.dev[layer] is not None else self.host[layer]
+                self.dev[layer] = None
+                self.host[layer] = moved(current, host=True)
         self.n_gpu = n_gpu
 
         # Staging, only needed when some layers live in RAM
@@ -152,20 +150,20 @@ class StreamingKVCache(Cache):
             self.streams.synchronize()  # the copies to RAM must finish before anyone reads them
 
     # Start of a forward step (called by layer 0)
-    def begin_step(self, t: int, k: torch.Tensor) -> None:
+    def begin_step(self, new_tokens: int, key_states: torch.Tensor) -> None:
         # The first step tells us the shapes
         if self.shape is None:
-            B, H, _, D = k.shape
-            self.shape = (B, H, D, k.dtype)
+            B, H, _, D = key_states.shape
+            self.shape = (B, H, D, key_states.dtype)
 
-        need = self.layers[0].length + t
+        need = self.layers[0].length + new_tokens
         if need > self.cap:
             self._grow(need)
 
         # Metrics
-        m = self.metrics
-        m.kv_steps += 1
-        m.kv_spilled_layer_steps += self.num_layers - self.n_gpu
+        metrics = self.metrics
+        metrics.kv_steps += 1
+        metrics.kv_spilled_layer_steps += self.num_layers - self.n_gpu
 
         # Start on the first layer in RAM now, so it's ready when its turn comes
         if self.n_gpu < self.num_layers:
@@ -181,57 +179,61 @@ class StreamingKVCache(Cache):
         if self.staged[slot] == layer:  # already there
             return
 
-        n = self.layers[layer].length
-        st = self.streams
+        length = self.layers[layer].length
+        streams = self.streams
 
         # The layer that used this buffer before must be done reading it
-        ev = st.record_on_compute()
-        with st.copy_context():
-            st.copy_waits_for(ev)
+        buffer_free = streams.record_on_compute()
+        with streams.copy_context():
+            streams.copy_waits_for(buffer_free)
             for src, dst in zip(self.host[layer], self.staging[slot]):
-                dst[..., :n, :].copy_(src[..., :n, :], non_blocking=st.cuda)
-            self.stage_ready[slot] = st.record_on_copy()
+                dst[..., :length, :].copy_(src[..., :length, :], non_blocking=streams.cuda)
+            self.stage_ready[slot] = streams.record_on_copy()
 
         self.staged[slot] = layer
-        self.metrics.kv_bytes_h2d += 2 * self.host[layer][0][..., :n, :].numel() * self.host[layer][0].element_size()
+
+        # Metrics
+        self.metrics.kv_bytes_h2d += (2 * self.host[layer][0][..., :length, :].numel()
+                                      * self.host[layer][0].element_size())
 
     # Add a layer's new keys and values, and return everything cached for it so far
-    def update_layer(self, layer: int, k: torch.Tensor, v: torch.Tensor):
-        t = k.shape[-2]  # new tokens
+    def update_layer(self, layer: int, key_states: torch.Tensor, value_states: torch.Tensor):
+        new_tokens = key_states.shape[-2]
         if layer == 0:
-            self.begin_step(t, k)
-        lay = self.layers[layer]
-        n = lay.length  # tokens cached before this step
+            self.begin_step(new_tokens, key_states)
+        layer_state = self.layers[layer]
+        length = layer_state.length  # tokens cached before this step
 
         # Find the layer's buffers
         if layer < self.n_gpu:
             K, V = self.dev[layer]
         else:
-            st = self.streams
+            streams = self.streams
             slot = self._slot(layer)
             self._prefetch(layer)  # does nothing if already streamed
-            st.compute_waits_for(self.stage_ready[slot])
+            streams.compute_waits_for(self.stage_ready[slot])
             K, V = self.staging[slot]
 
         # Write the new tokens after the old ones
-        K[..., n : n + t, :].copy_(k)
-        V[..., n : n + t, :].copy_(v)
+        K[..., length : length + new_tokens, :].copy_(key_states)
+        V[..., length : length + new_tokens, :].copy_(value_states)
 
         # Layer in RAM: save the new tokens there too, once they are written above
         if layer >= self.n_gpu:
-            ev = st.record_on_compute()
-            with st.copy_context():
-                st.copy_waits_for(ev)
+            tokens_written = streams.record_on_compute()
+            with streams.copy_context():
+                streams.copy_waits_for(tokens_written)
                 for src, dst in zip((K, V), self.host[layer]):
-                    dst[..., n : n + t, :].copy_(src[..., n : n + t, :], non_blocking=st.cuda)
-            self.metrics.kv_bytes_d2h += 2 * k.numel() * k.element_size()
+                    dst[..., length : length + new_tokens, :].copy_(src[..., length : length + new_tokens, :],
+                                                                   non_blocking=streams.cuda)
+            self.metrics.kv_bytes_d2h += 2 * key_states.numel() * key_states.element_size()
 
             # Start on the next layer, using the other buffer
             if layer + 1 < self.num_layers:
                 self._prefetch(layer + 1)
 
-        lay.length = n + t
-        return K[..., : n + t, :], V[..., : n + t, :]
+        layer_state.length = length + new_tokens
+        return K[..., : length + new_tokens, :], V[..., : length + new_tokens, :]
 
     # Free all buffers, in VRAM and RAM
     def close(self) -> None:

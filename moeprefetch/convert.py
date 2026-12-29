@@ -20,16 +20,7 @@ _COPY_FILES = ("config.json", "generation_config.json", "tokenizer.json", "token
                "chat_template.jinja", "added_tokens.json")
 
 
-# Function: resolve_source
-# Params:
-#     source (str): a local checkpoint directory or a Hugging Face repo id.
-# Returns:
-#     Path: a local directory containing the checkpoint.
-# Description:
-#     Uses the directory if it exists; otherwise downloads the repo's weights, configs and
-#     tokenizer files (safetensors/json/model/txt/jinja only) into the HF cache.
-# Usage:
-#     src = resolve_source("allenai/OLMoE-1B-7B-0924")
+# The checkpoint folder, downloaded from Hugging Face if it isn't a local one
 def resolve_source(source: str) -> Path:
     path = Path(source)
     if path.is_dir():
@@ -41,65 +32,33 @@ def resolve_source(source: str) -> Path:
     ))
 
 
-# Function: convert
-# Params:
-#     source (str): local checkpoint directory or Hugging Face repo id.
-#     out (str | Path): store directory to create (or overwrite).
-#     dtype (str | None): "bfloat16" | "float16" | "float32"; None = the checkpoint's dtype
-#         (bfloat16 if unknown).
-#     log (callable): progress printer; pass `lambda *_: None` to silence.
-#     quant (str | None): None = store experts in `dtype`; "nf4" = 4-bit NormalFloat records
-#         (see moeprefetch/quant.py). Resident weights always stay in `dtype`, which is also
-#         the compute dtype experts are dequantized to.
-#     group_size (int): weights per NF4 scale (G); every part's size I*H must divide by it.
-#     tables_from (str | Path | None): a store converted from the same checkpoint whose disk
-#         tables (tables/*.bin, e.g. Qwen4's 38 GB n-gram table) are hard-linked instead of
-#         written again (copied if the link fails).
-# Returns:
-#     StoreLayout: the layout written to out/index.json.
-# Description:
-#     Streams every checkpoint shard once:
-#       * expert tensors are written into experts.bin at
-#             offset(layer, expert) + part_offset
-#         where each record is [gate (I*H) | up (I*H) | down (H*I)] elements, i.e.
-#             part_offset(gate) = 0, part_offset(up) = I*H*s, part_offset(down) = 2*I*H*s
-#         (s = bytes per element), and record_bytes = round_up(3*I*H*s, 4096).
-#       * every other tensor goes to resident.safetensors (renamed per the adapter), except
-#         keys the adapter skips (vision tower, MTP head) and shards of disk tables, which are
-#         concatenated in shard order into tables/<module path>.bin (raw rows, `dtype`) and
-#         described in tables.json; the model memory-maps them (tables.DiskEmbedding).
-#       * with quant="nf4" each part is quantized on its own (in float32 from the checkpoint
-#         values) and written as codes at  offset + elem_offset / 2  and scales at
-#             offset + numel / 2 + 4 * elem_offset / G
-#         with record_bytes = round_up(numel / 2 + 4 * numel / G, 4096).
-#     Then checks that every expert got all three parts, copies config/tokenizer files, and
-#     writes source.json (where the store was converted from).
-# Usage:
-#     python main.py convert D:/Qwen1.5-MoE-A2.7B --out D:/store/qwen15moe --dtype bfloat16
-#     convert("ibm-granite/granite-3.1-1b-a400m-instruct", "store/granite")
-#     convert("D:/Qwen1.5-MoE-A2.7B", "D:/store/qwen15moe-nf4", quant="nf4")
+# Convert a checkpoint into a store: experts go into experts.bin, everything else into
+# resident.safetensors, and tables that are too big for memory into tables/
 def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
             quant: str | None = None, group_size: int = 64,
             tables_from: str | Path | None = None) -> StoreLayout:
+    # Check the options and find the model
     if quant is not None and quant not in QUANT_FORMATS:
         raise ValueError(f"unknown quant format {quant!r}; choose from {QUANT_FORMATS}")
-    src = resolve_source(source)
+    source_dir = resolve_source(source)
     out = Path(out)
     if tables_from is not None and Path(tables_from).resolve() == out.resolve():
         raise ValueError("tables_from is the output store itself: linking would delete its tables")
     out.mkdir(parents=True, exist_ok=True)
-    config = AutoConfig.from_pretrained(src)
+    config = AutoConfig.from_pretrained(source_dir)
     adapter = get_adapter(config)
     config = text_config(config)  # multimodal checkpoint: keep the text model
 
+    # The dtype to store
     if dtype is None:
-        cfg_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
-        dtype = str(cfg_dtype).replace("torch.", "") if cfg_dtype else "bfloat16"
+        config_dtype = getattr(config, "dtype", None) or getattr(config, "torch_dtype", None)
+        dtype = str(config_dtype).replace("torch.", "") if config_dtype else "bfloat16"
         if dtype not in DTYPES:
             dtype = "bfloat16"
-    tdtype = DTYPES[dtype]
-    es = torch.empty((), dtype=tdtype).element_size()  # s = bytes per element
+    torch_dtype = DTYPES[dtype]
+    elem_size = torch.empty((), dtype=torch_dtype).element_size()  # s = bytes per element
 
+    # Layout of an expert record
     H = config.hidden_size
     I, E = adapter.intermediate, adapter.num_experts
     if quant and (I * H) % group_size:
@@ -110,105 +69,123 @@ def convert(source: str, out: str | Path, dtype: str | None = None, log=print,
         quant=quant, group_size=group_size,
     )
     layout.record_bytes = StoreLayout.padded(layout.payload_bytes)  # round_up(payload, 4096)
-    # element offset / count of each part inside a record: [gate | up | down], each I*H elements
     part_shapes = {"gate": (I, H), "up": (I, H), "gate_up": (2 * I, H), "down": (H, I)}
+    # Where each part starts in a record and its size, in weights
     part_elems = {"gate": (0, I * H), "up": (I * H, I * H), "gate_up": (0, 2 * I * H), "down": (2 * I * H, I * H)}
 
-    shards = sorted(src.glob("*.safetensors"))
+    shards = sorted(source_dir.glob("*.safetensors"))
     if not shards:
-        raise FileNotFoundError(f"no .safetensors files in {src}")
+        raise FileNotFoundError(f"no .safetensors files in {source_dir}")
+
+    # Read only the names first, so problems show up now and not after hours of converting
     raw_keys = []
-    for shard in shards:  # names only: a problem shows up now, not after hours of converting
-        with safe_open(shard, framework="pt") as st:
-            raw_keys += st.keys()
+    for shard in shards:
+        with safe_open(shard, framework="pt") as checkpoint:
+            raw_keys += checkpoint.keys()
     plan = adapter.plan(raw_keys)
 
-    written: dict[tuple[int, int], set[str]] = {}
+    written: dict[tuple[int, int], set[str]] = {}  # parts written so far, per expert
     resident: dict[str, torch.Tensor] = {}
-    tables: dict[str, dict] = {}  # module path -> {rows_per_shard, dim, shards seen}
+    tables: dict[str, dict] = {}  # sizes and shards seen, per table
     table_dir = out / "tables"
     bin_path = out / "experts.bin"
+
     # An older store ends here. Without index.json nothing takes the half-written files for a store.
     for name in ("index.json", CHECKSUMS):
         (out / name).unlink(missing_ok=True)
-    with open(bin_path, "wb") as f:
-        f.truncate(layout.total_bytes)
-    with open(bin_path, "r+b") as f:
+
+    # Write in place, in whatever order the tensors come
+    with open(bin_path, "wb") as file:
+        file.truncate(layout.total_bytes)
+    with open(bin_path, "r+b") as file:
         for shard in shards:
             log(f"  reading {shard.name}")
-            with safe_open(shard, framework="pt") as st:
-                for raw_key in st.keys():
-                    et = plan[raw_key]
-                    if et is None:  # the model doesn't use it (vision tower, MTP head, ...)
-                        continue
-                    if isinstance(et, TableShard):
-                        if tables_from is None:
-                            t = st.get_tensor(raw_key).to(tdtype)
-                            _check_finite(raw_key, t)
-                            _write_table_shard(table_dir, tables, (et.name, et.index), t)
-                        continue
-                    if not isinstance(et, ExpertTensor):  # a resident weight: `et` is its name
-                        t = st.get_tensor(raw_key)
-                        if t.is_floating_point():
-                            t = t.to(adapter.weight_dtype(et, tdtype))
-                            _check_finite(raw_key, t)
-                        # clone: get_tensor can return a view of the shard's memory map, and
-                        # keeping it would keep the whole shard mapped (on Windows a copy-on-
-                        # write map counts against committed memory: Qwen4 hit 70 of 73 GB)
-                        resident[et] = t.contiguous().clone()
-                        continue
-                    t = st.get_tensor(raw_key)
-                    t = t.float() if quant else t.to(tdtype)  # quantize from the checkpoint values
-                    _check_finite(raw_key, t)
-                    experts = [(et.expert, t)] if et.expert is not None else list(enumerate(t))
-                    elem_off, _ = part_elems[et.part]
-                    for e, w in experts:
-                        if tuple(w.shape) != part_shapes[et.part]:
-                            raise ValueError(f"{raw_key} has shape {tuple(w.shape)}, expected {part_shapes[et.part]}")
-                        base = layout.offset(et.layer, e)
-                        if quant:
-                            codes, absmax = nf4_quantize(w, group_size)
-                            c_off, s_off = layout.quant_part_offsets(elem_off)
-                            _write(f, base + c_off, codes)
-                            _write(f, base + s_off, absmax)
-                        else:
-                            _write(f, base + elem_off * es, w)  # byte offset = elements * s
-                        parts = written.setdefault((et.layer, e), set())
-                        parts.update(("gate", "up") if et.part == "gate_up" else (et.part,))
+            with safe_open(shard, framework="pt") as checkpoint:
+                for raw_key in checkpoint.keys():
+                    target = plan[raw_key]
 
-    expected = {(l, e) for l in layout.moe_layers for e in range(E)}
-    incomplete = [k for k in expected if written.get(k) != {"gate", "up", "down"}]
+                    # The model doesn't use it
+                    if target is None:
+                        continue
+
+                    # Part of a table on disk
+                    if isinstance(target, TableShard):
+                        if tables_from is None:
+                            tensor = checkpoint.get_tensor(raw_key).to(torch_dtype)
+                            _check_finite(raw_key, tensor)
+                            _write_table_shard(table_dir, tables, (target.name, target.index), tensor)
+                        continue
+
+                    # A resident weight: `target` is its name
+                    if not isinstance(target, ExpertTensor):
+                        tensor = checkpoint.get_tensor(raw_key)
+                        if tensor.is_floating_point():
+                            tensor = tensor.to(adapter.weight_dtype(target, torch_dtype))
+                            _check_finite(raw_key, tensor)
+                        # clone: a view would keep the whole shard mapped, and on Windows that counts
+                        # as used memory (Qwen4 nearly ran out)
+                        resident[target] = tensor.contiguous().clone()
+                        continue
+
+                    # One expert, or all of them stacked
+                    tensor = checkpoint.get_tensor(raw_key)
+                    tensor = tensor.float() if quant else tensor.to(torch_dtype)  # quantize the original values
+                    _check_finite(raw_key, tensor)
+                    experts = [(target.expert, tensor)] if target.expert is not None else list(enumerate(tensor))
+                    elem_offset, _ = part_elems[target.part]
+                    for expert, weight in experts:
+                        if tuple(weight.shape) != part_shapes[target.part]:
+                            raise ValueError(f"{raw_key} has shape {tuple(weight.shape)}, "
+                                             f"expected {part_shapes[target.part]}")
+                        base = layout.offset(target.layer, expert)
+                        if quant:
+                            codes, absmax = nf4_quantize(weight, group_size)
+                            codes_offset, scales_offset = layout.quant_part_offsets(elem_offset)
+                            _write(file, base + codes_offset, codes)
+                            _write(file, base + scales_offset, absmax)
+                        else:
+                            _write(file, base + elem_offset * elem_size, weight)
+                        parts = written.setdefault((target.layer, expert), set())
+                        parts.update(("gate", "up") if target.part == "gate_up" else (target.part,))
+
+    # Every expert needs all its parts
+    expected = {(layer, expert) for layer in layout.moe_layers for expert in range(E)}
+    incomplete = [key for key in expected if written.get(key) != {"gate", "up", "down"}]
     if incomplete:
         raise ValueError(f"{len(incomplete)} experts incomplete in checkpoint, e.g. {incomplete[:3]}")
 
+    # Tables
     if tables_from is not None:
         _link_tables(Path(tables_from), out)
     elif tables:
         meta = {}
-        for name, tb in tables.items():
-            n = len(tb["shards"])
-            if sorted(tb["shards"]) != list(range(n)):
-                raise ValueError(f"table {name}: shards missing, got {sorted(tb['shards'])[:5]}...")
-            meta[name] = {"rows": n * tb["rows"], "dim": tb["dim"], "dtype": dtype, "file": f"{name}.bin"}
+        for name, table in tables.items():
+            num_shards = len(table["shards"])
+            if sorted(table["shards"]) != list(range(num_shards)):
+                raise ValueError(f"table {name}: shards missing, got {sorted(table['shards'])[:5]}...")
+            meta[name] = {"rows": num_shards * table["rows"], "dim": table["dim"], "dtype": dtype,
+                          "file": f"{name}.bin"}
         (table_dir / "tables.json").write_text(json.dumps(meta, indent=2))
 
+    # Everything else
     save_file(resident, str(out / "resident.safetensors"))
-    # remember where the store came from (chat.py uses it to link checkpoints to stores)
-    (out / "source.json").write_text(json.dumps({"source": source, "path": str(src.resolve())}, indent=2))
-    tok = src / adapter.tokenizer_dir if adapter.tokenizer_dir else src
+    # chat.py uses this to link checkpoints to stores
+    (out / "source.json").write_text(json.dumps({"source": source, "path": str(source_dir.resolve())}, indent=2))
+    tokenizer_dir = source_dir / adapter.tokenizer_dir if adapter.tokenizer_dir else source_dir
     for name in _COPY_FILES:
         if name == "config.json" and adapter.text_config:
-            config.save_pretrained(out)  # the text config (model_type e.g. qwen4_moe_text)
-        elif (tok / name).exists():
-            shutil.copy(tok / name, out / name)
-        elif (src / name).exists():
-            shutil.copy(src / name, out / name)
+            config.save_pretrained(out)  # only the text model's config
+        elif (tokenizer_dir / name).exists():
+            shutil.copy(tokenizer_dir / name, out / name)
+        elif (source_dir / name).exists():
+            shutil.copy(source_dir / name, out / name)
 
     log("  computing checksums")
     (out / CHECKSUMS).write_text(json.dumps(_checksums(out, layout, tables_from)))
     layout.save(out / "index.json")  # last: from here on it's a finished store
 
-    res_bytes = sum(t.numel() * t.element_size() for t in resident.values())
+    # Summary
+    res_bytes = sum(tensor.numel() * tensor.element_size() for tensor in resident.values())
     log(f"  {len(expected)} {quant or dtype} experts x {layout.record_bytes / 2**20:.2f} MiB = "
         f"{layout.total_bytes / 2**30:.2f} GiB in experts.bin; resident weights {res_bytes / 2**30:.2f} GiB")
     return layout
@@ -228,65 +205,41 @@ def _checksums(out: Path, layout: StoreLayout, tables_from) -> dict[str, list[in
     return store_checksums(out, layout, known)
 
 
-# Function: _write
-# Params:
-#     f (file): experts.bin opened "r+b".
-#     pos (int): byte offset.
-#     t (Tensor): data to write (its raw bytes, in memory order).
-# Returns:
-#     None
-# Description:
-#     Writes a tensor's bytes at a file position.
-# Usage:
-#     _write(f, layout.offset(l, e) + part_offset, weight)
-def _write(f, pos: int, t: torch.Tensor) -> None:
-    f.seek(pos)
-    f.write(memoryview(t.contiguous().view(torch.uint8).numpy()).cast("B"))
+# Write a tensor's bytes at a position in the file
+def _write(file, position: int, tensor: torch.Tensor) -> None:
+    file.seek(position)
+    file.write(memoryview(tensor.contiguous().view(torch.uint8).numpy()).cast("B"))
 
 
-# Function: _write_table_shard
-# Params:
-#     table_dir (Path): out/tables.  tables (dict): per-table state, updated.
-#     tk ((str, int)): (module path, shard index).  t (Tensor [rows, dim]): the shard.
-# Returns:
-#     None
-# Description:
-#     Shard i lands at byte offset i * rows * dim * s of tables/<module path>.bin, so the file
-#     is the tables' rows concatenated in shard order (what transformers' Concatenate(dim=0)
-#     builds). All shards of a table must have the same shape.
-def _write_table_shard(table_dir: Path, tables: dict, tk, t: torch.Tensor) -> None:
-    name, idx = tk
+# Write one shard of a table, so that all shards end up one after another in one file
+def _write_table_shard(table_dir: Path, tables: dict, shard_key, tensor: torch.Tensor) -> None:
+    name, index = shard_key
     path = table_dir / f"{name}.bin"
-    if name not in tables:  # an old file may be hard-linked to another store: never write into it
+    # An old file may be shared with another store: never write into it
+    if name not in tables:
         path.unlink(missing_ok=True)
-    tb = tables.setdefault(name, {"rows": t.shape[0], "dim": t.shape[1], "shards": set()})
-    if tuple(t.shape) != (tb["rows"], tb["dim"]):
-        raise ValueError(f"table {name}: shard {idx} has shape {tuple(t.shape)}, expected {(tb['rows'], tb['dim'])}")
+    table = tables.setdefault(name, {"rows": tensor.shape[0], "dim": tensor.shape[1], "shards": set()})
+    if tuple(tensor.shape) != (table["rows"], table["dim"]):
+        raise ValueError(f"table {name}: shard {index} has shape {tuple(tensor.shape)}, "
+                         f"expected {(table['rows'], table['dim'])}")
     table_dir.mkdir(exist_ok=True)
-    with open(path, "r+b" if path.exists() else "wb") as f:
-        _write(f, idx * t.numel() * t.element_size(), t)
-    tb["shards"].add(idx)
+    with open(path, "r+b" if path.exists() else "wb") as file:
+        _write(file, index * tensor.numel() * tensor.element_size(), tensor)
+    table["shards"].add(index)
 
 
-# Function: _link_tables
-# Params:
-#     src_store (Path): a store with tables/ (converted from the same checkpoint and dtype).
-#     out (Path): the store being written.
-# Returns:
-#     None
-# Description:
-#     Hard-links (or copies, if linking fails) tables.json and every table file.
+# Reuse another store's tables: hard links, or copies if that fails
 def _link_tables(src_store: Path, out: Path) -> None:
     import os
 
     src_dir, dst_dir = src_store / "tables", out / "tables"
     meta = json.loads((src_dir / "tables.json").read_text())
     dst_dir.mkdir(exist_ok=True)
-    for name in ["tables.json"] + [m["file"] for m in meta.values()]:
-        dst = dst_dir / name
-        if dst.exists():
-            dst.unlink()
+    for name in ["tables.json"] + [table["file"] for table in meta.values()]:
+        target = dst_dir / name
+        if target.exists():
+            target.unlink()
         try:
-            os.link(src_dir / name, dst)
+            os.link(src_dir / name, target)
         except OSError:
-            shutil.copy(src_dir / name, dst)
+            shutil.copy(src_dir / name, target)

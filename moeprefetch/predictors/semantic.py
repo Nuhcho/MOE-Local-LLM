@@ -1,14 +1,13 @@
 """Style-aware ("semantic") predictor: adapt how much to trust history to how the user writes.
 
-`combined` trusts the request's routing history the same amount for everyone (profile decay
-d = 0.9, weight λ = 0.5). But a user who stays on one topic keeps using the same experts, and
-one who jumps between topics doesn't. This predictor estimates that per user and adapts:
+`combined` trusts the request's routing history the same amount for everyone. But a user who stays
+on one topic keeps using the same experts, and one who jumps between topics doesn't. This predictor
+estimates that per user and adapts:
+  drift   how much the user switches topics (0 = never, 1 = every message)
+  d       profile memory while decoding: d_min + (d_max - d_min) * (1 - drift)
+  lam     weight of the profile against lookahead: lam_max * (1 - drift)
 
-  drift δ ∈ [0, 1]      how much the user switches topics (0 = never, 1 = every message)
-  d = d_min + (d_max - d_min)(1 - δ)       profile memory while decoding
-  λ = λ_max (1 - δ)                         weight of the profile against lookahead
-
-δ is measured, without any extra model, from:
+The drift is measured, without any extra model, from:
   * routing: Jensen-Shannon divergence between the expert distributions of the new user
     message and the previous one (or, for a first message, between chunks of the prompt).
     When the topic changes, the experts change.
@@ -16,7 +15,7 @@ one who jumps between topics doesn't. This predictor estimates that per user and
     guess from the first message's style before any routing is seen.
 and averaged across the conversation, so one odd message doesn't flip the behaviour.
 
-State kept across requests (a "session"): δ, the previous message's style and routing, and
+State kept across requests (a "session"): the drift, the previous message's style and routing, and
 the previous request's final profile (carried into the next one, weighted by 1 - drift).
 Engine.reset_session() / ChatSession.clear() start over.
 
@@ -35,58 +34,37 @@ from .style import style_of, style_prior, text_drift
 LN2 = math.log(2.0)
 
 
-# Function: js_drift
-# Params:
-#     a (Tensor [E]), b (Tensor [E]): two expert distributions (each sums to 1).
-# Returns:
-#     float in [0, 1]: Jensen-Shannon divergence divided by ln 2.
-# Description:
-#     m = (a + b) / 2;  JS = ½ KL(a‖m) + ½ KL(b‖m);  KL(x‖m) = Σ_e x_e ln(x_e / m_e)
-#     0 = identical distributions, 1 = no expert in common.
-# Usage:
-#     js_drift(torch.tensor([1., 0.]), torch.tensor([0., 1.]))   # 1.0
+# How different two expert distributions are (Jensen-Shannon): 0 = the same, 1 = nothing in common
 def js_drift(a: torch.Tensor, b: torch.Tensor) -> float:
-    m = (a + b) / 2
+    average = (a + b) / 2
 
     def kl(x):
         mask = x > 0
-        return float((x[mask] * (x[mask] / m[mask]).log()).sum())
+        return float((x[mask] * (x[mask] / average[mask]).log()).sum())
 
     return min(1.0, max(0.0, (0.5 * kl(a) + 0.5 * kl(b)) / LN2))
 
 
-def _norm(v: torch.Tensor) -> torch.Tensor:
-    return v / v.sum().clamp(min=1e-9)  # v / sum(v)
+# Scale to a sum of 1
+def _norm(values: torch.Tensor) -> torch.Tensor:
+    return values / values.sum().clamp(min=1e-9)
 
 
 class SemanticPredictor(Predictor):
     name = "semantic"
 
-    # Function: __init__
-    # Params:
-    #     depth (int): MoE layers ahead to predict.
-    #     extra (int): extra candidates for the next layer (top_k + extra).
-    #     min_prob (float): skip blended scores below this.
-    #     chunk (int): prompt tokens per chunk when measuring drift inside one prompt.
-    #     d_min, d_max (float): range of the decode profile decay d.
-    #     lam_max (float): profile weight λ for a user who never switches topics.
-    #     w_text (float): weight of text drift against routing drift (0 = routing only).
-    #     ema (float): weight of each new drift observation in the running average.
-    #     carry (float): weight of the previous request's profile in the next one.
-    #     prior (float): drift assumed for a new user before any signal.
-    #     warm_layers (int): MoE layers warmed from the profile after prefill.
-    # Returns:
-    #     None
-    # Description:
-    #     Defaults put a user with drift 0.5 near combined's fixed d = 0.9 and λ = 0.5.
-    # Usage:
-    #     make_predictor("semantic:w_text=0,lam_max=0.8")
+    # The defaults put a user with drift 0.5 close to `combined`
     def __init__(self, depth: int = 1, extra: int = 0, min_prob: float = 0.0, chunk: int = 32,
                  d_min: float = 0.8, d_max: float = 0.97, lam_max: float = 1.0,
                  w_text: float = 0.25, ema: float = 0.5, carry: float = 0.5,
                  prior: float = 0.5, warm_layers: int = 4):
+        # What to prefetch
         self.depth, self.extra, self.min_prob, self.chunk = depth, extra, min_prob, chunk
+
+        # Range of the profile's memory (d) and of its weight (lam)
         self.d_min, self.d_max, self.lam_max = d_min, d_max, lam_max
+
+        # How the drift is estimated
         self.w_text, self.ema, self.carry, self.prior = w_text, ema, carry, prior
         self.warm_layers = warm_layers
 
@@ -94,18 +72,9 @@ class SemanticPredictor(Predictor):
         super().bind(ctx)
         self.reset_session()
 
-    # Function: reset_session
-    # Params:
-    #     none
-    # Returns:
-    #     None
-    # Description:
-    #     Forgets the user: drift estimate, previous message's style and routing, and the
-    #     session profile. The next request is treated as a new user's first message.
-    # Usage:
-    #     engine.reset_session()
+    # Forget the user: the next request counts as a new user's first message
     def reset_session(self) -> None:
-        self.drift: float | None = None  # running δ for this user; None before any request
+        self.drift: float | None = None  # how much this user switches topics; None before any request
         self.prev_style = None
         self.prev_tail: dict[int, torch.Tensor] = {}  # previous user message's routing
         self.session: dict[int, torch.Tensor] = {}  # previous request's final profile
@@ -113,163 +82,128 @@ class SemanticPredictor(Predictor):
         self.last: dict = {}  # what the last request measured (for reports and tests)
         self._start_request(None)
 
-    # Function: params
-    # Params:
-    #     drift (float): topic drift δ in [0, 1].
-    # Returns:
-    #     (float, float): (d, λ) = (d_min + (d_max - d_min)(1 - δ), λ_max (1 - δ)).
-    # Description:
-    #     A focused user (δ near 0) gets a long profile memory and a strong profile weight;
-    #     a topic-switcher (δ near 1) gets a short memory and mostly lookahead.
-    # Usage:
-    #     d, lam = pred.params(0.3)
+    # Memory and weight of the profile: long and strong for a user who stays on one topic
     def params(self, drift: float) -> tuple[float, float]:
-        return (self.d_min + (self.d_max - self.d_min) * (1 - drift),  # d
-                self.lam_max * (1 - drift))  # λ
+        memory = self.d_min + (self.d_max - self.d_min) * (1 - drift)
+        weight = self.lam_max * (1 - drift)
+        return memory, weight
 
+    # Reset what belongs to one request
     def _start_request(self, prompt) -> None:
         self.prompt = prompt
         text = prompt.text if prompt is not None else None
         self.style = style_of(text) if text else None
-        self.text_d = (text_drift(self.prev_style, self.style)
-                       if self.style is not None and self.prev_style is not None else None)
+        self.text_change = (text_drift(self.prev_style, self.style)
+                            if self.style is not None and self.prev_style is not None else None)
+
         if self.drift is not None:
             self.start_drift = self.drift
-        else:  # a new user: first guess from how the first message is written
+        else:  # new user: guess from how the first message is written
             self.start_drift = style_prior(self.style, self.prior) if self.style else self.prior
         self.d, self.lam = self.params(self.start_drift)
+
         E = self.ctx.num_experts
-        self.P = {l: torch.zeros(E) for l in self.ctx.moe_layers}
+        self.profile = {layer: torch.zeros(E) for layer in self.ctx.moe_layers}
         self.tail: dict[int, torch.Tensor] = {}
         self.prompt_drifts: list[float] = []  # per layer: drift between prompt chunks
         self.turn_drifts: list[float] = []  # per layer: drift from the previous user message
 
-    # Function: begin_request
-    # Params:
-    #     prompt (PromptInfo | None): prompt length, newest user message and its token count.
-    # Returns:
-    #     None
-    # Description:
-    #     Saves the previous request's final profile and message routing into the session,
-    #     then starts a new request (text drift and the starting d, λ are set here).
-    # Usage:
-    #     Called by Runtime.begin_request().
+    # Keep the last request's profile and routing, then start a new one
     def begin_request(self, prompt=None) -> None:
         if self.active:
-            self.session = {l: _norm(p) for l, p in self.P.items() if p.sum() > 0}
+            self.session = {layer: _norm(profile) for layer, profile in self.profile.items() if profile.sum() > 0}
             self.prev_tail = dict(self.tail) or self.prev_tail
         self.active = True
         self._start_request(prompt)
 
-    # Function: queue
-    # Params:
-    #     layer (int): current MoE layer.  residual (Tensor [tokens, H] | None).  decoding (bool).
-    # Returns:
-    #     Tensor [depth, E] float32 | None: lookahead probabilities of the next `depth` layers,
-    #     still on the device; the runtime brings them to the host with the routing (one sync).
-    # Description:
-    #     g_n = softmax(W_router(n) @ RMSNorm_n(r)) for each upcoming layer n, r = last token.
-    # Usage:
-    #     Called by Runtime.run_experts() before the routing sync.
+    # The lookahead's probabilities for each upcoming layer
     def queue(self, layer, residual, decoding):
-        nxts = self.ctx.next_layers(layer, self.depth)
-        if not decoding or residual is None or not nxts:
+        next_layers = self.ctx.next_layers(layer, self.depth)
+        if not decoding or residual is None or not next_layers:
             return None
-        return torch.stack([self.ctx.router_scores(l, residual[-1]) for l in nxts])
+        return torch.stack([self.ctx.router_scores(next_layer, residual[-1]) for next_layer in next_layers])
 
-    # Function: on_layer
-    # Params:
-    #     layer (int): current MoE layer.
-    #     routing (Tensor [tokens, top_k], CPU): experts chosen at this layer.
-    #     residual (Tensor [tokens, H] | None): residual entering this layer's MoE block.
-    #     decoding (bool): False during prefill.
-    #     queued (Tensor [depth, E] | None): host copy of queue()'s result (None: compute it here).
-    # Returns:
-    #     list[(layer, expert)]: predictions for the next `depth` MoE layers (decode only).
-    # Description:
-    #     Prefill: builds this layer's profile from the prompt and measures drift:
-    #         q_j      = expert distribution of prompt chunk j (chunk tokens each), j = 1..m
-    #         P_prompt = Σ_j ρ^(m-j) q_j / Σ_j ρ^(m-j),   ρ = 1 - δ_start   (recent chunks count more)
-    #         tail     = expert distribution of the newest user message (last n_user tokens)
-    #         prompt drift = mean_j js(q_j, q_j+1);  turn drift = js(previous tail, tail)
-    #         P = P_prompt + carry (1 - drift) P_session          (then normalized)
-    #     Decode: same as combined, with the adapted d and λ:
-    #         P ← d P/ΣP + (1 - d) c/Σc;   s_e = p̂_e + λ P_e/ΣP;   prefetch the top k of s
-    # Usage:
-    #     Called by Runtime.run_experts().
+    # Prefill: build the profile and measure drift. Decode: like `combined`, with this user's settings.
     def on_layer(self, layer, routing, residual, decoding, queued=None):
         E = self.ctx.num_experts
         if not decoding:
             self._prefill_layer(layer, routing.long().view(routing.shape[0], -1), E)
             return []
-        c = torch.bincount(routing.flatten(), minlength=E).float()
-        P = self.P[layer]
-        P.copy_(self.d * _norm(P) + (1 - self.d) * _norm(c))  # P ← d P/ΣP + (1 - d) c/Σc
+        counts = torch.bincount(routing.flatten(), minlength=E).float()
+        profile = self.profile[layer]
+        profile.copy_(self.d * _norm(profile) + (1 - self.d) * _norm(counts))
         if residual is None:
             return []
-        nxts = self.ctx.next_layers(layer, self.depth)
-        if not nxts:
+
+        next_layers = self.ctx.next_layers(layer, self.depth)
+        if not next_layers:
             return []
+
         gates = queued if queued is not None else self.queue(layer, residual, decoding).cpu()
         keys = []
-        for i, nxt in enumerate(nxts):
-            score = gates[i] + self.lam * _norm(self.P[nxt])  # s = p̂ + λ P/ΣP
-            n = self.ctx.top_k + (self.extra if i == 0 else 0)
-            vals, idx = torch.topk(score, n)
-            keys += [(nxt, e) for e, v in zip(idx.tolist(), vals.tolist()) if v >= self.min_prob]
+        for index, next_layer in enumerate(next_layers):
+            score = gates[index] + self.lam * _norm(self.profile[next_layer])
+            num_guesses = self.ctx.top_k + (self.extra if index == 0 else 0)
+            values, experts = torch.topk(score, num_guesses)
+            keys += [(next_layer, expert) for expert, value in zip(experts.tolist(), values.tolist())
+                     if value >= self.min_prob]
         return keys
 
+    # Build one layer's profile from the prompt, and measure how much the topic changed
     def _prefill_layer(self, layer: int, routing: torch.Tensor, E: int) -> None:
-        n = routing.shape[0]
-        onehot = torch.zeros(n, E).scatter_(1, routing, 1.0)  # [tokens, E] picks per token
-        qs = [_norm(onehot[s:s + self.chunk].sum(0)) for s in range(0, n, self.chunk)]
-        if len(qs) > 1:
-            self.prompt_drifts.append(sum(js_drift(a, b) for a, b in zip(qs, qs[1:])) / (len(qs) - 1))
-        rho = 1.0 - self.start_drift
-        m = len(qs)
-        weights = [rho ** (m - 1 - j) for j in range(m)]  # newest chunk has weight 1
-        P = _norm(sum(w * q for w, q in zip(weights, qs)))
-        n_user = (self.prompt.n_user_tokens if self.prompt is not None else None) or self.chunk
-        tail = _norm(onehot[-min(n, n_user):].sum(0))
+        num_tokens = routing.shape[0]
+        onehot = torch.zeros(num_tokens, E).scatter_(1, routing, 1.0)  # (tokens, E)
+
+        # Which experts each part of the prompt used, and how much that changes
+        chunks = [_norm(onehot[start:start + self.chunk].sum(0)) for start in range(0, num_tokens, self.chunk)]
+        if len(chunks) > 1:
+            changes = [js_drift(before, after) for before, after in zip(chunks, chunks[1:])]
+            self.prompt_drifts.append(sum(changes) / (len(chunks) - 1))
+
+        # Newer chunks count more
+        keep = 1.0 - self.start_drift
+        num_chunks = len(chunks)
+        weights = [keep ** (num_chunks - 1 - index) for index in range(num_chunks)]
+        profile = _norm(sum(weight * chunk for weight, chunk in zip(weights, chunks)))
+
+        # Compare the newest message with the one before
+        num_user_tokens = (self.prompt.n_user_tokens if self.prompt is not None else None) or self.chunk
+        tail = _norm(onehot[-min(num_tokens, num_user_tokens):].sum(0))
         drift = self.start_drift
         if layer in self.prev_tail:
             drift = js_drift(self.prev_tail[layer], tail)
             self.turn_drifts.append(drift)
+
+        # Carry over some of the last request's profile
         if layer in self.session:
-            P = _norm(P + self.carry * (1 - drift) * self.session[layer])
-        self.P[layer] = P
+            profile = _norm(profile + self.carry * (1 - drift) * self.session[layer])
+
+        self.profile[layer] = profile
         self.tail[layer] = tail
 
-    # Function: on_prefill_end
-    # Params:
-    #     none
-    # Returns:
-    #     list[(layer, expert)]: top-k profile experts of the first `warm_layers` MoE layers.
-    # Description:
-    #     Turns this prompt's measurements into one observation and updates the user's drift:
-    #         route = mean turn drift (or mean prompt drift for a first message)
-    #         obs   = (1 - w_text) route + w_text text_drift      (whichever exist)
-    #         δ     ← (1 - ema) δ + ema obs        (first request: average of prior and obs)
-    #     then sets the decode-time d and λ from δ.
-    # Usage:
-    #     Called by Runtime.end_prefill().
+    # Update the user's drift with what this prompt showed, and set the decode settings from it
     def on_prefill_end(self):
         drifts = self.turn_drifts or self.prompt_drifts
-        route = sum(drifts) / len(drifts) if drifts else None
-        parts = [(1 - self.w_text, route), (self.w_text, self.text_d)]
-        parts = [(w, v) for w, v in parts if v is not None]
-        obs = sum(w * v for w, v in parts) / sum(w for w, _ in parts) if parts else None
-        if obs is None:
+        route_drift = sum(drifts) / len(drifts) if drifts else None
+
+        # Average of the routing and text drift, if there are any
+        parts = [(1 - self.w_text, route_drift), (self.w_text, self.text_change)]
+        parts = [(weight, value) for weight, value in parts if value is not None]
+        observed = (sum(weight * value for weight, value in parts) / sum(weight for weight, _ in parts)
+                    if parts else None)
+
+        if observed is None:
             self.drift = self.start_drift
         elif self.drift is None:
-            self.drift = 0.5 * self.start_drift + 0.5 * obs
+            self.drift = 0.5 * self.start_drift + 0.5 * observed
         else:
-            self.drift = (1 - self.ema) * self.drift + self.ema * obs  # δ ← (1 - ema) δ + ema obs
+            self.drift = (1 - self.ema) * self.drift + self.ema * observed
         self.d, self.lam = self.params(self.drift)
-        self.last = {"route_drift": route, "text_drift": self.text_d, "observed": obs,
+        self.last = {"route_drift": route_drift, "text_drift": self.text_change, "observed": observed,
                      "drift": self.drift, "d": self.d, "lam": self.lam}
+
         if self.style is not None:
             self.prev_style = self.style
-        n = self.ctx.top_k
-        return [(l, e) for l in self.ctx.moe_layers[: self.warm_layers]
-                for e in self.P[l].topk(n).indices.tolist() if self.P[l].sum() > 0]
+        top_k = self.ctx.top_k
+        return [(layer, expert) for layer in self.ctx.moe_layers[: self.warm_layers]
+                for expert in self.profile[layer].topk(top_k).indices.tolist() if self.profile[layer].sum() > 0]

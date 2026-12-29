@@ -25,10 +25,10 @@ LOOKING = sorted(set(PREDICTORS) - {"none"})
 def add_tokenizer(store_dir) -> None:
     """A word-level tokenizer over the tiny vocab, built offline (ids 0-2 are pad/bos/eos)."""
     vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3}
-    vocab.update({f"w{i}": i for i in range(4, 128)})
-    tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
-    tok.pre_tokenizer = pre_tokenizers.Whitespace()
-    PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", bos_token="<s>",
+    vocab.update({f"w{index}": index for index in range(4, 128)})
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, pad_token="<pad>", bos_token="<s>",
                             eos_token="</s>", unk_token="<unk>").save_pretrained(store_dir)
 
 
@@ -46,16 +46,16 @@ def stores(tmp_path_factory):
 PROMPT = " ".join(f"w{i}" for i in range(10, 30))
 
 
-def decode_steps(store, predictor, device, steps=12, **kw):
+def decode_steps(store, predictor, device, steps=12, **options):
     model, runtime, config = load_offloaded_model(store, device=device, predictor=predictor,
-                                                  workers=2, **kw)
+                                                  workers=2, **options)
     # count the predictions made while decoding, outside the prefill warm-up
     pred = runtime.predictor
     runtime.decode_predictions = 0
     on_layer = pred.on_layer
 
-    def counting(layer, routing, residual, decoding, **kw):
-        keys = on_layer(layer, routing, residual, decoding, **kw)
+    def counting(layer, routing, residual, decoding, **options):
+        keys = on_layer(layer, routing, residual, decoding, **options)
         if decoding:
             runtime.decode_predictions += len(keys)
         return keys
@@ -68,8 +68,8 @@ def decode_steps(store, predictor, device, steps=12, **kw):
         out = model(input_ids=ids, past_key_values=kv, use_cache=True)
         runtime.end_prefill()
         for _ in range(steps):
-            nxt = out.logits[:, -1].argmax(-1).view(1, 1)
-            out = model(input_ids=nxt, past_key_values=kv, use_cache=True)
+            next_token = out.logits[:, -1].argmax(-1).view(1, 1)
+            out = model(input_ids=next_token, past_key_values=kv, use_cache=True)
         runtime.cache.streams.synchronize()
     return runtime
 
@@ -78,9 +78,9 @@ def decode_steps(store, predictor, device, steps=12, **kw):
 @pytest.mark.parametrize("predictor", LOOKING)
 def test_predictors_actually_predict(stores, arch, predictor):
     runtime = decode_steps(stores[arch], predictor, "cpu", device_slots=3, host_slots=0)
-    m = runtime.cache.metrics
-    assert m.pred_demand > 0
-    assert m.pred_hits > 0, f"{predictor} never predicted an expert that was used"
+    metrics = runtime.cache.metrics
+    assert metrics.pred_demand > 0
+    assert metrics.pred_hits > 0, f"{predictor} never predicted an expert that was used"
     assert runtime.decode_predictions > 0, f"{predictor} made no predictions while decoding"
     runtime.cache.close()
 
@@ -101,8 +101,8 @@ def test_predictor_params_deeper_lookahead(stores, spec):
 
 
 def test_make_predictor_parses_params():
-    p = make_predictor("combined:depth=2,extra=1,min_prob=0.05")
-    assert (p.depth, p.extra, p.min_prob) == (2, 1, 0.05)
+    predictor = make_predictor("combined:depth=2,extra=1,min_prob=0.05")
+    assert (predictor.depth, predictor.extra, predictor.min_prob) == (2, 1, 0.05)
     with pytest.raises(ValueError):
         make_predictor("nope")
 
@@ -116,11 +116,11 @@ def test_engine_generates(stores, arch, device):
                     host_slots=6, workers=2, bypass_page_cache=True)
     ids = engine.encode(PROMPT, chat=False)
     out = engine.generate_ids(ids, 8, stop_at_eos=False)
-    assert len(out) == 8 and all(0 <= t < 128 for t in out)
+    assert len(out) == 8 and all(0 <= token < 128 for token in out)
     # sampling path, and decoding back to text
     assert isinstance(engine.generate(PROMPT, 4, temperature=0.8, chat=False), str)
-    s = engine.metrics.summary()
-    assert s["tokens"] == 12 and s["lookups"] > 0 and s["decode_tok_s"] > 0
+    stats = engine.metrics.summary()
+    assert stats["tokens"] == 12 and stats["lookups"] > 0 and stats["decode_tok_s"] > 0
     engine.close()
     assert engine.cache.dev_buf is None and engine.cache.host_buf is None
 
@@ -164,8 +164,8 @@ def test_generate_cli(stores, capsys):
     main.main(["generate", "--store", str(stores["granitemoe"]), "-p", PROMPT, "--no-chat",
                "--device", "cpu", "--predictor", "lookahead:depth=2", "--max-new-tokens", "5",
                "--gpu-expert-gb", "0.0001", "--workers", "2", "--stats"])
-    err = capsys.readouterr().err
-    assert "predictor=lookahead:depth=2" in err and '"tokens": 5' in err
+    stderr = capsys.readouterr().err
+    assert "predictor=lookahead:depth=2" in stderr and '"tokens": 5' in stderr
 
 
 def test_profile_decode_runs(stores, tmp_path):
@@ -174,12 +174,12 @@ def test_profile_decode_runs(stores, tmp_path):
     rows = profile_main(["--store", str(stores["qwen2_moe"]), "--device", "cpu", "--workers", "2",
                          "--predictors", "none", "combined", "--steps", "2", "--warmup", "1",
                          "--prompt", PROMPT, "--out", str(tmp_path)])
-    assert [r["predictor"] for r in rows] == ["none", "combined"]
-    for r in rows:
-        assert r["wall_ms"] > 0 and r["step_cpu_ms"] > 0
+    assert [row["predictor"] for row in rows] == ["none", "combined"]
+    for row in rows:
+        assert row["wall_ms"] > 0 and row["step_cpu_ms"] > 0
         assert {"moe.block", "moe.route_sync", "moe.cache_get", "moe.expert_matmul",
-                "moe.shared_expert"} <= set(r["labels"]) <= set(LABELS)
-        assert (tmp_path / r["trace"]).stat().st_size > 0
+                "moe.shared_expert"} <= set(row["labels"]) <= set(LABELS)
+        assert (tmp_path / row["trace"]).stat().st_size > 0
     assert "moe.predictor" in rows[1]["labels"]
     assert "predictor=combined" in (tmp_path / "report.txt").read_text(encoding="utf-8")
 
@@ -190,7 +190,7 @@ def test_convo_replay_runs(stores, tmp_path):
     from bench.conversations import main as convo_main
 
     convos = tmp_path / "c.jsonl"
-    convos.write_text("\n".join(json.dumps(c) for c in [
+    convos.write_text("\n".join(json.dumps(conversation) for conversation in [
         {"id": "a", "persona": "focused", "style": "x", "turns": ["w10 w11 w12", "w10 w11 w13", "w10 w12"]},
         {"id": "b", "persona": "switcher", "style": "y", "turns": ["w20 w21", "w40 w41 w42"]},
     ]))
@@ -198,10 +198,11 @@ def test_convo_replay_runs(stores, tmp_path):
                        "--predictors", "none", "semantic", "--conversations", str(convos),
                        "--max-new-tokens", "3", "--out", str(tmp_path / "out")])
     assert len(rows) == 2 * 5
-    by_pred = {p: [r["tokens"] for r in rows if r["predictor"] == p] for p in ("none", "semantic")}
+    by_pred = {predictor: [row["tokens"] for row in rows if row["predictor"] == predictor]
+               for predictor in ("none", "semantic")}
     assert by_pred["none"] == by_pred["semantic"]  # same text, only loading differs
-    sem = [r for r in rows if r["predictor"] == "semantic"]
-    assert all(r["drift"] is not None for r in sem)
-    assert sem[0]["text_drift"] is None and sem[1]["text_drift"] is not None  # 1st turn has no previous
+    semantic = [row for row in rows if row["predictor"] == "semantic"]
+    assert all(row["drift"] is not None for row in semantic)
+    assert semantic[0]["text_drift"] is None and semantic[1]["text_drift"] is not None  # 1st turn has no previous
     report = (tmp_path / "out" / "report.txt").read_text(encoding="utf-8")
     assert "semantic predictor, per turn" in report and "switcher" in report

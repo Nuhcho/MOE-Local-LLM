@@ -3,7 +3,6 @@
 get_adapter(config) builds the Hugging Face model without weights (meta device) and reads off where
 the MoE block, its router and its experts are, which layers have one, and every size. Checkpoint
 names come from transformers' own conversion table. Nothing about the math is assumed:
-
   * experts must be SwiGLU, W_down @ (act(W_gate @ x) * (W_up @ x)), stored as gate_up_proj
     [E, 2I, H] and down_proj [E, H, I]. Tiny random experts are run and compared to check it.
   * the model's block is run on random inputs next to OffloadedMoEBlock. If the results are bitwise
@@ -26,23 +25,22 @@ import torch.nn.functional as F
 from torch import nn
 
 
+# This model can't be offloaded. The message says why.
 class UnsupportedModel(ValueError):
-    """This model can't be offloaded; the message says why."""
+    pass
 
 
+# Which expert weight a checkpoint tensor holds
 @dataclass(frozen=True)
 class ExpertTensor:
-    """Which expert weight a checkpoint tensor holds."""
-
     layer: int
     expert: int | None  # None for fused [E, ...] tensors
     part: str  # gate | up | gate_up | down
 
 
+# One piece of an embedding table that stays on disk (tables.DiskEmbedding)
 @dataclass(frozen=True)
 class TableShard:
-    """One shard of an embedding table that stays on disk (tables.DiskEmbedding)."""
-
     name: str  # module path
     index: int
 
@@ -62,10 +60,9 @@ _PRE_NORMS = ("pre_mlp_layernorm", "pre_feedforward_layernorm", "pre_ff_layernor
 _POST_NORMS = ("post_mlp_layernorm", "post_feedforward_layernorm")
 
 
+# How to offload one model. Made by build_adapter, cached in ADAPTERS.
 @dataclass
 class Adapter:
-    """How to offload one model: made by build_adapter, cached in ADAPTERS."""
-
     model_type: str
     moe_attr: str  # attribute of the decoder layer holding the MoE block
     router: str  # router weight [E, H] inside the block, e.g. "gate.weight"
@@ -99,59 +96,60 @@ class Adapter:
 
     # Where a checkpoint tensor goes: an ExpertTensor, a TableShard, the name of a resident weight,
     # or None if the model doesn't use it. Raises UnsupportedModel for a name nothing explains.
-    def locate(self, raw: str) -> ExpertTensor | TableShard | str | None:
-        key = raw
-        for r in self.renamings:
-            key, _ = r.rename_source_key(key)
-        if self.tables and (m := re.match(self.tables, key)):
-            return TableShard(m.group(1), int(m.group(2)))
-        target, source, conv = key, None, None
-        for conv in self.converters:
-            target, source = conv.rename_source_key(key)
+    def locate(self, raw_key: str) -> ExpertTensor | TableShard | str | None:
+        key = raw_key
+        for renaming in self.renamings:
+            key, _ = renaming.rename_source_key(key)
+        if self.tables and (match := re.match(self.tables, key)):
+            return TableShard(match.group(1), int(match.group(2)))
+        target, source, converter = key, None, None
+        for converter in self.converters:
+            target, source = converter.rename_source_key(key)
             if source is not None:
                 break
         if target not in self.weights and f"model.{target}" in self.weights:
             target = f"model.{target}"
-        m = re.search(rf"^model\.layers\.(\d+)\.{self.moe_attr}\.experts\.(gate_up_proj|down_proj)$", target)
-        if m and int(m.group(1)) in self.moe_layers:
-            fused = m.group(2).removesuffix("_proj")
+        match = re.search(rf"^model\.layers\.(\d+)\.{self.moe_attr}\.experts\.(gate_up_proj|down_proj)$", target)
+        if match and int(match.group(1)) in self.moe_layers:
+            part = match.group(2).removesuffix("_proj")
             if source is None:
-                return ExpertTensor(int(m.group(1)), None, fused)
-            return self._per_expert(raw, key, int(m.group(1)), fused, source, conv)
+                return ExpertTensor(int(match.group(1)), None, part)
+            return self._per_expert(raw_key, key, int(match.group(1)), part, source, converter)
         if source is None and target in self.weights:
             return target
-        if any(re.search(p, k) for p in self.ignore for k in (raw, key, target)):
+        if any(re.search(pattern, name) for pattern in self.ignore for name in (raw_key, key, target)):
             return None
-        why = "needs a conversion this project doesn't do" if source else "isn't part of the model"
-        raise UnsupportedModel(f"checkpoint tensor {raw!r} {why}")
+        reason = "needs a conversion this project doesn't do" if source else "isn't part of the model"
+        raise UnsupportedModel(f"checkpoint tensor {raw_key!r} {reason}")
 
     # One expert's tensor. transformers stacks the experts (MergeModulelist) and, for gate + up,
     # concatenates the sources in order: the source's position says which half it is.
-    def _per_expert(self, raw, key, layer, fused, source, conv) -> ExpertTensor:
-        ops = [(type(op).__name__, getattr(op, "dim", None)) for op in conv.operations]
-        n = len(conv.source_patterns)
-        ok = ops == [("MergeModulelist", 0)] and n == 1
-        ok |= ops == [("MergeModulelist", 0), ("Concatenate", 1)] and n == 2 and fused == "gate_up"
-        m = re.search(r"\.experts\.(\d+)\.", key)
-        if not ok or m is None:
-            raise UnsupportedModel(f"expert tensor {raw!r} is packed in an unknown way ({ops})")
-        part = fused if n == 1 else ("gate", "up")[conv.source_patterns.index(source)]
-        return ExpertTensor(layer, int(m.group(1)), part)
+    def _per_expert(self, raw_key, key, layer, fused_part, source, converter) -> ExpertTensor:
+        operations = [(type(operation).__name__, getattr(operation, "dim", None)) for operation in converter.operations]
+        num_sources = len(converter.source_patterns)
+        known = operations == [("MergeModulelist", 0)] and num_sources == 1
+        known |= (operations == [("MergeModulelist", 0), ("Concatenate", 1)] and num_sources == 2
+                  and fused_part == "gate_up")
+        match = re.search(r"\.experts\.(\d+)\.", key)
+        if not known or match is None:
+            raise UnsupportedModel(f"expert tensor {raw_key!r} is packed in an unknown way ({operations})")
+        part = fused_part if num_sources == 1 else ("gate", "up")[converter.source_patterns.index(source)]
+        return ExpertTensor(layer, int(match.group(1)), part)
 
     # Where every tensor of a checkpoint goes. Checks the names both ways before anything is
     # converted: no unexplained tensors, no missing weights.
     def plan(self, raw_keys) -> dict:
         out, unknown = {}, []
-        for k in raw_keys:
+        for raw_key in raw_keys:
             try:
-                out[k] = self.locate(k)
-            except UnsupportedModel as e:
-                unknown.append(str(e))
+                out[raw_key] = self.locate(raw_key)
+            except UnsupportedModel as error:
+                unknown.append(str(error))
         if unknown:
             raise UnsupportedModel(f"{len(unknown)} tensors can't be converted, e.g. {'; '.join(unknown[:3])}")
-        have = {v if isinstance(v, str) else f"{v.name}.weight" for v in out.values()
-                if isinstance(v, (str, TableShard))}
-        missing = self.weights - have - ({"lm_head.weight"} if self.tied else set())
+        found = {target if isinstance(target, str) else f"{target.name}.weight" for target in out.values()
+                 if isinstance(target, (str, TableShard))}
+        missing = self.weights - found - ({"lm_head.weight"} if self.tied else set())
         if missing:
             raise UnsupportedModel(f"the checkpoint has no {', '.join(sorted(missing)[:3])}"
                                    + (f" and {len(missing) - 3} more" if len(missing) > 3 else ""))
@@ -159,8 +157,9 @@ class Adapter:
 
     # The dtype a resident weight is stored and used in: `dtype`, or fp32 where transformers insists.
     def weight_dtype(self, name: str, dtype: torch.dtype) -> torch.dtype:
-        pats = {torch.bfloat16: self.fp32, torch.float16: self.fp32 + self.fp32_half}.get(dtype, [])
-        return torch.float32 if any(re.search(p.replace("*", ".*"), name) for p in pats) else dtype
+        patterns = {torch.bfloat16: self.fp32, torch.float16: self.fp32 + self.fp32_half}.get(dtype, [])
+        keep_fp32 = any(re.search(pattern.replace("*", ".*"), name) for pattern in patterns)
+        return torch.float32 if keep_fp32 else dtype
 
 
 ADAPTERS: dict[str, Adapter] = {}  # filled by get_adapter: one per distinct config
@@ -180,6 +179,7 @@ def get_adapter(config) -> Adapter:
     return replace(ADAPTERS[key], text_config=text is not config)
 
 
+# Inspect a model and work out its adapter
 def build_adapter(config) -> Adapter:
     from transformers import AutoModelForCausalLM
     from transformers.conversion_mapping import get_model_conversion_mapping
@@ -189,8 +189,8 @@ def build_adapter(config) -> Adapter:
     try:
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(copy.deepcopy(config)).eval()
-    except Exception as e:
-        raise UnsupportedModel(f"transformers can't build a {name!r} text model: {e}") from e
+    except Exception as error:
+        raise UnsupportedModel(f"transformers can't build a {name!r} text model: {error}") from error
     inner = getattr(model, "model", None)
     layers = getattr(inner, "layers", None)
     if layers is None or not hasattr(inner, "embed_tokens") or not hasattr(model, "lm_head"):
@@ -198,53 +198,65 @@ def build_adapter(config) -> Adapter:
 
     # The MoE block is the layer's child that has `experts`
     found = {}
-    for i, layer in enumerate(layers):
+    for index, layer in enumerate(layers):
         for attr, child in layer.named_children():
             if isinstance(getattr(child, "experts", None), nn.Module):
-                found[i] = attr
+                found[index] = attr
     if not found:
         raise UnsupportedModel(f"{name!r} has no MoE layers this project recognizes")
     if len(set(found.values())) != 1:
         raise UnsupportedModel(f"{name!r} has MoE blocks under several names: {sorted(set(found.values()))}")
     moe_layers, moe_attr = list(found), next(iter(found.values()))
-    blocks = [getattr(layers[i], moe_attr) for i in moe_layers]
-    shapes = [{k: tuple(v.shape) for k, v in b.state_dict().items()} for b in blocks]
-    if any(s != shapes[0] for s in shapes):
+    blocks = [getattr(layers[index], moe_attr) for index in moe_layers]
+    shapes = [{key: tuple(tensor.shape) for key, tensor in moe_block.state_dict().items()} for moe_block in blocks]
+    if any(shape != shapes[0] for shape in shapes):
         raise UnsupportedModel(f"{name!r} has MoE layers of different shapes")
 
+    # Expert sizes
     H = config.hidden_size
     block = blocks[0]
-    ex = {k: tuple(v.shape) for k, v in block.experts.state_dict().items()}
-    gu, down = ex.get("gate_up_proj", ()), ex.get("down_proj", ())
-    if set(ex) != {"gate_up_proj", "down_proj"} or len(gu) != 3 or gu[1] % 2 or gu[2] != H \
-            or down != (gu[0], H, gu[1] // 2):
-        raise UnsupportedModel(f"{name!r} experts aren't plain SwiGLU MLPs: {ex}")
-    E, I = gu[0], gu[1] // 2
-    routers = [k for k, s in shapes[0].items() if s == (E, H) and not k.startswith(("experts.", "shared_expert"))]
+    expert_shapes = {key: tuple(tensor.shape) for key, tensor in block.experts.state_dict().items()}
+    gate_up, down = expert_shapes.get("gate_up_proj", ()), expert_shapes.get("down_proj", ())
+    if set(expert_shapes) != {"gate_up_proj", "down_proj"} or len(gate_up) != 3 or gate_up[1] % 2 or gate_up[2] != H \
+            or down != (gate_up[0], H, gate_up[1] // 2):
+        raise UnsupportedModel(f"{name!r} experts aren't plain SwiGLU MLPs: {expert_shapes}")
+    E, I = gate_up[0], gate_up[1] // 2
+    routers = [key for key, shape in shapes[0].items()
+               if shape == (E, H) and not key.startswith(("experts.", "shared_expert"))]
     if len(routers) != 1:
         raise UnsupportedModel(f"{name!r} has no single [experts, hidden] router weight: {routers}")
 
+    # Buffers computed by the model's own code would be left uninitialized
     state = set(model.state_dict())
-    stray = [k for k, _ in model.named_buffers() if k not in state and not k.startswith("model.rotary_emb.")]
-    if stray:  # computed at load time by the model's own code: we would leave them uninitialized
-        raise UnsupportedModel(f"{name!r} has buffers that aren't in the checkpoint: {stray[:3]}")
-    experts = {f"model.layers.{i}.{moe_attr}.experts.{p}" for i in moe_layers for p in ex}
+    unsaved = [key for key, _ in model.named_buffers()
+               if key not in state and not key.startswith("model.rotary_emb.")]
+    if unsaved:
+        raise UnsupportedModel(f"{name!r} has buffers that aren't in the checkpoint: {unsaved[:3]}")
+
+    experts = {f"model.layers.{index}.{moe_attr}.experts.{part}" for index in moe_layers for part in expert_shapes}
     transforms = get_model_conversion_mapping(model)
+
+    # The norm right before the MoE block
     first = layers[moe_layers[0]]
-    norms = [n for n in _PRE_NORMS if hasattr(first, n)]
-    if not norms and hasattr(first, "post_attention_layernorm") and not any(hasattr(first, n) for n in _POST_NORMS):
+    norms = [norm for norm in _PRE_NORMS if hasattr(first, norm)]
+    if (not norms and hasattr(first, "post_attention_layernorm")
+            and not any(hasattr(first, norm) for norm in _POST_NORMS)):
         norms = ["post_attention_layernorm"]
+
     quirks = QUIRKS.get(name, {})
     adapter = Adapter(
         model_type=name, moe_attr=moe_attr, router=routers[0], moe_layers=moe_layers, num_experts=E,
         intermediate=I, norm_attr=norms[0] if norms else None, plain_kv=_plain_kv(layers),
         tied=bool(getattr(config, "tie_word_embeddings", False)), weights=frozenset(state - experts),
         ignore=sorted(model._keys_to_ignore_on_load_unexpected or []) + [r"rotary_emb\.inv_freq"],
-        fp32=sorted(model._keep_in_fp32_modules_strict or []), fp32_half=sorted(model._keep_in_fp32_modules or []),
-        renamings=[t for t in transforms if not isinstance(t, WeightConverter)],
-        converters=[t for t in transforms if isinstance(t, WeightConverter)], **quirks,
+        fp32=sorted(model._keep_in_fp32_modules_strict or []),
+        fp32_half=sorted(model._keep_in_fp32_modules or []),
+        renamings=[transform for transform in transforms if not isinstance(transform, WeightConverter)],
+        converters=[transform for transform in transforms if isinstance(transform, WeightConverter)], **quirks,
     )
-    with torch.random.fork_rng(devices=[]), torch.no_grad():  # the caller's random state stays as it was
+
+    # Check the math. The caller's random state stays as it was.
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
         torch.manual_seed(0)
         _check_experts(name, block.experts)
         return _check_block(adapter, config, block)
@@ -256,46 +268,49 @@ def _plain_kv(layers) -> bool:
     def width(attn, name):
         return getattr(getattr(attn, name, None), "out_features", None)
 
-    attns = [getattr(l, "self_attn", None) for l in layers]
-    return all(width(a, "k_proj") and width(a, "k_proj") == width(a, "v_proj") for a in attns)
+    attentions = [getattr(layer, "self_attn", None) for layer in layers]
+    return all(width(attention, "k_proj") and width(attention, "k_proj") == width(attention, "v_proj")
+               for attention in attentions)
 
 
 # Runs the model's expert class with tiny random weights next to the formula the runtime computes.
 def _check_experts(name: str, experts: nn.Module) -> None:
-    E, two_i, H = experts.gate_up_proj.shape
-    h, i, T = 8, 4, 6
+    E, double_i, H = experts.gate_up_proj.shape
+    small_h, small_i, num_tokens = 8, 4, 6
     try:
-        ex = copy.deepcopy(experts)
-        ex.gate_up_proj = nn.Parameter(torch.randn(E, 2 * i, h))
-        ex.down_proj = nn.Parameter(torch.randn(E, h, i))
-        for k, v in list(vars(ex).items()):  # sizes the class remembers
-            if type(v) is int and "expert" not in k and v in (H, two_i // 2):
-                setattr(ex, k, i if "intermediate" in k or v != H else h)
-        k = min(2, E)
-        x, w = torch.randn(T, h), torch.rand(T, k)
-        ids = torch.stack([torch.randperm(E)[:k] for _ in range(T)])
-        got = ex(x, ids, w)
-        want = torch.zeros(T, h)
-        for t in range(T):
-            for j, e in enumerate(ids[t].tolist()):
-                gate, up = (ex.gate_up_proj[e] @ x[t]).chunk(2)
-                want[t] += w[t, j] * (ex.down_proj[e] @ (experts.act_fn(gate) * up))
-    except Exception as err:
-        raise UnsupportedModel(f"{name!r} experts couldn't be checked: {err}") from err
-    if got.shape != want.shape or not torch.allclose(got, want, rtol=1e-4, atol=1e-5):
+        small_experts = copy.deepcopy(experts)
+        small_experts.gate_up_proj = nn.Parameter(torch.randn(E, 2 * small_i, small_h))
+        small_experts.down_proj = nn.Parameter(torch.randn(E, small_h, small_i))
+        for attr, value in list(vars(small_experts).items()):  # sizes the class remembers
+            if type(value) is int and "expert" not in attr and value in (H, double_i // 2):
+                setattr(small_experts, attr, small_i if "intermediate" in attr or value != H else small_h)
+        top_k = min(2, E)
+        x, weights = torch.randn(num_tokens, small_h), torch.rand(num_tokens, top_k)
+        ids = torch.stack([torch.randperm(E)[:top_k] for _ in range(num_tokens)])
+
+        # Compare the class with the formula
+        output = small_experts(x, ids, weights)
+        expected = torch.zeros(num_tokens, small_h)
+        for token in range(num_tokens):
+            for rank, expert in enumerate(ids[token].tolist()):
+                gate, up = (small_experts.gate_up_proj[expert] @ x[token]).chunk(2)
+                gated = experts.act_fn(gate) * up
+                expected[token] += weights[token, rank] * (small_experts.down_proj[expert] @ gated)
+    except Exception as error:
+        raise UnsupportedModel(f"{name!r} experts couldn't be checked: {error}") from error
+    if output.shape != expected.shape or not torch.allclose(output, expected, rtol=1e-4, atol=1e-5):
         raise UnsupportedModel(f"{name!r} experts compute something other than a SwiGLU MLP")
 
 
+# Stands in for the experts while a block is checked: a cheap function of its inputs
 class _StubExperts(nn.Module):
-    """Stands in for the experts while a block is checked: a cheap function of (h, ids, weights)."""
-
     def __init__(self):
         super().__init__()
         self.calls = []
 
-    def forward(self, h, ids, w):
-        self.calls.append((h, ids, w))
-        return ((ids + 1).to(w.dtype) * w).sum(-1, keepdim=True).to(h.dtype) * h
+    def forward(self, hidden, ids, weights):
+        self.calls.append((hidden, ids, weights))
+        return ((ids + 1).to(weights.dtype) * weights).sum(-1, keepdim=True).to(hidden.dtype) * hidden
 
 
 class _StubRuntime:
@@ -304,8 +319,8 @@ class _StubRuntime:
     def __init__(self):
         self.experts = _StubExperts()
 
-    def run_experts(self, layer, h, ids, w, act):
-        return self.experts(h, ids, w)
+    def run_experts(self, layer, hidden, ids, weights, act):
+        return self.experts(hidden, ids, weights)
 
 
 # Runs the model's own block (random weights, stub experts) to see how it calls its experts, and
@@ -315,55 +330,64 @@ def _check_block(adapter: Adapter, config, block: nn.Module) -> Adapter:
     runs = []
     try:
         for dtype in (torch.float32, torch.bfloat16):
-            ref = copy.deepcopy(block)
-            ref.experts = _StubExperts()
-            ref.to_empty(device="cpu")
-            for k, t in ref.state_dict().items():
-                if not t.is_floating_point():
-                    raise UnsupportedModel(f"{name!r} MoE block has a non-float weight: {k}")
-                t.normal_(0, 2 / H ** 0.5)
-            for k, t in list(ref.named_parameters()) + list(ref.named_buffers()):
-                t.data = t.data.to(adapter.weight_dtype(f"model.layers.0.{adapter.moe_attr}.{k}", dtype))
+            # A copy of the block with small random weights
+            reference = copy.deepcopy(block)
+            reference.experts = _StubExperts()
+            reference.to_empty(device="cpu")
+            for key, tensor in reference.state_dict().items():
+                if not tensor.is_floating_point():
+                    raise UnsupportedModel(f"{name!r} MoE block has a non-float weight: {key}")
+                tensor.normal_(0, 2 / H ** 0.5)
+            for key, tensor in list(reference.named_parameters()) + list(reference.named_buffers()):
+                tensor.data = tensor.data.to(adapter.weight_dtype(f"model.layers.0.{adapter.moe_attr}.{key}", dtype))
+
+            # Run it and see how it calls its experts
             x = torch.randn(1, 16, H, dtype=dtype)
-            out = ref(x.clone())
-            if len(ref.experts.calls) != 1:
-                raise UnsupportedModel(f"{name!r} MoE block runs its experts {len(ref.experts.calls)} times per call")
-            h, ids, w = ref.experts.calls[0]
-            ok = (h.shape == (16, H) and ids.dim() == 2 and ids.shape == w.shape and ids.shape[0] == 16
-                  and not ids.is_floating_point() and int(ids.min()) >= 0 and int(ids.max()) < E
-                  and all(len(set(r)) == len(r) for r in ids.tolist()))
-            if not ok:
+            out = reference(x.clone())
+            if len(reference.experts.calls) != 1:
+                raise UnsupportedModel(
+                    f"{name!r} MoE block runs its experts {len(reference.experts.calls)} times per call")
+            hidden, ids, weights = reference.experts.calls[0]
+            understood = (hidden.shape == (16, H) and ids.dim() == 2 and ids.shape == weights.shape
+                          and ids.shape[0] == 16 and not ids.is_floating_point()
+                          and int(ids.min()) >= 0 and int(ids.max()) < E
+                          and all(len(set(token_ids)) == len(token_ids) for token_ids in ids.tolist()))
+            if not understood:
                 raise UnsupportedModel(f"{name!r} MoE block calls its experts in an unknown way")
-            runs.append((ref, x, out, ids, w))
+            runs.append((reference, x, out, ids, weights))
     except UnsupportedModel:
         raise
-    except Exception as err:
-        raise UnsupportedModel(f"{name!r} MoE block couldn't be checked: {err}") from err
+    except Exception as error:
+        raise UnsupportedModel(f"{name!r} MoE block couldn't be checked: {error}") from error
+
+    # Try each kind of routing OffloadedMoEBlock knows
     adapter = replace(adapter, top_k=runs[0][3].shape[1])
-    for routing, norm in (("softmax_topk", False), ("softmax_topk", True), ("topk_softmax", False)):
+    for routing, norm_topk in (("softmax_topk", False), ("softmax_topk", True), ("topk_softmax", False)):
         for fp32 in (False, True):
-            cand = replace(adapter, native=True, routing=routing, norm_topk_prob=norm, fp32_weights=fp32,
-                           has_shared_expert=hasattr(block, "shared_expert"))
-            if _matches(cand, config, runs):
-                return cand
+            candidate = replace(adapter, native=True, routing=routing, norm_topk_prob=norm_topk, fp32_weights=fp32,
+                                has_shared_expert=hasattr(block, "shared_expert"))
+            if _matches(candidate, config, runs):
+                return candidate
     return adapter
 
 
+# Does OffloadedMoEBlock with this adapter give bitwise the same results as the model's own block?
 def _matches(adapter: Adapter, config, runs) -> bool:
     from .moe_block import OffloadedMoEBlock
 
-    for ref, x, out, ids, w in runs:
-        rt = _StubRuntime()
+    for reference, x, out, ids, weights in runs:
+        runtime = _StubRuntime()
         try:
-            ours = OffloadedMoEBlock(0, config, adapter, rt).to(x.dtype)
-            ours.load_state_dict(ref.state_dict())
-            if any(a.dtype != b.dtype for a, b in zip(ours.state_dict().values(), ref.state_dict().values())):
+            ours = OffloadedMoEBlock(0, config, adapter, runtime).to(x.dtype)
+            ours.load_state_dict(reference.state_dict())
+            if any(our_weight.dtype != its_weight.dtype
+                   for our_weight, its_weight in zip(ours.state_dict().values(), reference.state_dict().values())):
                 return False  # transformers keeps some of its weights in fp32
-            got = ours(x.clone())
+            our_out = ours(x.clone())
         except (AttributeError, KeyError, RuntimeError, TypeError):  # other weights or config fields
             return False
-        _, ids2, w2 = rt.experts.calls[0]
-        if not (isinstance(out, torch.Tensor) and torch.equal(ids, ids2) and w.dtype == w2.dtype
-                and torch.equal(w, w2) and torch.equal(out, got)):
+        _, our_ids, our_weights = runtime.experts.calls[0]
+        if not (isinstance(out, torch.Tensor) and torch.equal(ids, our_ids) and weights.dtype == our_weights.dtype
+                and torch.equal(weights, our_weights) and torch.equal(out, our_out)):
             return False
     return True

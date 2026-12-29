@@ -295,7 +295,7 @@ class Qwen4Step:
     # Only when nothing in a token needs the CPU
     def _can_replay(self) -> bool:
         rt = self.runtime
-        decoder = rt._table_dec
+        decoder = rt._syncfree_decoder
         return bool(rt.decoding and rt.syncfree and rt.nf4_fused and decoder and not rt._pending
                     and decoder.table is rt.cache.table and rt._gpu_routing() and not rt.profile)
 
@@ -303,7 +303,7 @@ class Qwen4Step:
         rt = self.runtime
         stager, all_in_vram = rt.get_stager(), rt.cache.all_on_device()
         rt._set_stats_flag()
-        key = (id(rt._table_dec), id(stager), all_in_vram, rt._stats_flag, self.state.version)
+        key = (id(rt._syncfree_decoder), id(stager), all_in_vram, rt._stats_flag, self.state.version)
         if key != self.key:
             self._record(stager, all_in_vram)
             self.key = key
@@ -328,7 +328,7 @@ class Qwen4Step:
                 rt.stage_after(l, guess)
             rt.stage_wait(l)
             self.routing[l] = (ids, guess, h)
-            return rt.syncfree_experts(rt._table_dec, l, h, ids, weights)
+            return rt.syncfree_experts(rt._syncfree_decoder, l, h, ids, weights)
 
         graph = torch.cuda.CUDAGraph()
         with _recording(graph, torch.cuda.graph_pool_handle(), stager.stream if stager else None):

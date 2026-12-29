@@ -24,10 +24,9 @@ CODE_LINE = re.compile(r"[{};]|^\s*(def|class|import|return|for|while|if)\b|==|=
 WORD = re.compile(r"\w+", re.UNICODE)
 
 
+# How a message is written. Every value is between 0 and 1.
 @dataclass
 class Style:
-    """Writing-style summary of one message. Every field is scaled to [0, 1]."""
-
     length: float  # log-scaled word count: 0 = empty, 1 = 200+ words
     code: float  # share of lines that look like code (or sit inside ``` fences)
     question: float  # questions per sentence, capped at 1
@@ -38,21 +37,12 @@ class Style:
         return self.length, self.code, self.question, self.non_ascii
 
 
-# Function: style_of
-# Params:
-#     text (str): one user message.
-# Returns:
-#     Style: its length, code share, question rate, non-ASCII share and content words.
-# Description:
-#     length    = min(1, ln(1 + words) / ln(201))
-#     code      = code-like lines / lines   (lines inside ``` fences count as code)
-#     question  = min(1, "?" count / sentences)
-#     non_ascii = non-ASCII letters / letters
-# Usage:
-#     s = style_of("How do I sort a list in Python?")
+# Measure how a message is written
 def style_of(text: str) -> Style:
     words = WORD.findall(text.lower())
-    lines = [l for l in text.splitlines() if l.strip()] or [""]
+    lines = [line for line in text.splitlines() if line.strip()] or [""]
+
+    # Lines that look like code, or are inside ``` fences
     fenced, code_lines = False, 0
     for line in lines:
         if line.strip().startswith("```"):
@@ -60,49 +50,27 @@ def style_of(text: str) -> Style:
             code_lines += 1
         elif fenced or CODE_LINE.search(line):
             code_lines += 1
+
     sentences = max(1, len(re.findall(r"[.!?]+", text)))
-    letters = [c for c in text if c.isalpha()]
+    letters = [letter for letter in text if letter.isalpha()]
     return Style(
         length=min(1.0, math.log1p(len(words)) / math.log(201)),
         code=code_lines / len(lines),
         question=min(1.0, text.count("?") / sentences),
-        non_ascii=sum(not c.isascii() for c in letters) / len(letters) if letters else 0.0,
-        words=frozenset(w for w in words if len(w) >= 3 and w not in STOPWORDS),
+        non_ascii=sum(not letter.isascii() for letter in letters) / len(letters) if letters else 0.0,
+        words=frozenset(word for word in words if len(word) >= 3 and word not in STOPWORDS),
     )
 
 
-# Function: text_drift
-# Params:
-#     prev (Style): the user's previous message.
-#     cur (Style): the new message.
-#     w_words (float): weight of word overlap; the rest goes to the style difference.
-# Returns:
-#     float in [0, 1]: 0 = same words and style, 1 = nothing in common.
-# Description:
-#     word_drift  = 1 - |A ∩ B| / |A ∪ B|          (Jaccard distance of content words;
-#                                                   0.5 if either message has none)
-#     style_drift = mean_i |prev_i - cur_i|        over (length, code, question, non_ascii)
-#     drift       = w_words * word_drift + (1 - w_words) * style_drift
-# Usage:
-#     d = text_drift(style_of(old), style_of(new))
-def text_drift(prev: Style, cur: Style, w_words: float = 0.7) -> float:
-    a, b = prev.words, cur.words
-    word = 1.0 - len(a & b) / len(a | b) if a and b else 0.5
-    style = sum(abs(x - y) for x, y in zip(prev.vector(), cur.vector())) / 4
-    return w_words * word + (1 - w_words) * style
+# How different two messages are, by their words and by how they are written: 0 = the same
+def text_drift(prev: Style, current: Style, w_words: float = 0.7) -> float:
+    words_before, words_now = prev.words, current.words
+    word_change = (1.0 - len(words_before & words_now) / len(words_before | words_now)
+                   if words_before and words_now else 0.5)
+    style_change = sum(abs(before - now) for before, now in zip(prev.vector(), current.vector())) / 4
+    return w_words * word_change + (1 - w_words) * style_change
 
 
-# Function: style_prior
-# Params:
-#     s (Style): the user's first message.
-#     base (float): the prior with no signal either way.
-# Returns:
-#     float in [0.2, 0.8]: a first guess of the user's topic drift.
-# Description:
-#     A first message full of code is usually one focused task (lower drift); one made of
-#     several short questions is more exploratory (higher drift).
-#         prior = clamp(base + 0.2 * question - 0.2 * code, 0.2, 0.8)
-# Usage:
-#     drift = style_prior(style_of(first_message))
-def style_prior(s: Style, base: float = 0.5) -> float:
-    return min(0.8, max(0.2, base + 0.2 * s.question - 0.2 * s.code))
+# First guess of a new user's drift: code usually means one task, many questions mean exploring
+def style_prior(style: Style, base: float = 0.5) -> float:
+    return min(0.8, max(0.2, base + 0.2 * style.question - 0.2 * style.code))

@@ -19,8 +19,14 @@ triton = ["triton; sys_platform != 'win32'", "triton-windows>=3.7,<3.8; sys_plat
 # the suite's dashboard database (bench/db.py, PostgreSQL)
 dashboard = ["psycopg[binary]>=3.2"]
 
+# the local server and its window (moeprefetch/server.py)
+server = ["fastapi", "uvicorn", "pywebview"]
+
 [tool.setuptools]
 packages = ["moeprefetch", "moeprefetch.predictors"]
+
+[tool.setuptools.package-data]
+moeprefetch = ["web/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

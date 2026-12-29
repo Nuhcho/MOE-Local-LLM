@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>moeprefetch</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f7f5; --panel: #fff; --ink: #1d1f1e; --dim: #667069; --line: #dcdfda;
+          --accent: #1f6f54; --accent-ink: #fff; --mine: #e6efe9; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161918; --panel: #1e2221; --ink: #e8ebe9; --dim: #98a39d; --line: #333937;
+            --accent: #5fc09c; --accent-ink: #10211b; --mine: #24332d; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--ink);
+         font: 15px/1.55 system-ui, sans-serif; }
+  header, form { display: flex; gap: 8px; padding: 10px 16px; background: var(--panel); align-items: center; }
+  header { border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  form { border-top: 1px solid var(--line); align-items: flex-end; }
+  #store { flex: 1; min-width: 180px; }
+  input, textarea, button { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 7px;
+                            padding: 7px 11px; background: var(--bg); }
+  textarea { flex: 1; resize: none; height: 62px; }
+  button { cursor: pointer; }
+  button.main { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #chat { flex: 1; overflow-y: auto; padding: 20px 16px; }
+  .turn { max-width: 760px; margin: 0 auto 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .user { background: var(--mine); border-radius: 9px; padding: 9px 13px; }
+  .problem { color: #c0392b; }
+  details { color: var(--dim); font-size: 14px; margin-bottom: 6px; }
+  #stats { padding: 5px 16px; color: var(--dim); font-size: 13px; background: var(--panel);
+           font-variant-numeric: tabular-nums; min-height: 30px; }
+</style>
+</head>
+<body>
+<header>
+  <input id="store" placeholder="Folder of a converted model, e.g. D:/store/qwen4-nf4" aria-label="Model folder">
+  <button id="load">Load</button>
+  <button id="unload">Unload</button>
+  <button id="clear">New chat</button>
+</header>
+<main id="chat" aria-live="polite"></main>
+<div id="stats" role="status"></div>
+<form id="form">
+  <textarea id="text" placeholder="Message (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
+  <button id="send" class="main">Send</button>
+  <button id="stop" type="button" disabled>Stop</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+let history = [], busy = false, model = null, chatId = null, version = 0;
+
+async function call(path, body) {
+  const response = await fetch(path, body === undefined ? {} :
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  if (!response.ok) throw new Error((await response.json()).error?.message ?? response.statusText);
+  return response;
+}
+
+function add(className, text = "") {
+  const turn = document.createElement("div");
+  turn.className = "turn " + className;
+  turn.textContent = text;
+  $("chat").append(turn);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return turn;
+}
+
+function update() {
+  $("send").disabled = busy || !model;
+  $("stop").disabled = !busy || !chatId;
+  $("load").disabled = $("unload").disabled = busy;
+}
+
+async function refresh() {
+  try {
+    const stats = await (await call("/api/stats")).json();
+    model = stats.model;
+    const parts = [model ? `${model.id} (${model.experts_in_vram} of ${model.experts} experts fit in VRAM)` : "No model loaded"];
+    if (stats.running) parts.push(stats.running.tokens ? `${stats.running.tokens} tokens, ${stats.running.tok_s} tok/s` : "reading…");
+    else if (stats.last) parts.push(`last reply ${stats.last.tok_s} tok/s, read ${stats.last.prompt_tokens - stats.last.reused_tokens} new tokens in ${stats.last.prefill_s} s`);
+    const memory = stats.memory;
+    if (memory.vram_total_gb) parts.push(`VRAM ${memory.vram_used_gb} of ${memory.vram_total_gb} GB`);
+    if (memory.ram_free_gb) parts.push(`RAM ${memory.ram_free_gb} GB free`);
+    $("stats").textContent = parts.join("  ·  ");
+    if (model && !$("store").value) $("store").value = model.store;
+  } catch { model = null; $("stats").textContent = "The server isn't answering."; }
+  update();
+}
+
+async function manage(path, body, label) {
+  busy = true; update();
+  $("stats").textContent = label;
+  try { await call(path, body); } catch (error) { add("problem", error.message); }
+  busy = false;
+  refresh();
+}
+
+async function send(text) {
+  const mine = version;
+  history.push({role: "user", content: text});
+  add("user", text);
+  const turn = add("reply"), reply = {role: "assistant", content: "", reasoning_content: ""};
+  const answer = document.createElement("div");
+  let thinking = null;
+  turn.append(answer);
+  busy = true; update();
+  try {
+    const response = await call("/v1/chat/completions", {messages: history, stream: true});
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let rest = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      const events = (rest + value).split("\n\n");
+      rest = events.pop();
+      for (const event of events) {
+        if (event === "data: [DONE]") continue;
+        const data = JSON.parse(event.slice(6));
+        if (data.error) throw new Error(data.error.message);
+        chatId = data.id; update();
+        const delta = data.choices[0]?.delta ?? {};
+        if (delta.reasoning_content) {
+          if (!thinking) {
+            const box = document.createElement("details"), title = document.createElement("summary");
+            title.textContent = "Thinking";
+            thinking = document.createElement("div");
+            box.append(title, thinking);
+            turn.prepend(box);
+          }
+          thinking.textContent = reply.reasoning_content += delta.reasoning_content;
+        }
+        if (delta.content) answer.textContent = reply.content += delta.content;
+        const chat = $("chat");
+        if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120) chat.scrollTop = chat.scrollHeight;
+      }
+    }
+  } catch (error) { if (mine === version) add("problem", error.message); }
+  // "New chat" may have been pressed meanwhile
+  if (mine === version) {
+    if (reply.content || reply.reasoning_content) history.push(reply); else history.pop();
+  }
+  busy = false; chatId = null;
+  refresh();
+}
+
+$("form").addEventListener("submit", event => {
+  event.preventDefault();
+  const text = $("text").value.trim();
+  if (!text || busy || !model) return;
+  $("text").value = "";
+  send(text);
+});
+$("text").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("form").requestSubmit(); }
+});
+const stop = () => { if (chatId) call("/api/stop", {id: chatId}).catch(() => {}); };
+$("stop").addEventListener("click", stop);
+$("load").addEventListener("click", () => manage("/api/load", {store: $("store").value.trim()}, "Loading…"));
+$("unload").addEventListener("click", () => manage("/api/unload", {}, "Unloading…"));
+$("clear").addEventListener("click", () => { stop(); version++; history = []; $("chat").replaceChildren(); $("text").focus(); });
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

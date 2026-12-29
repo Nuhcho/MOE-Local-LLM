@@ -325,6 +325,87 @@ if triton is not None:
                                GROUP, BLOCK_P, GROUPED)
         tl.store(part_ptr + expert * H + rows64, (output.to(dtype).to(tl.float32) * weight).to(dtype), mask=row_mask)
 
+    # ---- reading a prompt: many tokens at once ----------------------------------------------------
+    # A job is one expert and up to TOKENS of the tokens routed to it: (address, first pair, count).
+    # A pair is one (token, expert) routing, and pairs are sorted by expert.
+
+    # x @ weight.T for a block of tokens and a block of packed rows. The weights are rounded to bf16 as
+    # the unpacked path does, so that the GPU's matrix units can multiply them.
+    @triton.jit
+    def _block_dot(code_ptr, scale_ptr, levels_ptr, rows, row_mask, x_ptr, x_rows, x_mask, K,
+                   GROUP: tl.constexpr, BLOCK_P: tl.constexpr, TOKENS: tl.constexpr, BLOCK_N: tl.constexpr,
+                   MASKED: tl.constexpr):
+        half = K // 2
+        total = tl.zeros([TOKENS, BLOCK_N], dtype=tl.float32)
+        for start in range(0, half, BLOCK_P):
+            pair = start + tl.arange(0, BLOCK_P)
+            weight_mask, token_mask = row_mask[:, None], x_mask[:, None]
+            if MASKED:  # K isn't a multiple of the step
+                weight_mask = weight_mask & (pair[None, :] < half)
+                token_mask = token_mask & (pair[None, :] < half)
+
+            byte = tl.load(code_ptr + rows[:, None] * half + pair[None, :], mask=weight_mask, other=0).to(tl.int32)
+            scale = tl.load(scale_ptr + (rows[:, None] * K + 2 * pair[None, :]) // GROUP, mask=weight_mask, other=0.0)
+            weight0 = (tl.load(levels_ptr + (byte & 0xF)) * scale).to(tl.bfloat16)
+            weight1 = (tl.load(levels_ptr + (byte >> 4)) * scale).to(tl.bfloat16)
+            x_pair = x_ptr + x_rows[:, None] * K + 2 * pair[None, :]
+            x0 = tl.load(x_pair, mask=token_mask, other=0.0)
+            x1 = tl.load(x_pair + 1, mask=token_mask, other=0.0)
+            total = tl.dot(x0, tl.trans(weight0), total)
+            total = tl.dot(x1, tl.trans(weight1), total)
+        return total
+
+    # silu(gate * x) * (up * x) for one job and one block of rows
+    @triton.jit(do_not_specialize=["SCALE_START"])
+    def _batch_gate_up(x_ptr, job_ptr, token_ptr, levels_ptr, act_ptr, H, I, SCALE_START,
+                       GROUP: tl.constexpr, BLOCK_P: tl.constexpr, TOKENS: tl.constexpr, BLOCK_N: tl.constexpr,
+                       MASKED: tl.constexpr):
+        job = job_ptr + tl.program_id(1) * 3
+        address, first_pair, count = tl.load(job), tl.load(job + 1), tl.load(job + 2)
+        code_ptr = address.to(tl.pointer_type(tl.uint8))
+        scale_ptr = address.to(tl.pointer_type(tl.float32)) + SCALE_START
+
+        rows = (tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        row_mask = rows < I
+        pairs = first_pair + tl.arange(0, TOKENS)
+        pair_mask = tl.arange(0, TOKENS) < count
+        tokens = tl.load(token_ptr + pairs, mask=pair_mask, other=0)
+
+        gate = _block_dot(code_ptr, scale_ptr, levels_ptr, rows, row_mask, x_ptr, tokens, pair_mask, H,
+                          GROUP, BLOCK_P, TOKENS, BLOCK_N, MASKED)
+        up = _block_dot(code_ptr, scale_ptr, levels_ptr, rows + I, row_mask, x_ptr, tokens, pair_mask, H,
+                        GROUP, BLOCK_P, TOKENS, BLOCK_N, MASKED)
+
+        # Rounded where the unpacked path rounds
+        gate = gate.to(tl.bfloat16).to(tl.float32)
+        up = up.to(tl.bfloat16).to(tl.float32)
+        activated = (gate / (1.0 + tl.exp(-gate))).to(tl.bfloat16).to(tl.float32)
+        tl.store(act_ptr + pairs[:, None] * I + rows[None, :], (activated * up).to(tl.bfloat16),
+                 mask=pair_mask[:, None] & row_mask[None, :])
+
+    # weight * (down * act) for one job and one block of rows. Every pair has its own row in `part`.
+    @triton.jit(do_not_specialize=["CODE_START", "SCALE_START"])
+    def _batch_down(act_ptr, job_ptr, place_ptr, weight_ptr, levels_ptr, part_ptr, H, I, CODE_START, SCALE_START,
+                    GROUP: tl.constexpr, BLOCK_P: tl.constexpr, TOKENS: tl.constexpr, BLOCK_N: tl.constexpr,
+                    MASKED: tl.constexpr):
+        job = job_ptr + tl.program_id(1) * 3
+        address, first_pair, count = tl.load(job), tl.load(job + 1), tl.load(job + 2)
+        code_ptr = (address + CODE_START).to(tl.pointer_type(tl.uint8))
+        scale_ptr = address.to(tl.pointer_type(tl.float32)) + SCALE_START
+
+        rows = (tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        row_mask = rows < H
+        pairs = first_pair + tl.arange(0, TOKENS)
+        pair_mask = tl.arange(0, TOKENS) < count
+
+        output = _block_dot(code_ptr, scale_ptr, levels_ptr, rows, row_mask, act_ptr, pairs, pair_mask, I,
+                            GROUP, BLOCK_P, TOKENS, BLOCK_N, MASKED)
+        weight = tl.load(weight_ptr + pairs, mask=pair_mask, other=0.0).to(tl.float32)
+        place = tl.load(place_ptr + pairs, mask=pair_mask, other=0)
+        tl.store(part_ptr + place[:, None] * H + rows[None, :],
+                 (output.to(tl.bfloat16).to(tl.float32) * weight[:, None]).to(tl.bfloat16),
+                 mask=pair_mask[:, None] & row_mask[None, :])
+
 
 MAX_EXPERTS = 64  # routed experts per layer and token that one launch handles
 # Kernel tiles: rows per program, byte pairs per step, warps, stages. Tuned on Qwen1.5-MoE with an
@@ -424,6 +505,85 @@ class LayerDecoder:
                      num_warps=tile[2], num_stages=tile[3]),
                  x, out, num_experts, H, I, accumulate)
         return out
+
+
+# Runs many tokens through a layer's NF4 experts, a few launches per batch instead of ~13 per expert.
+# Same rounding as the unpacked path except for the order of the sums, so equal up to rounding.
+class BatchDecoder:
+    BLOCK_N = 32  # rows per program
+    BLOCK_P = 32  # bytes per step
+
+    def __init__(self, layout, levels):
+        self.H, self.I, self.G = layout.hidden, layout.intermediate, layout.group_size
+        self.levels = levels
+
+        # Where things start in a record: down's codes (bytes), all scales, down's scales (float32 units)
+        self.code0 = self.I * self.H
+        self.scale0 = (layout.numel // 2) // 4
+        self.down_scale0 = self.scale0 + 2 * self.I * self.H // self.G
+
+        # Tiny models: the last step goes past the end of a row
+        self.masked = (self.H // 2) % self.BLOCK_P != 0 or (self.I // 2) % self.BLOCK_P != 0
+
+    @staticmethod
+    def supports(layout, act, x) -> bool:
+        return (AVAILABLE and x.is_cuda and x.dim() == 2 and x.is_contiguous() and x.dtype == torch.bfloat16
+                and type(act).__name__ in ("SiLUActivation", "SiLU")
+                and layout.hidden % 2 == 0 and layout.intermediate % 2 == 0 and layout.group_size % 2 == 0
+                and (layout.numel // 2) % 4 == 0)
+
+    # Sort one layer's routing (ids on the CPU, weights on the GPU) by expert
+    def begin(self, x, ids, weights) -> None:
+        num_tokens, top_k = ids.shape
+        flat = ids.reshape(-1)
+        order = flat.argsort(stable=True)
+        tokens = order // top_k
+
+        # Each token's outputs are stored in ascending expert order, the order they are added in
+        rank = ids.argsort(-1).argsort(-1).reshape(-1)[order]
+        place = tokens * top_k + rank
+
+        self.x, self.top_k = x, top_k
+        counts = flat.bincount()
+        self.count = counts.tolist()
+        self.first = (counts.cumsum(0) - counts).tolist()
+        self.tokens, self.place, order = _send(torch.stack([tokens, place, order]), x.device).unbind(0)
+        self.weights = weights.reshape(-1)[order]
+        self.activated = torch.empty((len(flat), self.I), dtype=x.dtype, device=x.device)
+        self.parts = torch.empty((num_tokens, top_k, self.H), dtype=x.dtype, device=x.device)
+
+        # Big jobs reuse each unpacked weight more often, small ones waste less on rare experts
+        used = sum(1 for count in self.count if count)
+        self.job_tokens, self.warps = (64, 2) if len(flat) >= 32 * used else (16, 1)
+
+    # Run some experts: a list of (expert, address of its record)
+    def run(self, experts) -> None:
+        jobs = [(address, self.first[expert] + start, min(self.job_tokens, self.count[expert] - start))
+                for expert, address in experts for start in range(0, self.count[expert], self.job_tokens)]
+        if not jobs:
+            return
+        H, I = self.H, self.I
+        job_ptr = _send(torch.tensor(jobs), self.x.device)
+        tiles = dict(GROUP=self.G, BLOCK_P=self.BLOCK_P, TOKENS=self.job_tokens, BLOCK_N=self.BLOCK_N,
+                     MASKED=self.masked, num_warps=self.warps, num_stages=1)
+        _batch_gate_up[(triton.cdiv(I, self.BLOCK_N), len(jobs))](
+            self.x, job_ptr, self.tokens, self.levels, self.activated, H, I, self.scale0, **tiles)
+        _batch_down[(triton.cdiv(H, self.BLOCK_N), len(jobs))](
+            self.activated, job_ptr, self.place, self.weights, self.levels, self.parts, H, I, self.code0,
+            self.down_scale0, **tiles)
+
+    # Add up every token's experts, one at a time like the unpacked path
+    def finish(self) -> torch.Tensor:
+        out = torch.zeros_like(self.x)
+        for rank in range(self.top_k):
+            out += self.parts[:, rank]
+        self.x = self.tokens = self.place = self.weights = self.activated = self.parts = None
+        return out
+
+
+# To the GPU without waiting for it
+def _send(tensor: torch.Tensor, device) -> torch.Tensor:
+    return tensor.pin_memory().to(device, non_blocking=True)
 
 
 # Can the fused kernels write to this tensor?

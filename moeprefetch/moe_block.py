@@ -58,6 +58,9 @@ class Runtime:
         self.nf4_fused = os.environ.get("MOE_NF4_EXACT", "") in ("", "0")
         self._decoder = None  # nf4_kernel.LayerDecoder, built on first use
 
+        # The same for prompts (nf4_kernel.BatchDecoder). MOE_NO_FUSED_PREFILL=1 turns it off.
+        self.nf4_batch = os.environ.get("MOE_NO_FUSED_PREFILL", "") in ("", "0")
+
         # Sync-free decode: when RAM holds every expert, the GPU finds each one through cache.table and
         # no layer waits for the CPU. The routing is copied back later for the bookkeeping.
         # MOE_NO_SYNCFREE=1 turns it off.
@@ -161,8 +164,11 @@ class Runtime:
 
         keys = [(layer, expert) for expert in experts]
         cache.begin_layer(layer, keys)
-        with label(self, "moe.prefetch_urgent"):
-            cache.prefetch(keys, urgent=True)
+        streaming = (not self.decoding and hidden.shape[0] > 1 and self.nf4_batch and self.nf4_fused
+                     and self.streams_prompts() and nf4_kernel.BatchDecoder.supports(cache.layout, act, hidden))
+        if not streaming:
+            with label(self, "moe.prefetch_urgent"):
+                cache.prefetch(keys, urgent=True)
 
         # Score the predictions made for this layer
         if self.decoding:
@@ -191,6 +197,24 @@ class Runtime:
                 and nf4_kernel.LayerDecoder.supports(cache.layout, cache.dev_buf, act, hidden)):
             return self._run_packed(keys, hidden, ids_cpu, expert_weights.to(hidden.dtype), predict)
 
+        # NF4 prompt: all of the layer's experts with a few kernels
+        if not single and self.nf4_batch and self.nf4_fused and cache.dequant is not None:
+            if nf4_kernel.BatchDecoder.supports(cache.layout, act, hidden):
+                return self._run_batch(keys, hidden, ids_cpu, expert_weights.to(hidden.dtype), predict)
+
+        # The tokens of each expert, and its place in their top-k. Sorted once for the whole layer.
+        if not single:
+            top_k = ids_cpu.shape[1]
+            flat = ids_cpu.reshape(-1)
+            order = flat.argsort(stable=True)
+            counts = flat.bincount()
+            ends = counts.cumsum(0).tolist()
+            counts = counts.tolist()
+            order = order.to(hidden.device)
+            sorted_tokens = order // top_k
+            sorted_hidden = hidden[sorted_tokens]
+            sorted_weights = expert_weights.reshape(-1)[order, None]
+
         # Experts already in VRAM first, so the rest have time to arrive
         outputs = {}
         ordered = sorted(keys, key=lambda expert_key: not cache.on_device(expert_key))
@@ -198,16 +222,14 @@ class Runtime:
         for i, key in enumerate(ordered):
             if i == num_ready:
                 predict()  # before the first expert that still waits for a disk read
-            # Tokens routed to this expert, and its place in their top-k
-            tokens, ranks = torch.where(ids_cpu == key[1])
             with label(self, "moe.cache_get"):
                 gate_up, down = cache.get(key)
             if single:
-                rank = int(ranks[0])
-                x, weight = hidden[:1], expert_weights[:1, rank : rank + 1]
+                rank = ids_cpu[0].tolist().index(key[1])
+                tokens, x, weight = None, hidden[:1], expert_weights[:1, rank : rank + 1]
             else:
-                tokens, ranks = tokens.to(hidden.device), ranks.to(hidden.device)
-                x, weight = hidden[tokens], expert_weights[tokens, ranks, None]
+                part = slice(ends[key[1]] - counts[key[1]], ends[key[1]])
+                tokens, x, weight = sorted_tokens[part], sorted_hidden[part], sorted_weights[part]
             with label(self, "moe.expert_matmul"):
                 # Gate and up in one matmul, then split
                 gate, up = F.linear(x, gate_up).chunk(2, dim=-1)
@@ -508,6 +530,42 @@ class Runtime:
         self._counts_host.copy_(self.counts, non_blocking=True)
         self._counts_copied.record()
         self.counts.mul_(self.rebalance_decay)
+
+    # Many tokens through a layer's NF4 experts
+    def _run_batch(self, keys, hidden, ids_cpu, expert_weights, predict):
+        cache = self.cache
+        decoder = nf4_kernel.BatchDecoder(cache.layout, cache.dequant.levels)
+        decoder.begin(hidden, ids_cpu, expert_weights)
+
+        # RAM holds every expert: the ones in VRAM stay there, so a prompt doesn't push out the hot ones
+        if self.streams_prompts():
+            for batch in cache.stream_layer(keys[0][0], [expert for _, expert in keys]):
+                decoder.run(batch)
+            predict()
+            cache.unprotect()
+            return decoder.finish()
+
+        # Otherwise through the VRAM tier, experts already there first
+        batch_size = max(1, min(len(cache.dev_buf), nf4_kernel.MAX_EXPERTS))
+        ready = [key for key in keys if cache.on_device(key)]
+        rest = [key for key in keys if not cache.on_device(key)]
+        for group in (ready, rest):
+            if group is rest:
+                predict()
+            for start in range(0, len(group), batch_size):
+                batch = group[start : start + batch_size]
+                with label(self, "moe.cache_get"):
+                    slots = [cache.get_slot(key) for key in batch]
+                with label(self, "moe.expert_matmul"):
+                    decoder.run([(key[1], cache.dev_buf[slot].data_ptr()) for key, slot in zip(batch, slots)])
+                for key in batch:
+                    cache.release(key)
+        cache.unprotect()
+        return decoder.finish()
+
+    # Can prompts read experts straight from RAM, leaving the VRAM tier as it is?
+    def streams_prompts(self) -> bool:
+        return self.syncfree and self.cache.table is not None
 
     # NF4 decode straight from the packed weights: experts in VRAM as one batch, the rest as a second
     # one once they are loaded

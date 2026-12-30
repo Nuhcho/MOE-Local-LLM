@@ -71,7 +71,7 @@ def _run(engine, length, steps=20):
 
 # Lengths: the shortest prompts, around the indexer's limit, and across a growth of the buffers
 @NEEDS_FUSED
-@pytest.mark.parametrize("predictor", ["none", LOOKAHEAD, DEEP, "combined"])
+@pytest.mark.parametrize("predictor", ["none", LOOKAHEAD, DEEP, "combined", LOOKAHEAD + ",stage=3"])
 @pytest.mark.parametrize("name,host_slots", [("nf4", 10_000), ("nf4", 0), ("fp32", 0)])
 def test_same_logits_as_the_plain_forward(stores, name, host_slots, predictor, monkeypatch):
     monkeypatch.setattr(qwen4_step, "CHUNK", 128)
@@ -84,6 +84,8 @@ def test_same_logits_as_the_plain_forward(stores, name, host_slots, predictor, m
     assert isinstance(step._step, Qwen4Step)
     one_graph = host_slots > 0 and predictor != "combined"
     assert (step._step.captures > 0) == one_graph
+    # The layer before the n-gram layer is its own graph, so the CPU can read the rows meanwhile
+    assert (step._step.front_graph is not None) == one_graph and step._step.split == 1
     check_cache(step.cache)
     step.close()
     plain.close()

@@ -12,6 +12,7 @@ from . import kv_reuse
 from .kv import StreamingKVCache
 from .model import load_offloaded_model
 from .predictors import PromptInfo
+from .tables import DiskEmbedding
 
 
 PROMPT_PIECE = 2048  # longer prompts are read in pieces of this many tokens, which caps the VRAM they need
@@ -231,3 +232,6 @@ class Engine:
         self._step = None
         self.close_kv()
         self.cache.close()
+        for module in self.model.modules():
+            if isinstance(module, DiskEmbedding):
+                module.close()

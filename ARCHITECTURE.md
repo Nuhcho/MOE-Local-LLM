@@ -1772,6 +1772,56 @@ some values differ in their last bit from a forward with a growing cache. With t
 logits are bitwise equal. Over the same 16 tokens the effect is KL 0.0003, against 0.0075 for the
 fused NF4 kernels.
 
+### Qwen4 overhead (2026-12-29)
+
+A Qwen4 token at default budgets took ~22 ms, and the GPU was busy for ~21 ms of it, so Python wasn't
+the problem. One token's kernels, from a profile of the same code the graph records:
+
+| Part | GPU time | Kernels |
+|---|---|---|
+| Routed experts (11% read from RAM over PCIe) | ~7 ms | ~150 |
+| int8 GEMVs (attention, shared expert, lm_head) | ~6 ms | ~120 |
+| Everything else: hyper-connections, linear attention (transformers' PyTorch fallback), indexer, router | ~6 ms | ~6,000 |
+
+CPU side: the CPU waits for the GPU ~77% of the time. Arithmetic that runs on the CPU is either already
+on the GPU or tiny, so NumPy helps in one place only: `ExpertCache.rebalance` filled its "in VRAM" mask
+one tensor element at a time (3,512 writes, 9.8 ms per call; now one indexed write, 2.0 ms).
+
+* **N-gram rows** (the only CPU work the GPU waits for): reading 16 rows that aren't in the OS cache
+  took ~2.1 ms through the memory map, one page fault after another. `DiskEmbedding.read_rows` reads
+  them in 8 threads (0.4 ms), and `Qwen4Step` replays the layers before the first n-gram layer as their
+  own graph first, so the lookup overlaps them.
+* **Staging copies** start after the current layer's experts. Before, the copy for the next layer
+  competed with this layer's reads from RAM.
+
+Cost of a token, fitted to nine runs (1.5 GB, 3 GB and default budgets, with and without staging;
+every run within 0.3 ms):
+
+```
+time per token ≈ 17.6 ms + 81 µs × (experts read from RAM) + 15 µs × (staged copies)
+                 (copies cost more once more than ~150 experts per token cross PCIe)
+```
+
+A copy pays when it's used more than ~20% of the time. Lookahead's guesses for experts outside VRAM
+are right 70% of the time at rank 1 and 25% at rank 8, so copying all 8 wastes the bus when few experts
+are missing:
+
+| Qwen4 tok/s (new text) | before | after |
+|---|---|---|
+| `none`, default budget | 47.0 | 48.9 |
+| lookahead, default budget | 47.5 | 47.9 |
+| lookahead, 1.5 GB of VRAM for experts | 30.6 | 32.9 |
+| lookahead `stage=3`, 1.5 GB | | 34.4 |
+
+`stage` isn't the default because the best value depends on the budget and the model: Qwen1.5 at
+2.6 GB 70.1 (4) vs 72.7 (3), at 5.2 GB 120.0 vs 117.5. A policy that knows the cost above could choose
+per guess. Replaying a recorded trace (1.5 GB) with a small model that learns online which guesses get
+used (rank, score, how often this session used the expert): 33.9 tok/s vs 33.1 for the best fixed rule
+and 30.6 without staging; a perfect choice among the 16 candidates would give 40.3.
+
+Not done: transformers' fast linear-attention kernels (`flash-linear-attention`) gave 50.3 → 54.4
+tok/s but change rounding (KL 0.0083, top-1 97%), and fusing the hyper-connections.
+
 ### Reading prompts (2026-12-29)
 
 Reading 1,000 tokens on Qwen4 took 3.6 s. The GPU computed for 0.7 s of it and copied for 0.55 s; the

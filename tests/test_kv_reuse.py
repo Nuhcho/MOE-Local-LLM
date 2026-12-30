@@ -14,7 +14,7 @@ from moeprefetch.kv import StreamingKVCache
 
 from . import conftest
 from .conftest import CONFIGS, make_tiny
-from .faults import check_cache, interrupt_at, limit_vram
+from .faults import check_cache, interrupt_at
 from .test_equivalence import DEVICES
 from .test_quant import NEEDS_FUSED
 from .test_qwen4_step import _config as qwen4_config
@@ -282,12 +282,20 @@ def test_out_of_vram_on_the_second_message(stores, name):
     second = base + _words(900, 1)
     want = _ask(engine, second, 6, reuse=False)
     _ask(engine, base, 6)
+
+    # Out of VRAM in the middle of the model, while it reads the new part of the message. A real limit
+    # (limit_vram) depends on free space earlier tests left in PyTorch's cache, so raise it here.
+    def out_of_vram(_module, _args):
+        if not engine.runtime.decoding:
+            raise torch.OutOfMemoryError("CUDA out of memory (test)")
+
+    layers = engine.model.model.layers
+    hook = layers[len(layers) // 2].register_forward_pre_hook(out_of_vram)
     try:
-        limit_vram()
         with pytest.raises(torch.OutOfMemoryError):
             _ask(engine, second, 6)
     finally:
-        torch.cuda.set_per_process_memory_fraction(1.0)
+        hook.remove()
     check_cache(engine.cache)
     got = _ask(engine, second, 6)
     assert got[2] == len(second) and got[0] == want[0] and torch.equal(got[1], want[1])

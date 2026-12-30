@@ -431,8 +431,8 @@ class ExpertCache:
 
         # Which experts are in VRAM, and which rows are MoE layers
         resident = torch.zeros(counts.shape, dtype=torch.bool)
-        for (layer, expert) in self.dev_lru:
-            resident[layer, expert] = True
+        keys = torch.tensor(list(self.dev_lru), dtype=torch.long).view(-1, 2)
+        resident[keys[:, 0], keys[:, 1]] = True
         is_moe_layer = torch.zeros(counts.shape[0], dtype=torch.bool)
         is_moe_layer[list(self.layout.moe_layers)] = True
         valid = is_moe_layer[:, None].expand_as(counts)
@@ -445,18 +445,20 @@ class ExpertCache:
             return 0
         hot_counts, hot_ids = ram_counts.topk(num_candidates)
         cold_counts, cold_ids = vram_counts.topk(num_candidates, largest=False)
+        limits = (hysteresis * cold_counts + margin).tolist()  # in float32, as before
+        hot_counts, hot_ids, cold_ids = hot_counts.tolist(), hot_ids.tolist(), cold_ids.tolist()
         swaps, cold = 0, 0
 
         for hot in range(num_candidates):
             if hot_counts[hot] <= 0:
                 break
             # Skip experts in use
-            while cold < num_candidates and divmod(int(cold_ids[cold]), E) in self.pinned:
+            while cold < num_candidates and divmod(cold_ids[cold], E) in self.pinned:
                 cold += 1
             # Only swap when the RAM expert is clearly used more
-            if cold >= num_candidates or hot_counts[hot] <= hysteresis * cold_counts[cold] + margin:
+            if cold >= num_candidates or hot_counts[hot] <= limits[cold]:
                 break
-            key_in, key_out = divmod(int(hot_ids[hot]), E), divmod(int(cold_ids[cold]), E)
+            key_in, key_out = divmod(hot_ids[hot], E), divmod(cold_ids[cold], E)
             cold += 1
             # Not in RAM yet
             if key_in not in self.host_lru:

@@ -18,7 +18,7 @@ import torch
 from transformers import StaticCache
 from transformers.cache_utils import LinearAttentionLayer
 
-from .decode_step import DecodeStep, _recording
+from .decode_step import DecodeStep, _join, _recording
 from .moe_block import OffloadedMoEBlock, label
 from .tables import DiskEmbedding
 
@@ -137,6 +137,7 @@ class NGramLookup:
         self.heads = embedding.heads_per_ngram
         width = len(self.sizes) * self.table.embedding_dim
         self.host = torch.empty(1, 1, width, dtype=self.table.dtype, pin_memory=device.type == "cuda")
+        self.host_rows = self.host.view(torch.uint8).numpy().reshape(len(self.sizes), -1)  # same memory
         self.rows = torch.empty(1, 1, width, dtype=self.table.dtype, device=device)  # what the graph reads
         self.copied = torch.cuda.Event() if device.type == "cuda" else None
 
@@ -160,8 +161,7 @@ class NGramLookup:
     def load(self, context: list[int], token: int) -> None:
         if self.copied is not None:
             self.copied.synchronize()  # the last copy may still be reading `host`
-        ids = torch.tensor(self.row_ids(context, token))
-        self.host.copy_(self.table(ids).view_as(self.host))
+        self.table.read_rows(self.row_ids(context, token), self.host_rows)
         self.rows.copy_(self.host, non_blocking=True)
         if self.copied is not None:
             self.copied.record()
@@ -192,8 +192,11 @@ class Qwen4Step:
         self.context: list[int] = []
         self.ngrams = {l: NGramLookup(layer.ple.ple_embedding, self.device)
                        for l, layer in enumerate(self.layers) if layer.ple is not None}
+        # The layers before the first n-gram layer run while the CPU looks its rows up
+        self.split = min(self.ngrams, default=0)
 
-        # The recorded token
+        # The recorded token: the layers before `split`, then the rest
+        self.front_graph = self.front_out = None
         self.graph = self.key = self.logits = None
         self.routing: dict = {}  # layer -> (expert ids, guess, residual) inside the graph
         self.captures = 0
@@ -202,6 +205,7 @@ class Qwen4Step:
     def close(self) -> None:
         if self.graphs:
             torch.cuda.synchronize()
+        self.front_graph = self.front_out = None
         self.graph = self.key = self.logits = None
         self.routing = {}
         self.state = FixedState(self.config)
@@ -211,6 +215,7 @@ class Qwen4Step:
         if self.graphs and self._can_replay():
             logits = self._replay()
         else:
+            self._load_rows()
             logits = self._run(self._experts)
         self.length += 1
         return logits
@@ -226,39 +231,57 @@ class Qwen4Step:
 
         self.token.copy_(token.view(1, 1))
         self.position.fill_(self.length)
-        if self.ngrams:
-            new = int(token)
-            for lookup in self.ngrams.values():
-                lookup.load(self.context, new)
-            self.context = self.context[1:] + [new]
+
+    # The n-gram rows of the new token, copied to where the graph reads them
+    def _load_rows(self) -> None:
+        if not self.ngrams:
+            return
+        new = int(self.token)
+        for lookup in self.ngrams.values():
+            lookup.load(self.context, new)
+        self.context = self.context[1:] + [new]
 
     # One token through the model, the same operations as transformers' forward.
     # `experts(layer, hidden, ids, weights, residual)` runs the routed experts.
     def _run(self, experts):
-        model, cache, position = self.model.model, self.state.cache, self.position
+        return self._back(experts, self._front(experts))
+
+    # Embedding and the layers before `split`. Returns what the rest needs.
+    def _front(self, experts):
+        model, position = self.model.model, self.position
         embedded = model.embed_tokens(self.token)
         rope = model.rotary_emb(embedded, position.view(1, 1, 1).expand(3, 1, 1))
         counts = torch.arange(-self.state.capacity, 1, device=self.device) + position + 1
         counts = counts.expand(1, -1).contiguous()
 
         x = embedded.repeat(1, 1, self.config.hc_count)
-        for l, layer in enumerate(self.layers):
-            if layer.ple is not None:
-                with self._loaded_rows(l):
-                    x = x + layer.ple(x, self.token, cache)
+        for l in range(self.split):
+            x = self._layer(l, x, rope, counts, experts)
+        return x, rope, counts
 
-            h, stream, inject = layer.attn_hyper_connection(x)
-            if layer.layer_type == "linear_attention":
-                h = layer.linear_attn(h, cache=cache, attention_mask=None)
-            else:
-                h, _ = layer.self_attn(h, rope, attention_mask=counts, cache=cache)
-            x = _inject(h, stream, inject)
+    # The other layers and the logits
+    def _back(self, experts, front):
+        x, rope, counts = front
+        for l in range(self.split, len(self.layers)):
+            x = self._layer(l, x, rope, counts, experts)
+        return self.model.lm_head(self.model.model.hyper_connection_mixer(x))[:, -1]
 
-            h, stream, inject = layer.mlp_hyper_connection(x)
-            h = self._moe(l, layer.mlp, h, experts)
-            x = _inject(h, stream, inject)
+    def _layer(self, l, x, rope, counts, experts):
+        layer, cache = self.layers[l], self.state.cache
+        if layer.ple is not None:
+            with self._loaded_rows(l):
+                x = x + layer.ple(x, self.token, cache)
 
-        return self.model.lm_head(model.hyper_connection_mixer(x))[:, -1]
+        h, stream, inject = layer.attn_hyper_connection(x)
+        if layer.layer_type == "linear_attention":
+            h = layer.linear_attn(h, cache=cache, attention_mask=None)
+        else:
+            h, _ = layer.self_attn(h, rope, attention_mask=counts, cache=cache)
+        x = _inject(h, stream, inject)
+
+        h, stream, inject = layer.mlp_hyper_connection(x)
+        h = self._moe(l, layer.mlp, h, experts)
+        return _inject(h, stream, inject)
 
     def _moe(self, l, block, h, experts):
         flat = h.reshape(-1, h.shape[-1])
@@ -307,6 +330,9 @@ class Qwen4Step:
         if key != self.key:
             self._record(stager, all_in_vram)
             self.key = key
+        if self.front_graph is not None:
+            self.front_graph.replay()
+        self._load_rows()  # the CPU reads the rows while the GPU runs the first layers
         self.graph.replay()
         for l, (ids, guess, residual) in self.routing.items():
             rt.residuals[l] = residual
@@ -315,25 +341,41 @@ class Qwen4Step:
 
     def _record(self, stager, all_in_vram) -> None:
         rt = self.runtime
-        self.graph = self.key = self.logits = None  # free the old graph first
+        self.front_graph = self.front_out = None  # free the old graphs first
+        self.graph = self.key = self.logits = None
         self.routing = {}
 
         def experts(l, block, h, ids, weights):
             rt.residuals[l] = h
-            if stager and not all_in_vram and rt.ctx.next_layers(l, 1):
+            staging = stager and not all_in_vram and rt.ctx.next_layers(l, 1)
+            if staging:
                 guess = rt.queue_guess(l, h)
-                DecodeStep._stage_raw(self, l, stager, guess)
             else:
                 guess = rt.syncfree_queue(l, h)
                 rt.stage_after(l, guess)
             rt.stage_wait(l)
             self.routing[l] = (ids, guess, h)
-            return rt.syncfree_experts(rt._syncfree_decoder, l, h, ids, weights)
+            out = rt.syncfree_experts(rt._syncfree_decoder, l, h, ids, weights)
+            # Copy the next layer's guesses only now: started earlier, the copy competes with this
+            # layer's experts for PCIe (Qwen4 at 1.5 GB of VRAM: 30.5 tok/s before, 33.0 after)
+            if staging:
+                DecodeStep._stage_raw(self, l, stager, guess)
+            return out
+
+        pool, side_stream = torch.cuda.graph_pool_handle(), stager.stream if stager else None
+        front_graph = front = None
+        if self.split:
+            front_graph = torch.cuda.CUDAGraph()
+            with _recording(front_graph, pool, side_stream):
+                front = self._front(experts)
+                _join(side_stream)  # one graph can't wait for another one's copies, so finish them here
+            if stager:
+                stager.ready.clear()
 
         graph = torch.cuda.CUDAGraph()
-        with _recording(graph, torch.cuda.graph_pool_handle(), stager.stream if stager else None):
-            self.logits = self._run(experts)
-        self.graph = graph
+        with _recording(graph, pool, side_stream):
+            self.logits = self._back(experts, front or self._front(experts))
+        self.front_graph, self.front_out, self.graph = front_graph, front, graph  # front_out: inputs of `graph`
         self.captures += 1
 
 

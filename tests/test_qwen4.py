@@ -2,6 +2,7 @@
 
 import json
 
+import numpy as np
 import pytest
 import torch
 from transformers import DynamicCache
@@ -121,3 +122,21 @@ def test_linked_tables_are_never_damaged(tmp_path):
     with pytest.raises(ValueError, match="output store itself"):
         convert(hf_dir, first_store, dtype="float32", tables_from=first_store, log=lambda *_: None)
     assert table.read_bytes() == before
+
+
+# Rows read in parallel are the rows the memory map gives, and bad ids fail loudly
+def test_parallel_row_reads(q4):
+    _, store = q4
+    meta = json.loads((store / "tables" / "tables.json").read_text())[NGRAM]
+    table = DiskEmbedding(store / "tables" / meta["file"], meta["rows"], meta["dim"], meta["dtype"])
+    for ids in ([0], [5, 551, 552, 2207, 5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12], list(range(40))):
+        out = np.empty((len(ids), table.row_bytes), np.uint8)
+        table.read_rows(ids, out)
+        want = table(torch.tensor(ids)).view(torch.uint8).numpy().reshape(len(ids), -1)
+        assert np.array_equal(out, want)
+    with pytest.raises(IndexError):
+        table.read_rows([meta["rows"]], np.empty((1, table.row_bytes), np.uint8))
+    table.close()
+    assert not table._open
+    table.read_rows([1], np.empty((1, table.row_bytes), np.uint8))  # opens again after close
+    table.close()

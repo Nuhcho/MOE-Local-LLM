@@ -225,6 +225,20 @@ def test_gpu_staging_never_changes_logits(arch, depth, extra, tmp_path):
     assert torch.equal(on_logits, off_logits)  # where the bytes come from never changes the math
 
 
+# stage=N: only the best N guesses are copied, and the logits still don't change
+@pytest.mark.parametrize("arch", ["qwen2_moe", "olmoe"])
+def test_staging_only_the_best_guesses(arch, tmp_path):
+    store = _store(arch, tmp_path)
+    spec = LA.format(1, 1) + ",stage=2"
+    toks, logits, runtime = _decode(store, syncfree=True, predictor=spec, steps=12)
+    assert runtime._stager.k == 2 and runtime.predictor.stage == 2
+    assert 0 < runtime.cache.metrics.prefetch_issued <= 2 * 12 * len(runtime.ctx.moe_layers)
+    runtime.cache.close()
+    off_toks, off_logits, runtime = _decode(store, syncfree=True, predictor=spec, steps=12, gpu_stage=False)
+    runtime.cache.close()
+    assert toks == off_toks and torch.equal(logits, off_logits)
+
+
 def test_wrong_guesses_fall_back_to_the_table(tmp_path):
     store = _store("qwen2_moe", tmp_path)
 
@@ -446,3 +460,53 @@ def test_token_graph_rerecords_for_each_request(resident_quant, tmp_path, monkey
                 assert engine._step.token_captures == request + 1  # one graph per request (KV fits in one chunk)
         engine.cache.close()
     assert outputs[True] == outputs[False]
+
+
+# The swaps the plain loop over every expert chose
+def _rebalance_reference(cache, counts, max_swaps, hysteresis, margin):
+    E = cache.layout.num_experts
+    resident = torch.zeros(counts.shape, dtype=torch.bool)
+    for (layer, expert) in cache.dev_lru:
+        resident[layer, expert] = True
+    is_moe_layer = torch.zeros(counts.shape[0], dtype=torch.bool)
+    is_moe_layer[list(cache.layout.moe_layers)] = True
+    ram_counts = counts.masked_fill(resident | ~is_moe_layer[:, None], -1.0).view(-1)
+    vram_counts = counts.masked_fill(~resident, float("inf")).view(-1)
+    num_candidates = min(max_swaps, int((ram_counts > 0).sum()), len(cache.dev_lru))
+    if num_candidates == 0:
+        return []
+    hot_counts, hot_ids = ram_counts.topk(num_candidates)
+    cold_counts, cold_ids = vram_counts.topk(num_candidates, largest=False)
+    swaps, cold = [], 0
+    for hot in range(num_candidates):
+        if hot_counts[hot] <= 0:
+            break
+        while cold < num_candidates and divmod(int(cold_ids[cold]), E) in cache.pinned:
+            cold += 1
+        if cold >= num_candidates or hot_counts[hot] <= hysteresis * cold_counts[cold] + margin:
+            break
+        swaps.append((divmod(int(hot_ids[hot]), E), divmod(int(cold_ids[cold]), E)))
+        cold += 1
+    return swaps
+
+
+# Rebalancing works on whole arrays now: the same swaps as the loop, including ties and borderline counts
+@pytest.mark.parametrize("seed", range(6))
+def test_rebalance_picks_the_same_swaps_as_the_loop(tmp_path, seed):
+    store = _store("qwen2_moe", tmp_path)
+    _, runtime, _ = load_offloaded_model(store, device="cuda", predictor="none", device_slots=7,
+                                         host_slots=10_000, workers=2)
+    cache = runtime.cache
+    assert cache.enable_table()
+    generator = torch.Generator().manual_seed(seed)
+    for _ in range(5):
+        counts = (torch.rand(cache.table.shape, generator=generator) * 4).round() / 2  # many ties
+        hysteresis, margin = [(1.0, 0.0), (2.0, 1.0), (1.3, 0.1)][seed % 3]
+        want = _rebalance_reference(cache, counts, 4, hysteresis, margin)
+        before = set(cache.dev_lru)
+        assert cache.rebalance(counts, 4, hysteresis, margin) == len(want)
+        moved_in = {key_in for key_in, _ in want}
+        moved_out = {key_out for _, key_out in want}
+        assert set(cache.dev_lru) == (before - moved_out) | moved_in
+        _check_table(cache)
+    cache.close()

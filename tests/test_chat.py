@@ -105,6 +105,11 @@ def test_display_name_and_mode_guess(engine):
 
     assert guess_mode(["granite", path], Tok()) == "chat"
     assert guess_mode(["qwen15moe", "D:/Qwen1.5-MoE-A2.7B"], Tok()) == "raw"  # base model
+    # The name says nothing, but the model ends its turns like a chat model
+    Tok.eos_token = "<|endoftext|>"
+    assert guess_mode(["qwen4-nf4", "D:/Qwen4-35B-A3B"], Tok()) == "raw"
+    Tok.eos_token = "<|im_end|>"
+    assert guess_mode(["qwen4-nf4", "D:/Qwen4-35B-A3B"], Tok()) == "chat"
     Tok.chat_template = None
     assert guess_mode(["model-instruct"], Tok()) == "raw"  # no template to use
 

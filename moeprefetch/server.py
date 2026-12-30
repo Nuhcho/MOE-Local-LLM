@@ -16,6 +16,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 import torch
@@ -25,7 +26,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .chat import RAW_STOPS, ReplyParts, auto_host_gb, guess_mode, prompt_ids, stop_token_ids
+from .chat import RAW_STOPS, ReplyParts, _read_json, auto_host_gb, guess_mode, prompt_ids, stop_token_ids
 from .predictors import DEFAULT_PREDICTOR
 from .qlinear import DEFAULT_RESIDENT_QUANT, resident_quant
 
@@ -70,6 +71,7 @@ class LoadRequest(BaseModel):
     kv_gpu_gb: float | None = Field(None, ge=0)
     resident_quant: str = DEFAULT_RESIDENT_QUANT
     device: str = "auto"
+    mode: Literal["auto", "chat", "raw"] = "auto"  # chat template, or a plain transcript for base models
 
 
 class StopRequest(BaseModel):
@@ -120,10 +122,15 @@ class ModelHost:
             raise RequestError(400, f"could not load {store}: {error}") from error
         self.engine = engine
 
+        mode = request.mode
+        if mode == "auto":
+            source = _read_json(store / "source.json").get("source")  # the name it had before converting
+            mode = guess_mode([store.name, source], engine.tokenizer)
+
         cache = engine.cache
         expert_gb = cache.layout.payload_bytes / 2**30
         self.info = {"id": store.name, "store": str(store), "device": str(engine.device),
-                     "mode": guess_mode([store.name], engine.tokenizer),
+                     "mode": mode,
                      "max_context": getattr(engine.config, "max_position_embeddings", None) or 4096,
                      "experts": len(cache.layout.moe_layers) * cache.layout.num_experts,
                      "experts_in_vram": cache.device_slots, "vram_expert_gb": round(cache.device_slots * expert_gb, 2),

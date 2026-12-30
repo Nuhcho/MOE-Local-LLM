@@ -36,6 +36,8 @@ RAW_HEADER = "The following is a conversation between a helpful AI assistant and
 RAW_STOPS = ("\nUser:", "\nUSER:", "\nuser:", "\nHuman:", "\nHUMAN:", "\nhuman:",
              "\nAssistant:", "\nASSISTANT:", "\nassistant:")
 CHAT_HINT = re.compile(r"chat|instruct|-it\b|_it\b|sft|dpo|rlhf", re.I)
+# Models that end their text with one of these were trained to chat
+TURN_ENDS = ("<|im_end|>", "<|eot_id|>", "<|end|>")
 END_TOKENS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "</s>", "<|end|>")
 
 
@@ -320,10 +322,11 @@ def auto_host_gb(store: Path) -> float | None:
     return _auto_host_gb((store / "experts.bin").stat().st_size / 2**30)
 
 
-# Chat mode needs a chat template and a name that sounds like a chat model. Base models often have a
-# template too, but don't follow it.
+# Chat mode needs a chat template, and a name or an end token that shows it is a chat model. Base
+# models often have a template too, but don't follow it.
 def guess_mode(names: list[str], tokenizer) -> str:
     hinted = any(CHAT_HINT.search(display_name(name)) for name in names if name)
+    hinted = hinted or getattr(tokenizer, "eos_token", None) in TURN_ENDS
     return "chat" if tokenizer.chat_template and hinted else "raw"
 
 

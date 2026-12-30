@@ -44,7 +44,7 @@ def _load_request(args):
         return None  # choose a model later
     return LoadRequest(store=args.store, predictor=args.predictor, gpu_expert_gb=args.gpu_expert_gb,
                        host_expert_gb=args.host_expert_gb, kv_gpu_gb=args.kv_gpu_gb,
-                       resident_quant=args.resident_quant, device=args.device)
+                       resident_quant=args.resident_quant, device=args.device, mode=args.mode)
 
 
 # Check a store's files against the checksums saved by convert
@@ -117,6 +117,8 @@ def main(argv=None) -> None:
         server_parser.add_argument("--kv-gpu-gb", type=float, help="VRAM for the KV cache (default: no limit)")
         server_parser.add_argument("--resident-quant", type=check_spec, default=DEFAULT_RESIDENT_QUANT)
         server_parser.add_argument("--device", default="auto")
+        server_parser.add_argument("--mode", choices=["auto", "chat", "raw"], default="auto",
+                                   help="use the model's chat template, or a plain transcript for base models")
         if name == "serve":
             server_parser.add_argument("--port", type=int, default=8765)
         server_parser.set_defaults(fn=cmd_serve)

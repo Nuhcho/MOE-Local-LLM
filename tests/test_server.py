@@ -1,6 +1,7 @@
 """The local server: loading, streaming, stopping and stats, with the same tokens as the engine."""
 
 import json
+import shutil
 import threading
 import time
 
@@ -251,6 +252,22 @@ def test_load_unload_and_stats(stores):
         client.post("/api/unload")
         assert client.get("/api/stats").json()["model"] is None and running.host.engine is None
         assert running.chat().status_code == 409
+
+
+# The store's folder name says nothing about the model, the name it was converted from does
+@pytest.mark.parametrize("source,mode,want", [("org/some-model-instruct", "auto", "chat"), ("org/some-model", "auto", "raw"),
+                                              ("org/some-model", "chat", "chat"), ("org/x-instruct", "raw", "raw")])
+def test_chat_template_is_used(stores, tmp_path, source, mode, want):
+    store = tmp_path / "plain"
+    shutil.copytree(stores["qwen2_moe"], store)
+    (store / "source.json").write_text(json.dumps({"source": source}))
+    config = json.loads((store / "tokenizer_config.json").read_text())
+    config["chat_template"] = "{% for m in messages %}{{ m['content'] }} {% endfor %}w60"
+    (store / "tokenizer_config.json").write_text(json.dumps(config))
+    with Running(_load(store).model_copy(update={"mode": mode})) as running:
+        assert running.host.info["mode"] == want
+        usage = running.chat(max_tokens=2).json()["usage"]
+        assert (usage["prompt_tokens"] == 4) == (want == "chat")
 
 
 def test_bad_model_folder(server, tmp_path):

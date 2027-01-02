@@ -363,7 +363,10 @@ class Runtime:
         if not (isinstance(predictor, LookaheadGatePredictor) and predictor.folded):
             self._stager, self._no_stager_for = False, (cache.table, predictor)
             return None
-        stager = nf4_kernel.Stager(cache, self.ctx.top_k + predictor.extra, predictor.depth, self.ctx.moe_layers)
+        slots = self.ctx.top_k + predictor.extra
+        if predictor.stage:  # only the best few guesses
+            slots = min(slots, predictor.stage)
+        stager = nf4_kernel.Stager(cache, slots, predictor.depth, self.ctx.moe_layers)
         stager.table, stager.predictor = cache.table, predictor
         self._stager = stager
         return stager

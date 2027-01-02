@@ -18,10 +18,11 @@ class LookaheadGatePredictor(Predictor):
     name = "lookahead"
 
     # The defaults favour precision, since every wrong guess costs a read
-    def __init__(self, extra: int = 0, depth: int = 2, min_prob: float = 0.05):
+    def __init__(self, extra: int = 0, depth: int = 2, min_prob: float = 0.05, stage: int = 0):
         self.extra = extra  # prefetch top_k + extra for the very next layer
         self.depth = depth  # how many layers ahead to look
         self.min_prob = min_prob  # skip candidates the (approximate) router gives less than this
+        self.stage = stage  # GPU staging copies only the best this many guesses (0 = all of them)
 
     # With min_prob = 0 only the order matters, so stack the folded routers of the next layers into one
     # matrix: a guess is then one multiplication and one top-k
